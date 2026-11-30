@@ -34,4 +34,4 @@ __pycache__/
 *.pyc
 .tmp/
 _scratch/
-_*.log  
+_*.log
