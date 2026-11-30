@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 讨论与开发日志
+    url: https://github.com/layer-farm/layer-farm/discussions
+    about: 长线讨论、想法交换、里程碑 devlog 都在这里（仓库建立后请替换为真实地址）

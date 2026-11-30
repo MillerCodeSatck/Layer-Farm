@@ -1,0 +1,56 @@
+name: Balance feedback
+description: 数值失衡、节奏拖沓、"后期重复"、某一策略明显最优——这是本项目最想听的反馈
+labels: ["balance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这条模板对项目价值最高：本作最大风险就是**中期重复感**（见 GDD 风险 3）。
+        请尽量描述"你在第几天、有多少台机器、当时在做什么重复的事"。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      placeholder: v0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      options:
+        - 节奏太慢（前期无聊 / 攒钱太久）
+        - 中期重复（大量相同的重复操作）
+        - 某个策略明显最优（没有取舍）
+        - 失败惩罚过重 / 过轻
+        - 过载（加速）档不值 / 太赚
+        - 后处理小游戏烦人
+        - 经济数值不合理（报酬 / 成本 / 耗材）
+    validations:
+      required: true
+  - type: input
+    id: progress
+    attributes:
+      label: 当时的进度
+      description: 第几天、几台机器、已解锁哪些模组/技能
+      placeholder: 第 14 天 / 3 台机 / 首层检测 + 报警灯
+    validations:
+      required: true
+  - type: textarea
+    id: describe
+    attributes:
+      label: 具体表现
+      description: 你做了什么、发生了什么、为什么觉得不对
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: 你的建议（可选）
+  - type: checkboxes
+    id: subjective
+    attributes:
+      label: 体感确认
+      options:
+        - label: 我仍然想再玩下去（只是节奏有问题）
+        - label: 因为这个问题我已经不想玩了

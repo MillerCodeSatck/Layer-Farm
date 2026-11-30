@@ -1,0 +1,60 @@
+name: Bug report
+description: 崩溃、报错、行为异常
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请尽量精确描述，能复现的 bug 会最先被修。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 见 Release 标题或游戏标题画面的版本号
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 实际看到的现象
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 你期望发生什么
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开…
+        2. 点击…
+        3. 报错
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: 系统与硬件
+      placeholder: Windows 11 / GTX 1650 / 16GB
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图
+      description: 存档目录下的日志文件内容，或直接拖入截图
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重程度
+      options:
+        - 崩溃 / 无法启动
+        - 存档损坏 / 进度丢失
+        - 功能不可用
+        - 表现错误（不影响游玩）
+    validations:
+      required: true

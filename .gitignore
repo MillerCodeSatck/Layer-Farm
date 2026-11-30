@@ -1,0 +1,37 @@
+# Godot 4
+.godot/
+.godot/**/*
+export.cfg
+export_presets.cfg
+*.translation
+.mono/
+data_*/
+mono_crash.*.json
+*.tmp
+
+# Godot 导出的构建产物
+build/
+exports/
+bin/
+obj/
+
+# 本机生成的 UID 缓存（Godot 4.4+ 会生成，可提交，但初期忽略以免噪音）
+*.uid.log
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.csproj.user
+*.suo
+
+# 操作系统
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 工具与临时文件
+__pycache__/
+*.pyc
+.tmp/
+_scratch/
+_*.log  

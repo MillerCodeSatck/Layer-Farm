@@ -1,0 +1,132 @@
+name: CI
+
+# 当前仓库尚未包含 Godot 工程（无 project.godot），因此仅支持手动触发，
+# 避免每次提交都出现红叉。
+# TODO: 工程落地后，取消下面的 push / pull_request 注释。
+on:
+  workflow_dispatch:
+  # push:
+  #   branches: [ main ]
+  # pull_request:
+  #   branches: [ main ]
+
+env:
+  GODOT_VERSION: "4.4"
+  GODOT_BIN: godot
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. GDScript 静态检查 + 数据表校验（无需 Godot 也能跑）
+  # ------------------------------------------------------------------
+  lint-and-data:
+    name: Lint & data validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gdtoolkit
+        run: pip install "gdtoolkit==4.*"
+
+      - name: Run gdlint (if any .gd files exist)
+        run: |
+          if compgen -G "**/*.gd" > /dev/null || find . -name "*.gd" -not -path "./.git/*" | grep -q .; then
+            gdlint $(find . -name "*.gd" -not -path "./.git/*")
+          else
+            echo "No .gd files yet — skipping gdlint."
+          fi
+
+      - name: Validate JSON data tables
+        run: |
+          if [ -d data ]; then
+            python - <<'PY'
+          import json, pathlib, sys
+          bad = []
+          for p in pathlib.Path("data").rglob("*.json"):
+              try:
+                  json.loads(p.read_text(encoding="utf-8"))
+              except Exception as e:
+                  bad.append(f"{p}: {e}")
+          if bad:
+              print("Invalid JSON:")
+              print("\n".join(bad))
+              sys.exit(1)
+          print("All JSON data files are valid.")
+          PY
+          else
+            echo "No data/ directory yet — skipping."
+          fi
+
+      - name: Check data table ids are unique
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path("data")
+          if not root.exists():
+              print("No data/ directory yet — skipping.")
+              sys.exit(0)
+          errors = []
+          for p in root.glob("*.json"):
+              if p.name.startswith("i18n"):   # i18n 是 map 而非列表
+                  continue
+              try:
+                  data = json.loads(p.read_text(encoding="utf-8"))
+              except Exception:
+                  continue
+              if not isinstance(data, list):
+                  continue
+              ids = [row.get("id") for row in data if isinstance(row, dict)]
+              dupes = {i for i in ids if ids.count(i) > 1}
+              if dupes:
+                  errors.append(f"{p.name}: duplicate ids {sorted(dupes)}")
+              if any(i is None for i in ids):
+                  errors.append(f"{p.name}: missing id field")
+          if errors:
+              print("\n".join(errors)); sys.exit(1)
+          print("Data ids OK.")
+          PY
+
+  # ------------------------------------------------------------------
+  # 2. Godot headless 导入 + GUT 单元测试
+  # ------------------------------------------------------------------
+  godot-tests:
+    name: Godot import & tests
+    runs-on: ubuntu-latest
+    if: ${{ hashFiles('project.godot') != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Godot
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/godot
+          key: godot-${{ env.GODOT_VERSION }}
+
+      - name: Download Godot headless
+        run: |
+          mkdir -p "$HOME/godot"
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl -fsSL "$URL" -o godot.zip
+          unzip -q godot.zip -d "$HOME/godot"
+          BIN=$(find "$HOME/godot" -maxdepth 1 -type f -name "Godot_v*_linux.x86_64" | head -n1)
+          chmod +x "$BIN"
+          echo "$(dirname "$BIN")" >> "$GITHUB_PATH"
+          echo "GODOT_BIN=$(basename "$BIN")" >> "$GITHUB_ENV"
+
+      - name: Import project
+        run: |
+          "$GODOT_BIN" --headless --path . --import || true
+
+      - name: Run GUT tests (if addon present)
+        run: |
+          if [ -d addons/gut ]; then
+            "$GODOT_BIN" --headless --path . -s addons/gut/gut_cmdln.gd -gdir=res://tests -gexit
+          else
+            echo "GUT addon not installed yet — skipping tests."
+          fi

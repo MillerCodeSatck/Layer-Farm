@@ -1,0 +1,34 @@
+# 统一换行符，避免 Windows / Linux 混用产生噪音 diff
+* text=auto eol=lf
+
+# 明确文本类型（Windows 下尤其需要）
+*.md    text eol=lf
+*.json  text eol=lf
+*.csv   text eol=lf
+*.gd    text eol=lf
+*.tscn  text eol=lf
+*.tres  text eol=lf
+*.cfg   text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.py    text eol=lf
+*.sh    text eol=lf
+*.bat   text eol=crlf
+
+# 二进制素材：禁止 diff / 换行转换
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.webp  binary
+*.svg   text eol=lf
+*.wav   binary
+*.ogg   binary
+*.mp3   binary
+*.ttf   binary
+*.otf   binary
+*.glb   binary
+*.gltf  text eol=lf
+*.blend binary
+
+# 注意：GitHub 单文件 100MB 硬限制。超过 50MB 的素材请先优化；
+# 若确需大文件，再引入 Git LFS（当前未启用）。
