@@ -58,8 +58,37 @@ Godot 工程尚未落地，当前仓库只有文档与配置。
 ## 6. 沟通
 
 - Issue：具体问题
-- Discussions（需仓库启用后可用）：长线讨论、devlog
+- Discussions：长线讨论、devlog
 - 请保持技术讨论的克制与具体：说清楚"你做了什么、看到什么、期望什么"。
+
+## 7. 原型 P1 怎么跑
+
+需要 **Godot 4.4+**（GDScript，无需 .NET 版）。
+
+```bash
+git clone https://github.com/MillerCodeSatck/Layer-Farm.git
+cd Layer-Farm
+godot --path .            # 直接运行 P1 演示
+```
+
+操作：`1` 标准 / `2` 过载 / `3` 静默 / `R` 重打 / `Esc` 退出。
+
+**没装 Godot 也能看效果**——用预览渲染器验证构图（不需要任何引擎依赖）：
+
+```bash
+python tools/preview/render_stack_preview.py --out preview_stack.png
+python tools/preview/render_stack_preview.py --debug-curve   # 只看轮廓曲线数值
+```
+
+**验证数值平衡**（过载档是否是有张力的赌注）：
+
+```bash
+python tools/balance_sim/p1_tier_sim.py --runs 20000
+python tools/balance_sim/solve_overdrive.py --base-fail 0.06
+```
+
+> 预览脚本与 `src/ui/layer_stack_view.gd` 必须保持同构：改一个就要改另一个，
+> 否则预览会骗人（P1 期间已因曲线不一致返工过一次）。
 
 ---
 

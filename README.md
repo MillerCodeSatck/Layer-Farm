@@ -27,10 +27,12 @@
 
 | 项 | 状态 |
 |-|-|
-| 设计文档 | ✅ GDD v3.0 已完成 |
+| 设计文档 | ✅ GDD v3.0 |
 | 仓库 | ✅ 已公开：https://github.com/MillerCodeSatck/Layer-Farm |
-| 引擎工程 | ⏳ 未开始（Godot 4） |
-| 可运行构建 | ⏳ 无 |
+| 引擎工程 | ✅ Godot 4 工程骨架 |
+| **原型 P1** | ✅ **2.5D 层积演出 + 三档速度 + 炒面失败（待实机手感验收）** |
+| 平衡模拟 | ✅ 蒙特卡洛工具，过载档倍率已校准（2.2× → 7.5×） |
+| 可发布构建 | ⏳ 无（需先实机验收） |
 
 > **暂不进行商业发行。** 本项目以公开仓库形式开发，里程碑构建通过 GitHub Releases 分发。
 
@@ -58,16 +60,31 @@
 
 ## 如何运行
 
-当前仓库**还没有可运行的游戏**。Godot 4 工程落地后：
+需要 **Godot 4.4+**（GDScript，无需 .NET 版）。
 
 ```bash
-# 1. 安装 Godot 4（.NET 版非必需，本项目以 GDScript 为主）
-# 2. 克隆仓库
 git clone https://github.com/MillerCodeSatck/Layer-Farm.git
 cd Layer-Farm
-# 3. 用 Godot 打开 project.godot，或命令行运行
-godot --path . 
+godot --path .        # 运行原型 P1：2.5D 层积打印演示
 ```
+
+操作：`1` 标准 / `2` 过载 / `3` 静默 / `R` 重打 / `Esc` 退出。
+
+### 没装 Godot？
+
+两个纯 Python 工具可在无引擎环境下验证核心假设：
+
+```bash
+# 1) 视觉：复刻演出构图，输出 PNG（验证"从底板长出来"是否成立）
+python tools/preview/render_stack_preview.py --out preview_stack.png
+
+# 2) 数值：蒙特卡洛比较三档速度的期望产出（验证过载档是否是有张力的赌注）
+python tools/balance_sim/p1_tier_sim.py --runs 20000
+```
+
+![prototype P1 preview](preview_stack.png)
+
+> 上图为预览渲染器输出：左上 18%、右上 100%、左下过载档 62%、右下炒面失败。
 
 ## 参与与反馈
 
