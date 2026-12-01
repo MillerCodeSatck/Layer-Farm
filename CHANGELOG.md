@@ -14,10 +14,22 @@
 - `docs/AI_ASSET_LEDGER.md`：AI 与第三方资产台账模板。
 - `.github/workflows/ci.yml`：gdlint + headless 导入 + GUT 单测（当前手动触发）。
 - `.github/ISSUE_TEMPLATE/`：`bug` / `balance` / `feature` 三类模板。
+- **原型 P1 工程骨架**：`project.godot`（Godot 4，GL Compatibility）、输入映射。
+- **原型 P1 演出**：`src/ui/layer_stack_view.gd`（2.5D 逐层堆叠 + "炒面"失败演出）。
+- **原型 P1 逻辑**：`src/core/print_job.gd`（逐层失败判定、可复现 RNG）、`src/core/print_speed_tier.gd`（三档速度）。
+- **原型 P1 数据**：`data/prototype/{printer,model}_p1.tres`，字段口径对齐 GDD §6.1。
+- **平衡工具**：`tools/balance_sim/p1_tier_sim.py`（蒙特卡洛档位对比）、`solve_overdrive.py`（参数反解）。
+- **单测**：`tests/test_print_job.gd`（GUT）。
 
 ### Changed
 - 历史计划书 `README1.md`、`README2.md` 归档至 `docs/archive/`，内容保持原样。
 - 仓库公开地址写入 README、GDD §9.2、ROADMAP；Issue 模板中的 Discussions 链接改为真实地址。
+- 新增 `CONTRIBUTING.md`。
+- **过载档失败率倍率 2.2× → 7.5×**（GDD §4.1）：模拟证明 2.2× 时过载期望产出是标准档的 1.45—1.73 倍，属"无脑最优"。
+- **原型打印时长 0.045 秒/层 → 60 秒/层**（整单 3 小时）：原参数使整单仅 8 秒，按小时定义的失败率完全失效。
+
+### Fixed
+- `PrintJob` 未注入 RNG 时拒绝推进，避免在不确定随机源下产生不可复现的平衡数据。
 
 ### Notes
 - 暂不进行商业发行；里程碑构建通过 GitHub Releases 分发。
