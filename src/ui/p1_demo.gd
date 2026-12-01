@@ -37,6 +37,12 @@ func _ready() -> void:
 
 	_build_tier_buttons()
 	_start_job()
+	# 一次性打印布局信息，便于排查"模型跑到右下角/过小"的问题
+	if _view != null:
+		_view._debug_dump_layout()
+	# 验收辅助：带 --capture-frame=N 启动时，第 N 帧后把视口存成 PNG 并退出。
+	# 这样做是因为外部屏幕截图会受窗口缩放/DPI 影响，不能作为验收依据。
+	_setup_capture()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -64,15 +70,6 @@ func _start_job() -> void:
 	_fail_layer = -1
 	_hide_actions()
 	_refresh_status()
-
-
-func _process(delta: float) -> void:
-	if _job == null:
-		return
-	if _job.is_active() and not _watching:
-		_job.advance(delta * REAL_SECONDS_TO_GAME_SECONDS, _tier)
-		_refresh_status()
-	_push_view_state()
 
 
 func _push_view_state() -> void:
@@ -167,3 +164,60 @@ func _choose_action(action: String) -> void:
 			_start_job()
 		_:
 			_start_job()
+
+
+# --- 验收辅助：自动截图 -------------------------------------------------------
+
+var _capture_frame: int = -1
+var _capture_path: String = ""
+var _capture_progress: float = -1.0
+var _capture_fail: bool = false
+
+
+## 解析命令行：--capture-frame=N --capture-path=P [--capture-progress=X]
+func _setup_capture() -> void:
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--capture-frame="):
+			_capture_frame = int(arg.get_slice("=", 1))
+		elif arg.begins_with("--capture-path="):
+			_capture_path = arg.get_slice("=", 1)
+		elif arg.begins_with("--capture-progress="):
+			_capture_progress = float(arg.get_slice("=", 1))
+	if _capture_frame <= 0:
+		return
+	if _capture_path.is_empty():
+		_capture_path = "user://capture.png"
+	# --capture-fail：直接把任务标记为失败，用于验收炒面演出
+	for arg in OS.get_cmdline_user_args():
+		if arg == "--capture-fail":
+			_capture_fail = true
+
+
+func _process(delta: float) -> void:
+	if _capture_frame > 0 and Engine.get_process_frames() >= _capture_frame:
+		_capture_frame = -1
+		_save_viewport_png(_capture_path)
+		get_tree().quit()
+		return
+	if _capture_progress > 0.0 and _job != null:
+		# 直接把任务推进到指定进度，便于抓取固定画面
+		_watching = false
+		_job.state = PrintJob.State.PRINTING
+		_job.layer_progress = _capture_progress * float(_job.total_layers)
+		_capture_progress = -1.0
+	if _capture_fail and _job != null and _job.is_active():
+		_on_failed(_job.current_layer())
+		_capture_fail = false
+	if _job == null:
+		return
+	if _job.is_active() and not _watching:
+		_job.advance(delta * REAL_SECONDS_TO_GAME_SECONDS, _tier)
+		_refresh_status()
+	_push_view_state()
+
+
+func _save_viewport_png(path: String) -> void:
+	await RenderingServer.frame_post_draw
+	var img := get_viewport().get_texture().get_image()
+	var err := img.save_png(path)
+	print("[capture] ", path, " err=", err, " size=", img.get_size())

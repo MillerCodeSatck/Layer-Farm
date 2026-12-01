@@ -63,7 +63,7 @@ Godot 工程尚未落地，当前仓库只有文档与配置。
 
 ## 7. 原型 P1 怎么跑
 
-需要 **Godot 4.4+**（GDScript，无需 .NET 版）。
+需要 **Godot 4.4+**（GDScript，无需 .NET 版；实机验证使用 4.7.2）。
 
 ```bash
 git clone https://github.com/MillerCodeSatck/Layer-Farm.git
@@ -73,21 +73,28 @@ godot --path .            # 直接运行 P1 演示
 
 操作：`1` 标准 / `2` 过载 / `3` 静默 / `R` 重打 / `Esc` 退出。
 
-**没装 Godot 也能看效果**——用预览渲染器验证构图（不需要任何引擎依赖）：
+### 测试
+
+单元测试**不依赖任何第三方 addon**（有意不用 GUT，保证 clone 即可跑）：
 
 ```bash
+godot --headless --path . -s tests/run_tests.gd
+```
+
+退出码 `0` = 通过。新增逻辑请同步在 `tests/run_tests.gd` 里加断言。
+
+### 无引擎验证
+
+```bash
+# 视觉：复刻演出构图，输出 PNG
 python tools/preview/render_stack_preview.py --out preview_stack.png
-python tools/preview/render_stack_preview.py --debug-curve   # 只看轮廓曲线数值
+
+# 数值：GDD §10.1 判据（过载/标准期望产出比须落在 1.08—1.20）
+python tools/balance_sim/p1_tier_sim.py --runs 20000 --spl 60 --fail-rate 0.06
+python tools/balance_sim/solve_overdrive.py --base-fail 0.06   # 反解合适倍率
 ```
 
-**验证数值平衡**（过载档是否是有张力的赌注）：
-
-```bash
-python tools/balance_sim/p1_tier_sim.py --runs 20000
-python tools/balance_sim/solve_overdrive.py --base-fail 0.06
-```
-
-> 预览脚本与 `src/ui/layer_stack_view.gd` 必须保持同构：改一个就要改另一个，
+> `tools/preview` 与 `src/ui/layer_stack_view.gd` 必须保持同构：改一个就要改另一个，
 > 否则预览会骗人（P1 期间已因曲线不一致返工过一次）。
 
 ---

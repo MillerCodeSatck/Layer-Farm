@@ -29,10 +29,11 @@
 |-|-|
 | 设计文档 | ✅ GDD v3.0 |
 | 仓库 | ✅ 已公开：https://github.com/MillerCodeSatck/Layer-Farm |
-| 引擎工程 | ✅ Godot 4 工程骨架 |
-| **原型 P1** | ✅ **2.5D 层积演出 + 三档速度 + 炒面失败（待实机手感验收）** |
-| 平衡模拟 | ✅ 蒙特卡洛工具，过载档倍率已校准（2.2× → 7.5×） |
-| 可发布构建 | ⏳ 无（需先实机验收） |
+| 引擎工程 | ✅ Godot 4（已在 4.7.2 实机跑通） |
+| **原型 P1** | ✅ **真机验证通过**：2.5D 层积演出 + 三档速度 + 炒面失败 |
+| 单元测试 | ✅ 31 项断言全通过（`tests/run_tests.gd`，无第三方依赖） |
+| 平衡模拟 | ✅ 过载档倍率已校准（2.2× → 7.5×） |
+| 可发布构建 | ⏳ 无（需先完成手感验收） |
 
 > **暂不进行商业发行。** 本项目以公开仓库形式开发，里程碑构建通过 GitHub Releases 分发。
 
@@ -70,21 +71,46 @@ godot --path .        # 运行原型 P1：2.5D 层积打印演示
 
 操作：`1` 标准 / `2` 过载 / `3` 静默 / `R` 重打 / `Esc` 退出。
 
-### 没装 Godot？
+### 无引擎验证
 
-两个纯 Python 工具可在无引擎环境下验证核心假设：
+两个纯 Python 工具可在没有 Godot 的环境下验证核心假设：
 
 ```bash
-# 1) 视觉：复刻演出构图，输出 PNG（验证"从底板长出来"是否成立）
+# 视觉：复刻演出的构图逻辑，输出 PNG
 python tools/preview/render_stack_preview.py --out preview_stack.png
 
-# 2) 数值：蒙特卡洛比较三档速度的期望产出（验证过载档是否是有张力的赌注）
-python tools/balance_sim/p1_tier_sim.py --runs 20000
+# 数值：蒙特卡洛比较三档速度的期望产出（校验 GDD §10.1 判据）
+python tools/balance_sim/p1_tier_sim.py --runs 20000 --spl 60 --fail-rate 0.06
 ```
 
-![prototype P1 preview](preview_stack.png)
+### 运行单元测试
 
-> 上图为预览渲染器输出：左上 18%、右上 100%、左下过载档 62%、右下炒面失败。
+不依赖任何第三方 addon，clone 下来即可跑：
+
+```bash
+godot --headless --path . -s tests/run_tests.gd
+```
+
+退出码 `0` = 全部通过。CI 也是用这条命令。
+
+### 抓取验收截图
+
+外部屏幕截图会被窗口缩放/DPI 干扰，**不可作为验收依据**（P1 期间因此误判过）。用游戏内截图：
+
+```bash
+# 打印到 45% 时截图
+godot --path . -- --capture-frame=60 --capture-progress=0.45 --capture-path=out.png
+# 强制失败态
+godot --path . -- --capture-frame=60 --capture-progress=0.55 --capture-fail --capture-path=fail.png
+```
+
+## 原型 P1 实机截图
+
+| 打印中（45%） | 接近完成（96%） | 炒面失败 |
+|-|-|-|
+| ![](docs/images/p1-half.png) | ![](docs/images/p1-done.png) | ![](docs/images/p1-failed.png) |
+
+以上为 Godot 4.7.2 实机渲染输出（`--capture-*` 抓取，非外部截图）。
 
 ## 参与与反馈
 

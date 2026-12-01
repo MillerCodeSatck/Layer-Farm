@@ -38,7 +38,10 @@ class Tier:
 
 TIERS = [
     Tier("standard", "标准", 1.0, 1.0, 1.0),
-    Tier("overdrive", "过载", 1.8, 2.2, 1.6),
+    # 过载倍率经 solve_overdrive.py 校准：2.2× 时产出比达 1.73（无脑最优），
+    # 7.5× 时降到 1.19，落在 GDD §10.1 的 1.08—1.20 区间。
+    # 必须与 src/core/print_speed_tier.gd 的 presets() 保持一致！
+    Tier("overdrive", "过载", 1.8, 7.5, 1.6),
     Tier("silent", "静默", 0.8, 0.6, 0.5),
 ]
 

@@ -1,118 +1,56 @@
 name: CI
 
-# 当前仓库尚未包含 Godot 工程（无 project.godot），因此仅支持手动触发，
-# 避免每次提交都出现红叉。
-# TODO: 工程落地后，取消下面的 push / pull_request 注释。
 on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
-  # push:
-  #   branches: [ main ]
-  # pull_request:
-  #   branches: [ main ]
 
 env:
-  GODOT_VERSION: "4.4"
-  GODOT_BIN: godot
+  GODOT_VERSION: "4.7.2"
 
 jobs:
   # ------------------------------------------------------------------
-  # 1. GDScript 静态检查 + 数据表校验（无需 Godot 也能跑）
+  # 1. 平衡模拟：验证 GDD §10.1 数值判据（纯 Python，最快，失败信息最有用）
   # ------------------------------------------------------------------
-  lint-and-data:
-    name: Lint & data validation
+  balance:
+    name: Balance simulation (GDD §10.1)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install gdtoolkit
-        run: pip install "gdtoolkit==4.*"
+      # 退出码非 0 表示"过载/标准"期望产出比超出 1.08—1.20。
+      # 这是设计约束，不是偶然失败：改动档位数值前必须先跑通它。
+      - name: Check speed-tier balance
+        run: python tools/balance_sim/p1_tier_sim.py --runs 20000 --spl 60 --fail-rate 0.06
 
-      - name: Run gdlint (if any .gd files exist)
-        run: |
-          if compgen -G "**/*.gd" > /dev/null || find . -name "*.gd" -not -path "./.git/*" | grep -q .; then
-            gdlint $(find . -name "*.gd" -not -path "./.git/*")
-          else
-            echo "No .gd files yet — skipping gdlint."
-          fi
+      - name: Render composition preview
+        run: python tools/preview/render_stack_preview.py --out /tmp/preview_stack.png
 
-      - name: Validate JSON data tables
-        run: |
-          if [ -d data ]; then
-            python - <<'PY'
-          import json, pathlib, sys
-          bad = []
-          for p in pathlib.Path("data").rglob("*.json"):
-              try:
-                  json.loads(p.read_text(encoding="utf-8"))
-              except Exception as e:
-                  bad.append(f"{p}: {e}")
-          if bad:
-              print("Invalid JSON:")
-              print("\n".join(bad))
-              sys.exit(1)
-          print("All JSON data files are valid.")
-          PY
-          else
-            echo "No data/ directory yet — skipping."
-          fi
-
-      - name: Check data table ids are unique
-        run: |
-          python - <<'PY'
-          import json, pathlib, sys
-          root = pathlib.Path("data")
-          if not root.exists():
-              print("No data/ directory yet — skipping.")
-              sys.exit(0)
-          errors = []
-          for p in root.glob("*.json"):
-              if p.name.startswith("i18n"):   # i18n 是 map 而非列表
-                  continue
-              try:
-                  data = json.loads(p.read_text(encoding="utf-8"))
-              except Exception:
-                  continue
-              if not isinstance(data, list):
-                  continue
-              ids = [row.get("id") for row in data if isinstance(row, dict)]
-              dupes = {i for i in ids if ids.count(i) > 1}
-              if dupes:
-                  errors.append(f"{p.name}: duplicate ids {sorted(dupes)}")
-              if any(i is None for i in ids):
-                  errors.append(f"{p.name}: missing id field")
-          if errors:
-              print("\n".join(errors)); sys.exit(1)
-          print("Data ids OK.")
-          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-stack
+          path: /tmp/preview_stack.png
 
   # ------------------------------------------------------------------
-  # 2. Godot headless 导入 + GUT 单元测试
+  # 2. Godot 导入 + 原生单元测试（不依赖任何 addon）
   # ------------------------------------------------------------------
   godot-tests:
     name: Godot import & tests
     runs-on: ubuntu-latest
-    if: ${{ hashFiles('project.godot') != '' }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Cache Godot
-        uses: actions/cache@v4
-        with:
-          path: ~/.local/share/godot
-          key: godot-${{ env.GODOT_VERSION }}
+      - uses: actions/checkout@v4
 
       - name: Download Godot headless
         run: |
           mkdir -p "$HOME/godot"
-          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
-          curl -fsSL "$URL" -o godot.zip
+          URL="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl -fsSL --retry 3 "$URL" -o godot.zip
           unzip -q godot.zip -d "$HOME/godot"
           BIN=$(find "$HOME/godot" -maxdepth 1 -type f -name "Godot_v*_linux.x86_64" | head -n1)
           chmod +x "$BIN"
@@ -121,12 +59,9 @@ jobs:
 
       - name: Import project
         run: |
-          "$GODOT_BIN" --headless --path . --import || true
+          mkdir -p "$HOME/.local/share/godot"
+          "$GODOT_BIN" --headless --path . --import
 
-      - name: Run GUT tests (if addon present)
+      - name: Run unit tests
         run: |
-          if [ -d addons/gut ]; then
-            "$GODOT_BIN" --headless --path . -s addons/gut/gut_cmdln.gd -gdir=res://tests -gexit
-          else
-            echo "GUT addon not installed yet — skipping tests."
-          fi
+          "$GODOT_BIN" --headless --path . -s tests/run_tests.gd

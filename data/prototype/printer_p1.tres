@@ -1,18 +1,15 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# 原型 P1 专用数据：单台打印机的"脾气"参数。
-# 正式版将并入 data/printers.json（见 GDD §6.1），此处结构保持一致以便迁移。
+[gd_resource type="Resource" script_class="PrinterDef" format=3 uid="uid://b1lf0printerp1"]
 
-id: "p1_benchtop"
-name: "入门机 · 一号"
-# 相对速度：1.0 为标准档基准
-base_speed: 1.0
-# 每小时基础失败概率（标准档）。经 tools/balance_sim 校准：
-# 0.06/h 时标准档完成率约 83%，过载档在 7.5× 倍率下产出比 1.19（落在 GDD §10.1 区间）
-base_fail_rate: 0.06
-# 喷嘴
-nozzle_cost: 40
-nozzle_life_h: 320
-# 可装模组槽位
-slot_count: 2
-price: 1200
-tags: ["fdm", "benchtop"]
+[ext_resource type="Script" path="res://src/core/printer_def.gd" id="1_printer"]
+
+[resource]
+script = ExtResource("1_printer")
+id = &"p1_benchtop"
+display_name = "入门机 · 一号"
+base_speed = 1.0
+base_fail_rate = 0.06
+nozzle_cost = 40
+nozzle_life_h = 320.0
+slot_count = 2
+price = 1200
+tags = PackedStringArray("fdm", "benchtop")

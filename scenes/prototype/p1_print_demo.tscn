@@ -7,7 +7,6 @@
 script = ExtResource("1_demo")
 
 [node name="LayerStackView" type="Node2D" parent="."]
-position = Vector2(960, 640)
 script = ExtResource("2_view")
 
 [node name="UI" type="CanvasLayer" parent="."]
@@ -15,7 +14,7 @@ script = ExtResource("2_view")
 [node name="Root" type="VBoxContainer" parent="UI"]
 offset_left = 32.0
 offset_top = 28.0
-offset_right = 900.0
+offset_right = 960.0
 offset_bottom = 300.0
 
 [node name="Status" type="Label" parent="UI/Root"]

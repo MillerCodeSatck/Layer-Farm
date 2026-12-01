@@ -17,6 +17,10 @@ obj/
 
 # 本机生成的 UID 缓存（Godot 4.4+ 会生成，可提交，但初期忽略以免噪音）
 *.uid.log
+# 局部验收截图（tools/preview 输出、实机抓图）
+_shot*.png
+_cap*.png
+preview_stack_local*.png
 
 # 编辑器 / IDE
 .vscode/

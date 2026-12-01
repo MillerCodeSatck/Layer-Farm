@@ -10,6 +10,7 @@
 ##   2. 逐层刷"整椭圆" → 露出下层内壁；正确做法见 _draw_solid()。
 ##   3. 顶面画成 r*0.55 高的大椭圆 → 中间状态鼓成球；顶面必须极扁（≈2px）。
 ##   4. 轮廓曲线带"鼓腹" → 35%—60% 进度看起来像球；曲线须单调收窄。
+class_name LayerStackView
 extends Node2D
 
 ## 底面描边色（每层）
@@ -24,15 +25,21 @@ const OVERDRIVE_TINT := Color(1.0, 0.72, 0.0)
 const SILENT_TINT := Color(0.31, 0.64, 0.89)
 
 ## 底板方形边长（像素）
-const BED_SIZE := 360.0
+const BED_SIZE := 260.0
 ## 轮廓采样点数量。越多越圆滑，越贵。
 const PROFILE_POINTS := 72
-## 每层在屏幕上的高度（像素）。与 LAYERS 相乘 ≈ 模型总高度。
-const LAYER_HEIGHT_PX := 1.15
+## 每层在屏幕上的高度（像素）。与层数相乘 ≈ 模型总高度。
+## 约束：总高必须明显大于底宽，否则中间进度会被读成"扁碗"；
+## 同时总高又不能超过画面可用高度。1280×720 下取 1.55 → 总高 279px，底宽 312px。
+const LAYER_HEIGHT_PX := 1.55
 ## 等距压扁比：椭圆的 y 半径 = x 半径 × 该值
-const ISO_SQUASH := 0.55
+const ISO_SQUASH := 0.42
 ## 顶面厚度（像素）。顶面必须极扁，否则中间状态会鼓成球。
 const CAP_HALF_HEIGHT := 2.0
+
+## 设计分辨率：headless / 最小窗口下 get_visible_rect() 可能极小（实测 64×64），
+## 布局时取"实际视口"与"设计分辨率"的较大者，保证 anchor 始终落在合法区域。
+const DESIGN_RESOLUTION := Vector2(1280.0, 720.0)
 
 @export var model_data: Resource
 
@@ -45,7 +52,40 @@ var failed: bool = false
 
 
 func _ready() -> void:
+	# 自动定位：底板中心放在视口中下部，模型向上生长。
+	# 不写死在 .tscn 里，是因为窗口尺寸、拉伸模式、摄像机都会改变可用区域——
+	# 手工坐标在真机上会被叠加/裁剪（P1 首轮实机验证踩过）。
+	position = _default_anchor()
+	get_viewport().size_changed.connect(_on_viewport_resized)
 	set_process(true)
+
+
+## 视口净尺寸。
+func _viewport_size() -> Vector2:
+	var vp := get_viewport()
+	if vp == null:
+		return DESIGN_RESOLUTION
+	var s := vp.get_visible_rect().size
+	# 逻辑分辨率（stretch 后的坐标空间）才是有意义的布局基准
+	return Vector2(maxf(s.x, DESIGN_RESOLUTION.x), maxf(s.y, DESIGN_RESOLUTION.y))
+
+
+## 底板中心：水平居中略偏右（给左侧 UI 让位），垂直放在 72% 处给生长留空间
+func _default_anchor() -> Vector2:
+	var s := _viewport_size()
+	return Vector2(s.x * 0.62, s.y * 0.72)
+
+
+func _on_viewport_resized() -> void:
+	position = _default_anchor()
+	queue_redraw()
+
+
+## 调试用：打印视口/窗口实际尺寸，确认等距排布是否落在可视区
+func _debug_dump_layout() -> void:
+	var vp := get_viewport()
+	print("[layout] viewport_rect=", vp.get_visible_rect(), " window=", vp.get_window().size,
+			" anchor=", position, " bed=", BED_SIZE, " height=", LAYER_HEIGHT_PX * float(_total_layers()))
 
 
 ## 供控制器在每帧调用
@@ -56,9 +96,11 @@ func set_print_state(p_progress: float, p_tier: PrintSpeedTier, p_failed: bool) 
 	queue_redraw()
 
 
-## 底部原点：让模型坐在底板中央
+## 底板中心在节点局部原点（0,0）。模型从这里向上生长（y 减小）。
+## 之前把 _bed_origin() 写成绝对值 + 节点自带 position，坐标被叠加了两次，
+## 导致模型跑到屏幕右下角且尺寸错乱。
 func _bed_origin() -> Vector2:
-	return Vector2(0.0, BED_SIZE * 0.42)
+	return Vector2.ZERO
 
 
 ## 从 Resource 安全取 area_curve（属性不存在或类型不符时返回空数组）
@@ -172,11 +214,13 @@ func _draw_solid(solid_layers: int) -> void:
 		y += 1
 
 
-## 层纹：每隔 2 层描一次轮廓，颜色压暗 20%
+## 层纹：每隔 2 层描一次轮廓，颜色压暗 20%。
+## 不描最顶层——那是顶面，由 _draw_top_cap 负责，否则会与顶盖边缘打架。
 func _draw_layer_rings(solid_layers: int) -> void:
 	var origin := _bed_origin()
+	var limit := solid_layers - 1
 	var i := 0
-	while i < solid_layers:
+	while i < limit:
 		var r := _radius_at(float(i) / float(_total_layers()))
 		if r >= 3.0:
 			var shade := 0.50 + 0.50 * (float(i) / float(maxi(1, solid_layers)))
@@ -195,24 +239,28 @@ func _ellipse_points(center: Vector2, r: float, y: float) -> PackedVector2Array:
 	return pts
 
 
-## 顶面：等距视角下是极扁的椭圆（高度 ≈ CAP_HALF_HEIGHT），宽度 = 当前层半径。
-## 若按 r*ISO_SQUASH 画高椭圆，中间状态会鼓成一个球。
+## 顶面 = 当前层椭圆的"上半部分"，尺寸必须与层纹椭圆完全一致，
+## 否则会露出一圈亮边，看起来像杯沿（实机验证第 2 次发现）。
+## 椭圆形变（r × ISO_SQUASH）与 _ellipse_points 保持一致。
 func _draw_top_cap(solid_layers: int) -> void:
 	if solid_layers <= 0:
 		return
 	var top_i := solid_layers - 1
 	var r_top := _radius_at(float(top_i) / float(_total_layers()))
 	var y_top := _bed_origin().y - float(top_i) * LAYER_HEIGHT_PX
+	var ry := r_top * ISO_SQUASH
 	var shade := 0.50 + 0.50 * (float(top_i) / float(maxi(1, solid_layers)))
-	var cap := SOLID_COLOR * (shade * 1.10)
+	var cap := SOLID_COLOR * (shade * 1.12)
 	cap.a = 1.0
-	var pts := PackedVector2Array()
-	for j in PROFILE_POINTS:
-		var a := TAU * float(j) / float(PROFILE_POINTS)
-		pts.append(Vector2(cos(a) * r_top, sin(a) * CAP_HALF_HEIGHT))
-	draw_set_transform(Vector2(_bed_origin().x, y_top), 0.0, Vector2.ONE)
-	draw_colored_polygon(pts, cap)
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	var rows := maxi(2, int(ceil(ry)))
+	for k in rows + 1:
+		# 只画上半弧（dy ∈ [-ry, 0]），这就是玩家俯视看到的顶面
+		var dy := -ry + ry * (float(k) / float(rows))
+		var norm := dy / maxf(0.001, ry)
+		var half := r_top * sqrt(maxf(0.0, 1.0 - norm * norm))
+		if half < 1.0:
+			continue
+		draw_rect(Rect2(Vector2(_bed_origin().x - half, y_top + dy), Vector2(half * 2.0, 1.2)), cap, true)
 
 
 ## 支撑：画在轮廓最宽处外侧，避免穿模
@@ -254,25 +302,30 @@ func _draw_current_path(solid_layers: int) -> void:
 
 ## 炒面：已打部分保留为半成品，顶部塌成一团耗材，并垂下几根散丝
 func _draw_spaghetti(solid_layers: int) -> void:
+	var r_top := _radius_at(float(maxi(0, solid_layers - 1)) / float(_total_layers()))
 	var center := Vector2(_bed_origin().x, _bed_origin().y - float(solid_layers) * LAYER_HEIGHT_PX)
-	draw_circle(center, 110.0, Color(0.91, 0.33, 0.24, 0.07))
+	# 光晕半径跟随模型尺寸，避免小模型配大光晕
+	draw_circle(center, maxf(60.0, r_top * 2.4), Color(0.91, 0.33, 0.24, 0.10))
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 20261101  # 固定种子：每次失败长相一致，便于反复比对
-	var blob := Color(0.91, 0.33, 0.24, 0.95)
-	for i in 9:
+	var blob := Color(0.91, 0.33, 0.24, 1.0)
+	# 缠绕团：半径随模型顶面收敛，不超出轮廓太多
+	var base_r := maxf(10.0, r_top * 0.85)
+	for i in 8:
 		var pts := PackedVector2Array()
-		var r0 := rng.randf_range(26.0, 66.0)
-		for j in 24:
-			var a := TAU * float(j) / 24.0
-			var rr := r0 * (0.75 + 0.45 * sin(a * 3.0 + float(i)))
-			pts.append(center + Vector2(cos(a) * rr, sin(a) * rr * 0.5 + float(i) * 2.0))
+		var r0 := base_r * rng.randf_range(0.75, 1.15)
+		for j in 20:
+			var a := TAU * float(j) / 20.0
+			var rr := r0 * (0.72 + 0.42 * sin(a * 3.0 + float(i)))
+			pts.append(center + Vector2(cos(a) * rr, sin(a) * rr * 0.45 + float(i) * 1.5))
 		pts.append(pts[0])
-		draw_polyline(pts, blob.darkened(0.18 * float(i)), 3.0, true)
-	# 塌陷的散丝
-	for _k in 5:
-		var sx := center.x + rng.randf_range(-30.0, 30.0)
+		# 用红色系深浅变化，不用纯黑（黑丝会让人以为是 bug）
+		draw_polyline(pts, blob.darkened(0.10 * float(i)), 2.2, true)
+	# 塌陷的散丝：沿模型外壁向下垂，长度有限
+	for _k in 4:
+		var sx := center.x + rng.randf_range(-base_r, base_r)
 		draw_line(
-			Vector2(sx, center.y + 8.0),
-			Vector2(sx + rng.randf_range(-24.0, 24.0), center.y + rng.randf_range(24.0, 52.0)),
-			blob.darkened(0.25), 1.4
+			Vector2(sx, center.y + 4.0),
+			Vector2(sx + rng.randf_range(-8.0, 8.0), center.y + rng.randf_range(14.0, 30.0)),
+			blob.darkened(0.22), 1.2
 		)
