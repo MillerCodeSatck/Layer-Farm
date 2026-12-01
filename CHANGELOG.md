@@ -17,10 +17,12 @@
 
 ### Changed
 - 历史计划书 `README1.md`、`README2.md` 归档至 `docs/archive/`，内容保持原样。
+- 仓库公开地址写入 README、GDD §9.2、ROADMAP；Issue 模板中的 Discussions 链接改为真实地址。
 
 ### Notes
 - 暂不进行商业发行；里程碑构建通过 GitHub Releases 分发。
 - 尚无 Godot 工程，暂无可用构建。
+- 仓库已公开：https://github.com/MillerCodeSatck/Layer-Farm
 
 ## [0.0.0] - 2026-11
 

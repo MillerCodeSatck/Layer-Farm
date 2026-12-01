@@ -397,6 +397,8 @@ tests/         # GUT
 | 仓库源码 | 任何人可构建 | GPL-3.0，见 §11.3 |
 | itch.io（可选） | 更低门槛的下载与曝光 | 仅在原型验证手感成立后启用 |
 
+正式仓库：<https://github.com/MillerCodeSatck/Layer-Farm>
+
 不发布的构建不放 Releases；实验性构建放 CI Artifacts（保留 30 天）。
 
 ### 9.3 反馈闭环
@@ -505,6 +507,7 @@ tests/         # GUT
 ├─ tools/balance_sim/
 ├─ tests/
 ├─ CHANGELOG.md
+├─ CONTRIBUTING.md
 └─ LICENSE
 ```
 

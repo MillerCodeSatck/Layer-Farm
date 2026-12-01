@@ -28,6 +28,7 @@
 | 项 | 状态 |
 |-|-|
 | 设计文档 | ✅ GDD v3.0 已完成 |
+| 仓库 | ✅ 已公开：https://github.com/MillerCodeSatck/Layer-Farm |
 | 引擎工程 | ⏳ 未开始（Godot 4） |
 | 可运行构建 | ⏳ 无 |
 
@@ -42,6 +43,7 @@
 | [docs/STYLE_GUIDE.md](docs/STYLE_GUIDE.md) | 视觉 / 文案 / 代码风格、AI 资产审核清单 |
 | [docs/AI_ASSET_LEDGER.md](docs/AI_ASSET_LEDGER.md) | AI 与第三方资产台账 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 参与方式、反馈优先级、准入闸门 |
 | [docs/archive/](docs/archive/) | 历史计划书（V1.0 立项稿、V2.0 修订稿） |
 
 ## 路线图（概览）
@@ -61,8 +63,8 @@
 ```bash
 # 1. 安装 Godot 4（.NET 版非必需，本项目以 GDScript 为主）
 # 2. 克隆仓库
-git clone <repo-url>
-cd layer-farm
+git clone https://github.com/MillerCodeSatck/Layer-Farm.git
+cd Layer-Farm
 # 3. 用 Godot 打开 project.godot，或命令行运行
 godot --path . 
 ```
@@ -73,7 +75,7 @@ godot --path .
 - 觉得某个阶段节奏拖沓 / 重复 → 使用 `balance` 模板提 Issue（这是本项目最关心的反馈）
 - 想法与建议 → `feature` 模板或 Discussions
 
-外部代码贡献目前**待启用**（见 GDD §11.4）。任何 PR 请先开 Issue 对齐范围。
+外部代码贡献目前**待启用**（见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 GDD §11.4）。反馈优先级与准入闸门也写在那里。
 
 ## 许可证
 
