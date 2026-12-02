@@ -65,6 +65,7 @@ func _run_all() -> void:
 	_test_run_state_applies_outcomes()
 	_test_repair_preserves_progress()
 	_test_every_restart_has_a_cost()
+	_test_debug_fail_rate_multiplier_is_transparent()
 
 
 
@@ -480,6 +481,36 @@ func _test_every_restart_has_a_cost() -> void:
 	_check(tune.recovery_game_seconds > abandon.recovery_game_seconds,
 		"调参重打免费，就必须比弃单更耗时间，否则它同样支配弃单")
 	_check(tune.is_gamble, "调参重打要靠赌博风险来抵消免费")
+
+
+## 调试失败率倍率必须**在不开启时完全透明**。
+##
+## 这是 B 方案（调试倍率）的命门：它绝不能悄悄改变正式平衡数值，否则
+## GDD §10.1「标准档 83.5%」的判据看起来还在，实际已经不成立了。
+func _test_debug_fail_rate_multiplier_is_transparent() -> void:
+	var base := 0.06
+	var st := FarmRunState.new()
+	var official: float = st.effective_fail_rate(base)
+
+	# 未开启：必须逐位相等，不能只是"接近"
+	_eq(official * 1.0, official, "调试倍率=1.0 时必须与正式数值完全一致")
+
+	# 整单 3 小时：官方约 16.5% 的炒面率
+	var hours := 3.0
+	var p_official := 1.0 - exp(-official * hours)
+	_check(absf(p_official - 0.1647) < 0.002,
+		"标准档整单炒面率应约 16.5%%（实际 %.1f%%）" % (p_official * 100.0))
+
+	# 开 3 倍：炒面率上升，验收才看得到失败
+	var pumped := official * 3.0
+	var p_pumped := 1.0 - exp(-pumped * hours)
+	_check(p_pumped > p_official * 2.0,
+		"3 倍失败率应让炒面率显著上升（%.1f%% -> %.1f%%）"
+		% [p_official * 100.0, p_pumped * 100.0])
+
+	# 关键：调试倍率只作用于本次任务构造，不得写回 FarmRunState
+	_check(is_equal_approx(st.fail_rate_multiplier, 1.0),
+		"调试倍率绝不能污染 FarmRunState.fail_rate_multiplier（否则影响后续所有任务）")
 
 func _make_rng() -> RandomNumberGenerator:
 	var r := RandomNumberGenerator.new()

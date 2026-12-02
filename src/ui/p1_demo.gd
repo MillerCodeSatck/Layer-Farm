@@ -38,6 +38,14 @@ var _fail_layer: int = -1
 var _state := FarmRunState.new()
 ## 机型基础失败率（.tres 里的原值）；实际生效值 = 它 × _state.fail_rate_multiplier
 var _base_fail_rate: float = 0.06
+## 调试用失败率倍率（`--fail-rate-mult=N`）。**只影响本次运行，不动平衡数值。**
+##
+## 为什么需要它：正式数值下标准档整单炒面率只有 16.5%，平均 6.1 单才炒一次，
+## 而一单现实时间 1.8 分钟——验收时连打十来分钟都看不到一次失败，
+## 四个处置选项根本无从比较。
+##
+## 关掉（=1.0）时行为与正式数值完全一致，GDD §10.1 的 83.5% 判据不受影响。
+var _debug_fail_mult: float = 1.0
 ## 恢复空窗剩余（游戏秒）。>0 时任务不推进，界面显示"维修中"
 var _recovery_left: float = 0.0
 ## 上一次处置的结果说明，显示在状态栏
@@ -62,6 +70,9 @@ func _ready() -> void:
 	# 验收辅助：--verify-debug-restart 在 _ready 结束后验证 R 键的行为边界
 	if OS.get_cmdline_user_args().has("--verify-debug-restart"):
 		_verify_debug_restart.call_deferred()
+	# 验收辅助：--print-fail-rate 打印实际生效的失败率与整单炒面率后退出
+	if OS.get_cmdline_user_args().has("--print-fail-rate"):
+		_print_fail_rate.call_deferred()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -81,7 +92,7 @@ func _start_job(keep_ratio: float = 0.0) -> void:
 	if printer != null:
 		_base_fail_rate = float(printer.base_fail_rate)
 
-	_job = PrintJob.new(layers, sec_per_layer, _state.effective_fail_rate(_base_fail_rate))
+	_job = PrintJob.new(layers, sec_per_layer, _effective_fail_rate())
 	_job.set_rng(_rng)
 	_job.failed_at_layer.connect(_on_failed)
 	_job.start()
@@ -94,6 +105,14 @@ func _start_job(keep_ratio: float = 0.0) -> void:
 	_fail_layer = -1
 	_hide_actions()
 	_refresh_status()
+
+
+## 当前实际生效的基础失败率（/小时）。
+##
+## 单一入口：任务构造和状态栏显示都走这里，避免两处各算一遍导致
+## "界面写的失效率"和"任务真正用的失效率"对不上。
+func _effective_fail_rate() -> float:
+	return _state.effective_fail_rate(_base_fail_rate) * _debug_fail_mult
 
 
 func _push_view_state() -> void:
@@ -163,6 +182,13 @@ func _refresh_status() -> void:
 		lines.append("第 %d / %d 层" % [_job.current_layer(), _job.total_layers])
 
 	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
+
+	# 调试倍率必须显眼，否则下次验收会误以为平衡数值被改了
+	if not is_equal_approx(_debug_fail_mult, 1.0):
+		lines.append("⚠ 调试：失败率 ×%.1f（真实值 ≈%.1f%%/单）" % [
+			_debug_fail_mult,
+			(1.0 - exp(-_effective_fail_rate() * float(_job.total_layers)
+				* float(_job.seconds_per_layer) / 3600.0)) * 100.0])
 
 	# 失效率：只有偏离基准时才显示，避免干扰
 	var eff_pct := _state.fail_rate_multiplier * 100.0
@@ -281,6 +307,8 @@ func _setup_capture() -> void:
 			_capture_progress = float(arg.get_slice("=", 1))
 		elif arg.begins_with("--auto-action="):
 			_auto_action = arg.get_slice("=", 1)
+		elif arg.begins_with("--fail-rate-mult="):
+			_debug_fail_mult = maxf(0.0, float(arg.get_slice("=", 1)))
 	if _capture_frame <= 0:
 		return
 	if _capture_path.is_empty():
@@ -297,6 +325,24 @@ func _setup_capture() -> void:
 ##
 ## 期望：调试构建下可用；**不扣钱、不改失效率**（它是调试工具，不是玩法选项）；
 ## 会把恢复空窗清零，方便验收时立刻重跑。
+## 打印当前实际生效的失败率与整单炒面率，然后退出。
+## 用于确认 `--fail-rate-mult` 生效且没有污染正式数值。
+func _print_fail_rate() -> void:
+	var hours := float(_job.total_layers) * float(_job.seconds_per_layer) / 3600.0
+	var rate := _effective_fail_rate()
+	var p := 1.0 - exp(-rate * hours)
+	print("[failrate] 调试倍率=×%.2f" % _debug_fail_mult)
+	print("[failrate] 生效失败率=%.4f/h（基数值 %.4f/h）" % [rate, _base_fail_rate])
+	print("[failrate] 整单 %.2f 小时，炒面率=%.1f%%" % [hours, p * 100.0])
+	print("[failrate] 平均每 %.1f 单炒一次" % (1.0 / maxf(p, 0.0001)))
+	# 把状态栏真实文字打出来，确认调试警示确实显示给玩家
+	_refresh_status()
+	print("[failrate] 状态栏实际内容：")
+	for line in _status.text.split("\n"):
+		print("  | " + line)
+	get_tree().quit()
+
+
 func _verify_debug_restart() -> void:
 	# 先伪造一个"亏过钱、改过失效率、还在恢复空窗"的局面
 	_state.money = 380
