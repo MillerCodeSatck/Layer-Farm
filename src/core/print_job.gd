@@ -63,24 +63,39 @@ func advance(delta_game_seconds: float, tier: PrintSpeedTier) -> bool:
 	var real_seconds := delta_game_seconds * tier.speed_multiplier
 	elapsed_game_seconds += real_seconds
 
-	# 逐层推进：每层都做一次失败判定，使"层数越多越危险"自然成立
+	# 逐层推进。关键：失败判定必须"每层恰好一次"，不能每帧一次。
+	#
+	# 曾经的 bug：while 循环每执行一步就判定一次，而一帧只推进 0.028 层，
+	# 于是判定次数 = 帧数（约 6659）而不是层数（180），把炒面率从 16.5%
+	# 放大到 99.87%。实机表现为"标准档十次十次炒面"。
+	# 修法：只在 layer_progress 跨过整数边界（= 一层打完）时判定。
 	var layers_to_advance := real_seconds / seconds_per_layer
+	var layer_hours := (seconds_per_layer / tier.speed_multiplier) / 3600.0
+	var p_fail := base_fail_rate_per_hour * tier.failure_multiplier * layer_hours
+
 	while layers_to_advance > 0.0 and state == State.PRINTING:
-		var step := minf(layers_to_advance, 1.0 - fposmod(layer_progress, 1.0))
+		var frac_into_layer := fposmod(layer_progress, 1.0)
+		var step := minf(layers_to_advance, 1.0 - frac_into_layer)
+		# 浮点误差可能让 (1.0 - frac) 归零却仍需求推进 -> 直接补齐到下一层边界，
+		# 否则 layers_to_advance 不减，while 死循环。
+		if step <= 0.0:
+			step = minf(layers_to_advance, 1.0)
+
+		var prev_layer := int(floor(layer_progress))
 		layer_progress += step
 		layers_to_advance -= step
 
 		var done_layer := int(floor(layer_progress))
-		if done_layer > before_layers:
-			before_layers = done_layer
-			layer_completed.emit(done_layer)
+		if done_layer <= prev_layer:
+			continue  # 本步没有打完整层，不判定
 
-		# 单层失败概率 = 每小时基础失败率 × 档位倍率 × 单层耗时占比
-		var layer_hours := (seconds_per_layer / tier.speed_multiplier) / 3600.0
-		var p_fail := base_fail_rate_per_hour * tier.failure_multiplier * layer_hours
+		before_layers = done_layer
+		layer_completed.emit(done_layer)
+
+		# 一层打完 -> 恰好一次失败判定
 		if rng.randf() < p_fail:
 			state = State.FAILED
-			failure_layer = clampi(int(floor(layer_progress)), 1, total_layers)
+			failure_layer = clampi(done_layer, 1, total_layers)
 			failed_at_layer.emit(failure_layer)
 			return true
 

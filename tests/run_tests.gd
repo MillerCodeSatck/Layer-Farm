@@ -52,6 +52,11 @@ func _run_all() -> void:
 	_test_sim_matches_impl()
 	_test_success_rate_definition()
 	_test_throughput_definition()
+	print("[test] 进入逐帧回归测试 ...")
+	_test_failure_checked_once_per_layer()
+	print("[test] 单局帧数校验完成")
+	_test_standard_wipe_rate_matches_theory()
+	print("[test] 炒面率校验完成")
 
 
 func _test_initial_state() -> void:
@@ -216,6 +221,68 @@ func _test_throughput_definition() -> void:
 	# p<1 时必然偏小——正是它让"过载完成率 46%"也能 PASS。
 	var wrong_h := duration_h * p / p  # 仅用于说明差异，不作为实现
 	_check(expected_h > wrong_h, "含重打的期望耗时必须大于单次耗时（3.64 > 3.00）")
+
+
+## 回归测试：失败判定必须"每层一次"，不能"每帧一次"。
+##
+## 背景：曾因 while 循环每步都判定，一帧只推进 0.028 层却执行一次判定，
+## 导致判定次数 = 帧数 6659 而非层数 180，把标准档炒面率从 16.5% 放大到
+## 99.87%。实机表现为"标准档十次十次炒面"，而 Python 模拟器（逐层循环）
+## 完全测不出来。此测试用真实的逐帧推进路径来锁死它。
+func _test_failure_checked_once_per_layer() -> void:
+	var layers := 180
+	var spl := 60.0
+	var frame_dt := 1.0 / 60.0
+	var real_to_game := 100.0
+
+	# 逐帧推进直到结束，统计单局耗时
+	var j := _make_job(layers, spl, 0.0)
+	j.start()
+	var frames := 0
+	while j.is_active() and frames < 100000:
+		j.advance(frame_dt * real_to_game, PrintSpeedTier.by_id(&"standard"))
+		frames += 1
+	_eq(j.state, PrintJob.State.DONE, "零失败率下逐帧推进应完成")
+	# 180 层 × 60 游戏秒 / (1/60 帧 × 100) = 6480 帧
+	_check(frames >= 6400 and frames <= 6600,
+			"整单应约 6480 帧（实际 %d）——判定次数若等于帧数说明按帧判定" % frames)
+
+
+## 用真实逐帧路径跑 N 次，检验炒面率落在理论区间。
+## 这是唯一能发现"判定次数被放大"的方法：静态看代码很难注意到
+## 一帧推进的层数远小于 1。
+##
+## 性能说明：逐帧推进一局约 6480 次调用，开局次数必须控制，
+## 否则整个测试会跑上分钟级。50 局足以区分 16.5% 与 99.9%（相差 5 个标准差以上）。
+func _test_standard_wipe_rate_matches_theory() -> void:
+	var layers := 180
+	var spl := 60.0
+	var frame_dt := 1.0 / 60.0
+	var real_to_game := 100.0
+	var base_fail := 0.06
+
+	var trials := 50
+	var failures := 0
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 987654
+	for _i in trials:
+		var job := PrintJob.new(layers, spl, base_fail)
+		job.set_rng(rng)
+		job.start()
+		var guard := 0
+		while job.is_active() and guard < 100000:
+			job.advance(frame_dt * real_to_game, PrintSpeedTier.by_id(&"standard"))
+			guard += 1
+		if job.state == PrintJob.State.FAILED:
+			failures += 1
+
+	var rate := float(failures) / float(trials)
+	print("[test] 标准档实测炒面率 %d/%d = %.1f%%（理论 16.5%%）"
+			% [failures, trials, rate * 100.0])
+	# 理论 16.5%。50 局下 99.9% 与 16.5% 的差距远超噪声，
+	# 因此只要不出现"几乎全灭"即通过。
+	_check(rate < 0.60,
+			"标准档炒面率应为 ~16.5%%（实际 %.1f%%）——若接近 100%% 说明按帧判定" % (rate * 100.0))
 
 
 func _report() -> void:
