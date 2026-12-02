@@ -57,6 +57,13 @@ func _run_all() -> void:
 	print("[test] 单局帧数校验完成")
 	_test_standard_wipe_rate_matches_theory()
 	print("[test] 炒面率校验完成")
+	_test_failure_actions_differ()
+	_test_failure_action_money()
+	_test_failure_action_fail_rate()
+	_test_failure_action_progress()
+	_test_tune_is_a_gamble()
+	_test_run_state_applies_outcomes()
+	_test_repair_preserves_progress()
 
 
 func _test_initial_state() -> void:
@@ -283,6 +290,159 @@ func _test_standard_wipe_rate_matches_theory() -> void:
 	# 因此只要不出现"几乎全灭"即通过。
 	_check(rate < 0.60,
 			"标准档炒面率应为 ~16.5%%（实际 %.1f%%）——若接近 100%% 说明按帧判定" % (rate * 100.0))
+
+
+## P4b 核心：四个选项必须产生**互不相同**的后果。
+## 这是整个特性的存在理由——如果两个选项结果一样，玩家就没有在选择。
+## 曾经的实现里四个分支都调用 _start_job()，什么都不改。
+func _test_failure_actions_differ() -> void:
+	var actions := PrintFailureAction.all_actions()
+	_eq(actions.size(), 4, "应有四个处置选项")
+
+	# 逐对比较"后果指纹"，任何两项完全相同即失败
+	var fingerprints: Array[String] = []
+	for a in actions:
+		var o := PrintFailureAction.describe(a)
+		var fp := "%s|%.2f|%d|%.2f|%.0f" % [
+			o.continues, o.keep_progress, o.money_delta,
+			o.fail_rate_multiplier, o.recovery_game_seconds]
+		fingerprints.append(fp)
+	for i in fingerprints.size():
+		for j in range(i + 1, fingerprints.size()):
+			_check(fingerprints[i] != fingerprints[j],
+					"选项 %s 与 %s 的后果完全相同，玩家无从选择"
+					% [PrintFailureAction.action_name(actions[i]),
+					   PrintFailureAction.action_name(actions[j])])
+
+
+## 钱：三个选项要花钱、且金额不同；调参免费。
+func _test_failure_action_money() -> void:
+	var repair := PrintFailureAction.describe(PrintFailureAction.Action.REPAIR)
+	var nozzle := PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE)
+	var tune := PrintFailureAction.describe(PrintFailureAction.Action.TUNE_RETRY)
+	var abandon := PrintFailureAction.describe(PrintFailureAction.Action.ABANDON)
+
+	_check(repair.money_delta < 0, "维修应花钱")
+	_check(nozzle.money_delta < 0, "换喷嘴应花钱")
+	_check(abandon.money_delta < 0, "弃单应赔违约金")
+	_eq(tune.money_delta, 0, "调参重打不花钱（它的代价是进度与赌博）")
+	_check(nozzle.money_delta < repair.money_delta,
+			"换喷嘴应比维修贵（%d vs %d）" % [nozzle.money_delta, repair.money_delta])
+
+
+## 失效率：只有换喷嘴与调参能改；维修与弃单不碰。
+func _test_failure_action_fail_rate() -> void:
+	var repair := PrintFailureAction.describe(PrintFailureAction.Action.REPAIR)
+	var abandon := PrintFailureAction.describe(PrintFailureAction.Action.ABANDON)
+	var nozzle := PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE)
+
+	_eq(repair.fail_rate_multiplier, 1.0, "维修不改变失效率（治标不治本）")
+	_eq(abandon.fail_rate_multiplier, 1.0, "弃单不改变失效率")
+	_check(nozzle.fail_rate_multiplier < 1.0,
+			"换喷嘴应降低失效率（实际 ×%.2f）" % nozzle.fail_rate_multiplier)
+
+
+## 进度：维修/换喷嘴保留，调参/弃单归零。
+func _test_failure_action_progress() -> void:
+	var repair := PrintFailureAction.describe(PrintFailureAction.Action.REPAIR)
+	var nozzle := PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE)
+	var tune := PrintFailureAction.describe(PrintFailureAction.Action.TUNE_RETRY)
+	var abandon := PrintFailureAction.describe(PrintFailureAction.Action.ABANDON)
+
+	_check(repair.keep_progress > 0.0, "维修应保留部分进度")
+	_check(nozzle.keep_progress > 0.0, "换喷嘴应保留部分进度")
+	_eq(tune.keep_progress, 0.0, "调参重打从头开始")
+	_eq(abandon.keep_progress, 0.0, "弃单进度全丢")
+	_check(not abandon.continues, "弃单后应开新单，而非继续同一件")
+	_check(repair.continues and nozzle.continues and tune.continues,
+			"其余三项都应继续同一件")
+
+
+## 调参是赌博：同一种子下结果确定，但两种结果都会出现，且一好一坏。
+func _test_tune_is_a_gamble() -> void:
+	var described := PrintFailureAction.describe(PrintFailureAction.Action.TUNE_RETRY)
+	_check(described.is_gamble, "调参重打应标记为赌博")
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 424242
+	var saw_better := false
+	var saw_worse := false
+	for _i in 200:
+		var o := PrintFailureAction.resolve(PrintFailureAction.Action.TUNE_RETRY, rng)
+		_check(not o.is_gamble, "resolve 后不应仍标记为赌博")
+		if o.fail_rate_multiplier < 1.0:
+			saw_better = true
+		elif o.fail_rate_multiplier > 1.0:
+			saw_worse = true
+	_check(saw_better, "200 次里应出现过'调参成功'（失效率下降）")
+	_check(saw_worse, "200 次里应出现过'调参失败'（失效率上升）")
+	_check(PrintFailureAction.TUNE_SUCCESS_FAIL_MULT < 1.0, "赌赢应降低失效率")
+	_check(PrintFailureAction.TUNE_FAIL_FAIL_MULT > 1.0, "赌输应提高失效率")
+
+
+## FarmRunState 应正确累积：扣钱、乘失效率、记统计。
+func _test_run_state_applies_outcomes() -> void:
+	var st := FarmRunState.new()
+	_eq(st.money, FarmRunState.STARTING_MONEY, "初始余额应为起始值")
+	_check(is_equal_approx(st.effective_fail_rate(0.06), 0.06), "初始失效率应等于基础值")
+
+	# 换喷嘴：扣钱 + 失效率 ×0.7
+	var nozzle := PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE)
+	st.apply(nozzle)
+	_eq(st.money, FarmRunState.STARTING_MONEY + PrintFailureAction.NOZZLE_MONEY, "换喷嘴扣款")
+	_check(abs(st.effective_fail_rate(0.06) - 0.06 * PrintFailureAction.NOZZLE_FAIL_MULT) < 1e-9,
+			"换喷嘴后失效应为 ×%.2f" % PrintFailureAction.NOZZLE_FAIL_MULT)
+
+	# 再换一次：累积相乘
+	st.apply(nozzle)
+	var expected := 0.06 * PrintFailureAction.NOZZLE_FAIL_MULT * PrintFailureAction.NOZZLE_FAIL_MULT
+	_check(abs(st.effective_fail_rate(0.06) - expected) < 1e-9, "失效率修正应累积相乘")
+
+	# 维修不改变失效率
+	var before := st.fail_rate_multiplier
+	st.apply(PrintFailureAction.describe(PrintFailureAction.Action.REPAIR))
+	_check(is_equal_approx(st.fail_rate_multiplier, before), "维修不应改变失效率")
+
+	# 统计
+	st.record_failed()
+	st.record_action(PrintFailureAction.Action.REPAIR)
+	_eq(st.jobs_failed, 1, "失败计数")
+	_eq(int(st.action_counts.get(PrintFailureAction.Action.REPAIR, 0)), 1, "处置计数")
+
+
+## 端到端：维修后应"从失败点继续"，而不是从第 0 层重来。
+## 这条测的是 Demo 里的进度保留逻辑，是四选一"有回报"的基础。
+## 这里用 PrintJob 直接模拟 _start_job(keep) 的行为，避免依赖场景树。
+func _test_repair_preserves_progress() -> void:
+	var layers := 180
+	var spl := 60.0
+	var failed_ratio := 0.45
+	var keep := failed_ratio * PrintFailureAction.REPAIR_KEEP
+
+	var job := PrintJob.new(layers, spl, 0.0)
+	job.set_rng(_make_rng())
+	job.start()
+	job.layer_progress = clampf(keep, 0.0, 0.99) * float(layers)
+
+	_check(job.current_layer() > 0,
+			"维修后应从中间层接着打（当前第 %d 层）" % job.current_layer())
+	_eq(job.current_layer(), int(floor(keep * float(layers))),
+			"维修后层号应等于 失败进度 × 保留系数 × 总层数")
+	_check(job.progress_ratio() < failed_ratio,
+			"维修应损失一部分进度（%.0f%% < %.0f%%）" % [
+				job.progress_ratio() * 100.0, failed_ratio * 100.0])
+
+	# 弃单/调参：保留系数 0 -> 从头
+	var fresh := PrintJob.new(layers, spl, 0.0)
+	fresh.set_rng(_make_rng())
+	fresh.start()
+	_eq(fresh.current_layer(), 0, "调参重打/弃单后应从第 0 层开始")
+
+
+func _make_rng() -> RandomNumberGenerator:
+	var r := RandomNumberGenerator.new()
+	r.seed = 24680
+	return r
 
 
 func _report() -> void:

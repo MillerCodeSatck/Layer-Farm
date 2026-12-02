@@ -5,6 +5,14 @@
 ##   ① 静看 60 秒不腻；
 ##   ② 三档速度的差异肉眼可辨；
 ##   ③ 失败（炒面）与四种处置都能闭环回主循环。
+##
+## P4b（失败处置的后果差异）：
+##   四个选项不再是同一个 `_start_job()`。各自改动的量见 PrintFailureAction：
+##     维修      保留 60% 进度，扣 40 元，900 游戏秒恢复
+##     换喷嘴    扣 120 元，失效率永久 ×0.70，120 秒恢复
+##     调参重打  免费，进度清零；50% 概率失效率 ×0.60，否则 ×1.20
+##     弃单      扣 80 元，立刻开新单
+##   余额与失效率修正存在 FarmRunState，界面上可见。
 extends Node2D
 
 ## 现实 1 秒对应多少"游戏秒"。
@@ -27,6 +35,14 @@ var _tiers: Array[PrintSpeedTier] = []
 var _watching: bool = false          ## 失败后是否处于"处置选择"状态
 var _fail_layer: int = -1
 
+var _state := FarmRunState.new()
+## 机型基础失败率（.tres 里的原值）；实际生效值 = 它 × _state.fail_rate_multiplier
+var _base_fail_rate: float = 0.06
+## 恢复空窗剩余（游戏秒）。>0 时任务不推进，界面显示"维修中"
+var _recovery_left: float = 0.0
+## 上一次处置的结果说明，显示在状态栏
+var _last_outcome_text: String = ""
+
 
 func _ready() -> void:
 	_rng = RandomNumberGenerator.new()
@@ -47,23 +63,28 @@ func _ready() -> void:
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
 ## model.seconds_per_layer 是"游戏秒"（60 = 1 游戏秒代表 1 分钟农场时间），
-## 再乘 GAME_SECONDS_PER_REAL_SECOND 换算成现实秒，使原型能在 1—2 分钟内演完 3 小时的一单。
-func _start_job() -> void:
+## 再乘 REAL_SECONDS_TO_GAME_SECONDS 换算成现实秒，使原型能在 1—2 分钟内演完 3 小时的一单。
+##
+## keep_ratio > 0 时用于"维修/换喷嘴"：保留已打进度继续打同一件，
+## 而不是从第 0 层重来。这是四选一里有代价、有回报的关键区别之一。
+func _start_job(keep_ratio: float = 0.0) -> void:
 	var model := load("res://data/prototype/model_p1.tres")
 	var printer := load("res://data/prototype/printer_p1.tres")
 	var layers := 180
 	var sec_per_layer := 60.0
-	var fail_rate := 0.06
 	if model != null:
 		layers = int(model.layers)
 		sec_per_layer = float(model.seconds_per_layer)
 	if printer != null:
-		fail_rate = float(printer.base_fail_rate)
+		_base_fail_rate = float(printer.base_fail_rate)
 
-	_job = PrintJob.new(layers, sec_per_layer, fail_rate)
+	_job = PrintJob.new(layers, sec_per_layer, _state.effective_fail_rate(_base_fail_rate))
 	_job.set_rng(_rng)
 	_job.failed_at_layer.connect(_on_failed)
 	_job.start()
+	# 保留进度：直接置于指定层，但状态仍是 PRINTING
+	if keep_ratio > 0.0:
+		_job.layer_progress = clampf(keep_ratio, 0.0, 0.99) * float(layers)
 	if _view != null:
 		_view.model_data = model
 	_watching = false
@@ -101,24 +122,43 @@ func _switch_tier(tier_id: StringName) -> void:
 func _on_failed(layer_index: int) -> void:
 	_watching = true
 	_fail_layer = layer_index
-	_show_actions()
+	_state.record_failed()
+	# 顺序很重要：_refresh_status 会重写 _hint，所以必须先刷新状态再铺开选项，
+	# 否则四选一的后果说明会被提示文字覆盖（实机验证时发现过）。
 	_refresh_status()
+	_show_actions()
 
 
 func _refresh_status() -> void:
 	if _status == null or _job == null:
 		return
 	var lines: Array[String] = []
-	if _job.state == PrintJob.State.FAILED:
+	if _recovery_left > 0.0:
+		lines.append("维修中……剩余 %d 游戏秒" % int(_recovery_left))
+	elif _job.state == PrintJob.State.FAILED:
 		lines.append("第 %d 层炒面了。" % _fail_layer)
 	elif _job.state == PrintJob.State.DONE:
 		lines.append("打完了。这一批可以收了。")
 	else:
 		lines.append("第 %d / %d 层" % [_job.current_layer(), _job.total_layers])
-	lines.append("档位：%s" % _tier.display_name)
+
+	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
+
+	# 失效率：只有偏离基准时才显示，避免干扰
+	var eff_pct := _state.fail_rate_multiplier * 100.0
+	var eff_text := "失效率 ×%.2f" % _state.fail_rate_multiplier
+	if not is_equal_approx(_state.fail_rate_multiplier, 1.0):
+		lines.append("%s（累计已改 %+d%%）" % [eff_text, int(eff_pct - 100.0)])
+
 	lines.append("进度：%d%%" % int(_job.progress_ratio() * 100.0))
+	if not _last_outcome_text.is_empty() and _recovery_left > 0.0:
+		lines.append("→ " + _last_outcome_text)
+
 	_status.text = "\n".join(lines)
-	_hint.text = "1 标准 · 2 过载 · 3 静默 · R 重打 · Esc 退出"
+	# 失败待处置时，hint 由 _show_actions() 写成"四个选项各自的后果"，
+	# 这里不能覆盖，否则玩家看不到自己在选什么。
+	if not _watching:
+		_hint.text = "1 标准 · 2 过载 · 3 静默 · R 重打 · Esc 退出"
 
 
 func _build_tier_buttons() -> void:
@@ -136,20 +176,27 @@ func _show_actions() -> void:
 		return
 	for c in _action_box.get_children():
 		c.queue_free()
-	# 四选一：对应 GDD §4.1 的失败处置
-	var options := [
-		["维修", "耗时 + 耗材，进度保留一半"],
-		["换喷嘴", "花钱，本局后续失败率下降"],
-		["调参重打", "赌一次，成功则永久降低该机型失效率"],
-		["弃单", "赔违约金，保住其他订单窗口"],
-	]
-	for opt in options:
+	# 四选一：对应 GDD §4.1 的失败处置。
+	# 按钮上直接写出"这次会付出什么"，否则玩家无从比较（P4b 的核心）。
+	for act in PrintFailureAction.all_actions():
+		var o := PrintFailureAction.describe(act)
 		var b := Button.new()
-		b.text = "%s" % opt[0]
-		b.tooltip_text = opt[1]
-		b.pressed.connect(_choose_action.bind(opt[0]))
+		b.text = PrintFailureAction.action_name(act)
+		b.tooltip_text = o.summary
+		# 钱不够时禁用，让"余额"成为真实约束
+		if o.money_delta < 0 and _state.money + o.money_delta < 0:
+			b.disabled = true
+			b.tooltip_text = o.summary + "（余额不足）"
+		b.pressed.connect(_choose_action.bind(PrintFailureAction.action_name(act)))
 		_action_box.add_child(b)
 	_action_box.visible = true
+	# 把后果写在状态栏下方，逐条列出
+	var detail: Array[String] = []
+	for act in PrintFailureAction.all_actions():
+		detail.append("  %s：%s" % [
+			PrintFailureAction.action_name(act),
+			PrintFailureAction.describe(act).summary])
+	_hint.text = "\n".join(detail)
 
 
 func _hide_actions() -> void:
@@ -157,13 +204,40 @@ func _hide_actions() -> void:
 		_action_box.visible = false
 
 
+## 四选一的真正后果。P4b 的核心改动。
+##
+## 设计要点：
+##   · 维修与换喷嘴都"保留进度"，代价是钱和恢复时间；
+##   · 调参重打是"免费但归零 + 赌博"，赌赢永久降失效率（长线收益）；
+##   · 弃单立刻恢复生产，但纯亏钱、进度全丢——它是"止损"，不是"失败确认"。
+## 没有哪一项严格最优，取舍取决于：当前进度多少、余额多少、这只喷嘴还剩多久。
 func _choose_action(action: String) -> void:
-	# 原型阶段只验证"能否闭环回到主循环"，經濟结算留 P5/P6
-	match action:
-		"弃单":
-			_start_job()
-		_:
-			_start_job()
+	var act := _parse_action(action)
+	if act < 0:
+		return
+	var outcome := PrintFailureAction.resolve(act as PrintFailureAction.Action, _rng)
+	_state.apply(outcome)
+	_state.record_action(act)
+	_last_outcome_text = outcome.summary
+	_recovery_left = outcome.recovery_game_seconds
+	_hide_actions()
+	_watching = false
+
+	if outcome.continues:
+		# 保留进度：失败时已打到的比例 × 选项的保留系数
+		var keep := _job.progress_ratio() * outcome.keep_progress if _job != null else 0.0
+		_start_job(keep)
+	else:
+		_start_job(0.0)
+
+
+func _parse_action(name: String) -> int:
+	match name:
+		"维修": return PrintFailureAction.Action.REPAIR
+		"换喷嘴": return PrintFailureAction.Action.REPLACE_NOZZLE
+		"调参重打": return PrintFailureAction.Action.TUNE_RETRY
+		"弃单": return PrintFailureAction.Action.ABANDON
+	return -1
 
 
 # --- 验收辅助：自动截图 -------------------------------------------------------
@@ -172,9 +246,11 @@ var _capture_frame: int = -1
 var _capture_path: String = ""
 var _capture_progress: float = -1.0
 var _capture_fail: bool = false
+var _auto_action: String = ""
 
 
-## 解析命令行：--capture-frame=N --capture-path=P [--capture-progress=X]
+## 解析命令行：--capture-frame=N --capture-path=P [--capture-progress=X] [--capture-fail]
+##          [--auto-action=维修|换喷嘴|调参重打|弃单]
 func _setup_capture() -> void:
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--capture-frame="):
@@ -183,6 +259,8 @@ func _setup_capture() -> void:
 			_capture_path = arg.get_slice("=", 1)
 		elif arg.begins_with("--capture-progress="):
 			_capture_progress = float(arg.get_slice("=", 1))
+		elif arg.begins_with("--auto-action="):
+			_auto_action = arg.get_slice("=", 1)
 	if _capture_frame <= 0:
 		return
 	if _capture_path.is_empty():
@@ -208,10 +286,30 @@ func _process(delta: float) -> void:
 	if _capture_fail and _job != null and _job.is_active():
 		_on_failed(_job.current_layer())
 		_capture_fail = false
+		# 自动点击某个处置选项，用于验收"点完之后状态真的变了"
+		if not _auto_action.is_empty():
+			var before_money := _state.money
+			_choose_action(_auto_action)
+			print("[auto-action] %s -> 余额 %d -> %d，失效率 ×%.2f，恢复 %.0f 游戏秒，第 %d 层"
+					% [_auto_action, before_money, _state.money,
+					   _state.fail_rate_multiplier, _recovery_left,
+					   _job.current_layer() if _job != null else -1])
+			_auto_action = ""
 	if _job == null:
+		return
+	# 恢复空窗：维修/换喷嘴期间不推进打印。这是"维修耗时间"的实际体现。
+	if _recovery_left > 0.0:
+		_recovery_left = maxf(0.0, _recovery_left - delta * REAL_SECONDS_TO_GAME_SECONDS)
+		if _recovery_left <= 0.0:
+			_last_outcome_text = ""
+		_refresh_status()
+		_push_view_state()
 		return
 	if _job.is_active() and not _watching:
 		_job.advance(delta * REAL_SECONDS_TO_GAME_SECONDS, _tier)
+		# 完成统计：状态刚变成 DONE 时记一次
+		if _job.state == PrintJob.State.DONE:
+			_state.record_completed()
 		_refresh_status()
 	_push_view_state()
 
