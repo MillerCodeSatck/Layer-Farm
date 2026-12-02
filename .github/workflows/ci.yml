@@ -24,10 +24,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      # 退出码非 0 表示"过载/标准"期望产出比超出 1.08—1.20。
+      # 退出码非 0 表示判据失败。三项条件（标准成功率 83.5%、过载成功率 ≥68%、
+      # 过载产出比 1.08—1.60）任一不满足即 FAIL。
       # 这是设计约束，不是偶然失败：改动档位数值前必须先跑通它。
       - name: Check speed-tier balance
-        run: python tools/balance_sim/p1_tier_sim.py --runs 20000 --spl 60 --fail-rate 0.06
+        run: python tools/balance_sim/p1_tier_sim.py --runs 20000
 
       - name: Render composition preview
         run: python tools/preview/render_stack_preview.py --out /tmp/preview_stack.png

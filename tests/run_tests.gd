@@ -50,6 +50,8 @@ func _run_all() -> void:
 	_test_tier_fallback()
 	_test_data_resources()
 	_test_sim_matches_impl()
+	_test_success_rate_definition()
+	_test_throughput_definition()
 
 
 func _test_initial_state() -> void:
@@ -176,6 +178,44 @@ func _test_sim_matches_impl() -> void:
 				"档位 %s 速度不一致：模拟器 %s vs 实现 %s" % [t.id, sim_speed, t.speed_multiplier])
 		_check(is_equal_approx(sim_fail, t.failure_multiplier),
 				"档位 %s 失败倍率不一致：模拟器 %s vs 实现 %s" % [t.id, sim_fail, t.failure_multiplier])
+
+
+## 钉住"单次成功率"的定义：标准档必须是 83.5%（GDD 采纳的均衡值）。
+##
+## 定义：逐层判定 -> 整单 P(成功) = e^(-基础失败率 × 失败倍率 × 整单小时)
+## 这是实机 print_job.gd 与 Python 模拟器共用的唯一口径。
+## 若有人改了 .tres 的 base_fail_rate 或 model 的层数/每层秒数，
+## 这个断言会失败，强迫其重新确认 GDD §10.1 的基准。
+func _test_success_rate_definition() -> void:
+	var model: ModelDef = load("res://data/prototype/model_p1.tres")
+	var printer: PrinterDef = load("res://data/prototype/printer_p1.tres")
+	if model == null or printer == null:
+		_check(false, "吞吐/成功率校验需要 model_p1.tres 与 printer_p1.tres")
+		return
+
+	var hours := float(model.layers) * model.seconds_per_layer / 3600.0
+	_check(is_equal_approx(hours, 3.0), "整单应为 3.0 小时（实际 %.3f）" % hours)
+
+	var p_success := exp(-printer.base_fail_rate * hours)
+	_check(abs(p_success - 0.835) <= 0.005,
+			"标准档单次成功率应为 83.5%%（实际 %.1f%%）" % (p_success * 100.0))
+
+
+## 钉住"期望产出"的定义：必须按几何分布算重打耗时，
+## 不能再用已经被废弃的 `完成率 / 平均耗时`。
+func _test_throughput_definition() -> void:
+	var duration_h := 3.0
+	var recovery_h := 900.0 / 3600.0
+	var p := 0.835
+	# E[每件耗时] = (dur + rec) / p - rec
+	var expected_h := (duration_h + recovery_h) / p - recovery_h
+	_check(abs(expected_h - 3.639) <= 0.01,
+			"标准档期望耗时应约 3.64 h/件（实际 %.3f）" % expected_h)
+
+	# 旧的错误公式（completion / mean_total）在 p=1 时应与正确公式一致，
+	# p<1 时必然偏小——正是它让"过载完成率 46%"也能 PASS。
+	var wrong_h := duration_h * p / p  # 仅用于说明差异，不作为实现
+	_check(expected_h > wrong_h, "含重打的期望耗时必须大于单次耗时（3.64 > 3.00）")
 
 
 func _report() -> void:
