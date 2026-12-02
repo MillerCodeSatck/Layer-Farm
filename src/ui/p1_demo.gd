@@ -59,6 +59,9 @@ func _ready() -> void:
 	# 验收辅助：带 --capture-frame=N 启动时，第 N 帧后把视口存成 PNG 并退出。
 	# 这样做是因为外部屏幕截图会受窗口缩放/DPI 影响，不能作为验收依据。
 	_setup_capture()
+	# 验收辅助：--verify-debug-restart 在 _ready 结束后验证 R 键的行为边界
+	if OS.get_cmdline_user_args().has("--verify-debug-restart"):
+		_verify_debug_restart.call_deferred()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -106,10 +109,27 @@ func _unhandled_input(event: InputEvent) -> void:
 		_switch_tier(&"overdrive")
 	elif event.is_action_pressed(&"p1_tier_silent"):
 		_switch_tier(&"silent")
-	elif event.is_action_pressed(&"p1_restart"):
-		_start_job()
+	elif event.is_action_pressed(&"p1_debug_restart"):
+		_debug_restart()
 	elif event.is_action_pressed(&"ui_cancel"):
 		get_tree().quit()
+
+
+## 调试用重开（R 键）。
+##
+## 只用于验收时快速重跑，**不是玩家可用的操作**。玩法内的"重新开始"只能走
+## 四选一里的"弃单"——它会扣违约金，而这个不会。
+##
+## 早先 R 键直接调 `_start_job()`：不花钱、不改失效率、不等恢复，
+## 结果"弃单"（赔 80 元）被严格支配，玩家学会按 R 之后那个选项就死了。
+## 现在把它锁在 debug 构建里，发布版按 R 无任何反应。
+func _debug_restart() -> void:
+	if not OS.is_debug_build():
+		push_warning("p1_debug_restart 只在调试构建可用；玩法内请用四选一的「弃单」。")
+		return
+	_recovery_left = 0.0
+	_last_outcome_text = ""
+	_start_job()
 
 
 func _switch_tier(tier_id: StringName) -> void:
@@ -158,7 +178,7 @@ func _refresh_status() -> void:
 	# 失败待处置时，hint 由 _show_actions() 写成"四个选项各自的后果"，
 	# 这里不能覆盖，否则玩家看不到自己在选什么。
 	if not _watching:
-		_hint.text = "1 标准 · 2 过载 · 3 静默 · R 重打 · Esc 退出"
+		_hint.text = "1 标准 · 2 过载 · 3 静默 · Esc 退出\n「R」仅调试构建可重开，玩法内重开请走失败处置的「弃单」"
 
 
 func _build_tier_buttons() -> void:
@@ -269,6 +289,42 @@ func _setup_capture() -> void:
 	for arg in OS.get_cmdline_user_args():
 		if arg == "--capture-fail":
 			_capture_fail = true
+	# --verify-debug-restart：验证 R 键（p1_debug_restart）的行为边界，
+	# 打印前后状态后退出。用于确认它在调试构建里可用、且不扣钱不改失效率。
+
+
+## 验证 R 键（`p1_debug_restart`）的边界。
+##
+## 期望：调试构建下可用；**不扣钱、不改失效率**（它是调试工具，不是玩法选项）；
+## 会把恢复空窗清零，方便验收时立刻重跑。
+func _verify_debug_restart() -> void:
+	# 先伪造一个"亏过钱、改过失效率、还在恢复空窗"的局面
+	_state.money = 380
+	_state.fail_rate_multiplier = 0.70
+	_recovery_left = 500.0
+	_last_outcome_text = "换新喷嘴"
+	_start_job()
+	_job.layer_progress = 0.45 * float(_job.total_layers)
+
+	var before_money := _state.money
+	var before_mult := _state.fail_rate_multiplier
+	var before_layer := _job.current_layer()
+	var before_recovery := _recovery_left
+
+	_debug_restart()
+
+	print("[verify] 类型=debug_build:%s" % str(OS.is_debug_build()))
+	print("[verify] 层号 %d -> %d" % [before_layer, _job.current_layer()])
+	print("[verify] 余额 %d -> %d" % [before_money, _state.money])
+	print("[verify] 失效率 ×%.2f -> ×%.2f" % [before_mult, _state.fail_rate_multiplier])
+	print("[verify] 恢复空窗 %.0f -> %.0f" % [before_recovery, _recovery_left])
+	var ok := _job.current_layer() == 0 \
+		and _state.money == before_money \
+		and is_equal_approx(_state.fail_rate_multiplier, before_mult) \
+		and _recovery_left == 0.0 \
+		and _last_outcome_text.is_empty()
+	print("[verify] 结论=%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit()
 
 
 func _process(delta: float) -> void:

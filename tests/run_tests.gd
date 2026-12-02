@@ -64,6 +64,8 @@ func _run_all() -> void:
 	_test_tune_is_a_gamble()
 	_test_run_state_applies_outcomes()
 	_test_repair_preserves_progress()
+	_test_every_restart_has_a_cost()
+
 
 
 func _test_initial_state() -> void:
@@ -438,6 +440,46 @@ func _test_repair_preserves_progress() -> void:
 	fresh.start()
 	_eq(fresh.current_layer(), 0, "调参重打/弃单后应从第 0 层开始")
 
+
+## 玩法内的每一次"重开"都必须付出点什么，否则最便宜的路径会支配所有选项。
+##
+## 背景：早先 `p1_restart`（R 键）直接调 `_start_job()`——不花钱、不改失效率、
+## 不等恢复窗口。结果"弃单"（赔 80 元，同样归零）被严格支配：玩家只要按 R，
+## 就永远不该点弃单。这个测试把"重开有代价"钉住。
+##
+## 现在 R 改名为 `p1_debug_restart`，并被 `OS.is_debug_build()` 挡在玩法外，
+## 所以玩法内能被称作"重开"的只剩弃单与调参重打。
+func _test_every_restart_has_a_cost() -> void:
+	var restarts: Array[PrintFailureAction.Action] = []
+	for a in PrintFailureAction.all_actions():
+		var o := PrintFailureAction.describe(a)
+		# 进度归零 = 本质上是"从头再来"
+		if o.keep_progress <= 0.0:
+			restarts.append(a)
+
+	_eq(restarts.size(), 2, "玩法内应只有两个「从头再来」的选项（弃单、调参重打）")
+
+	for a in restarts:
+		var o := PrintFailureAction.describe(a)
+		var costs_money := o.money_delta < 0
+		var costs_time := o.recovery_game_seconds > 0.0
+		var costs_future := (not is_equal_approx(o.fail_rate_multiplier, 1.0)) or o.is_gamble
+		_check(costs_money or costs_time or costs_future,
+			"「%s」归零进度却不付出任何代价（钱 / 时间 / 失效率），会支配其他选项"
+			% PrintFailureAction.action_name(a))
+
+	# 弃单必须有真实成本：它等待为 0、失效率不变，若不扣钱就是纯免费重开
+	var abandon := PrintFailureAction.describe(PrintFailureAction.Action.ABANDON)
+	_check(abandon.money_delta < 0,
+		"弃单不扣违约金的话，它就是免费的「重新开始」，玩家没有任何理由选别的高价选项")
+	_eq(abandon.recovery_game_seconds, 0.0, "弃单应当是零等待的")
+
+	# 调参重打不花钱，但必须用「时间 + 赌博风险」补上代价
+	var tune := PrintFailureAction.describe(PrintFailureAction.Action.TUNE_RETRY)
+	_eq(tune.money_delta, 0, "调参重打应当免费")
+	_check(tune.recovery_game_seconds > abandon.recovery_game_seconds,
+		"调参重打免费，就必须比弃单更耗时间，否则它同样支配弃单")
+	_check(tune.is_gamble, "调参重打要靠赌博风险来抵消免费")
 
 func _make_rng() -> RandomNumberGenerator:
 	var r := RandomNumberGenerator.new()

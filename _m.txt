@@ -1,0 +1,24 @@
+fix(p4b): stop the R key from making the abandon option pointless
+
+R called _start_job() directly: no money, no fail-rate change, no recovery wait.
+Abandon costs 80 and also resets to layer 0, so R strictly dominated it. Once a
+player learned the key, abandon was a dead option and the most expensive choices
+had a free escape hatch.
+
+R is now p1_debug_restart, guarded by OS.is_debug_build(). Release builds ignore
+it with a push_warning. It stays because I need fast reruns during acceptance,
+but it is no longer part of the game: in-game restarts go through the four
+options, and abandon is the only zero-wait one.
+
+Debug restart also clears the recovery window and the last-outcome line, which
+it previously left behind, so a fresh job could stay blocked by a countdown that
+referenced the previous job.
+
+Tests: 296. New _test_every_restart_has_a_cost asserts that any option which
+resets progress pays in money, time or fail rate, that abandon specifically
+charges money, and that tune being free is offset by a longer wait than abandon
+plus the gamble. Verified by setting ABANDON_MONEY to 0: three failures, two of
+them from the new test.
+
+Checked in-engine with --verify-debug-restart: layer 81 -> 0, money 380 -> 380,
+fail rate x0.70 -> x0.70, recovery 500 -> 0.
