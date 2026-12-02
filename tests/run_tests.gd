@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 ## 无第三方依赖的单元测试运行器（Godot 原生 SceneTree 脚本）。
 ##
 ## 为什么不用 GUT：GUT 需要 addons 目录且 CI 要额外拉取依赖；P1 阶段只有
@@ -66,6 +66,12 @@ func _run_all() -> void:
 	_test_repair_preserves_progress()
 	_test_every_restart_has_a_cost()
 	_test_debug_fail_rate_multiplier_is_transparent()
+	_test_order_deadlines_create_pressure()
+	_test_order_settlement_monotonic()
+	_test_breach_differs_from_late()
+	_test_settlement_applies_to_run_state()
+	_test_late_never_beats_on_time()
+	_test_early_bonus_is_bounded()
 
 
 
@@ -511,6 +517,142 @@ func _test_debug_fail_rate_multiplier_is_transparent() -> void:
 	# 关键：调试倍率只作用于本次任务构造，不得写回 FarmRunState
 	_check(is_equal_approx(st.fail_rate_multiplier, 1.0),
 		"调试倍率绝不能污染 FarmRunState.fail_rate_multiplier（否则影响后续所有任务）")
+
+
+## P5：三类订单的时限必须真的产生张力。
+##
+## 整单耗时（标准档）= 180 层 × 60 秒 / 3600 = 3.00h
+##                     过载 1.8× = 1.67h，静默 0.8× = 3.75h
+##
+## 如果三类时限都 > 3.75h，那玩家永远用静默档躺赢；如果都 < 1.67h，则必输。
+## 这个测试钉住"每一类都能被某个档位赶上，但不是所有档位都赶得上"。
+func _test_order_deadlines_create_pressure() -> void:
+	var full_h := 180.0 * 60.0 / 3600.0   # 3.00h
+	var fastest_tier: float = PrintSpeedTier.by_id(&"overdrive").speed_multiplier
+	var silent_tier: float = PrintSpeedTier.by_id(&"silent").speed_multiplier
+	var fastest := full_h / fastest_tier
+	_eq(OrderDef.presets().size(), 3, "应有三类订单模板")
+
+	for o in OrderDef.presets():
+		_check(o.deadline_h >= fastest,
+			"%s 的时限 %.1fh 短于最快的过载档耗时 %.2fh，玩家无解" % [
+				o.display_name, o.deadline_h, fastest])
+
+	# 三类的时限必须各不相同，否则"选订单"没有区别
+	var seen: Array[float] = []
+	for o in OrderDef.presets():
+		_check(not seen.has(o.deadline_h),
+			"%s 的时限与另一单相同，玩家没有选择" % o.display_name)
+		seen.append(o.deadline_h)
+
+	# 关键断言：展会单必须逼玩家到过载档——标准档追不上
+	var expo := OrderDef.by_id(&"expo_showpiece")
+	_check(full_h > expo.deadline_h,
+		"展会单（%.1fh）应当用标准档（%.2fh）赶不上，否则没有压力" % [
+			expo.deadline_h, full_h])
+	_check(full_h / fastest_tier <= expo.deadline_h,
+		"展会单必须能被过载档赶上，否则是必输题")
+
+	# 散客单应当放宽到静默档也能过
+	var trade := OrderDef.by_id(&"trade_bench")
+	_check(full_h / silent_tier <= trade.deadline_h,
+		"散客单应当允许静默档完成，用来做安全选项")
+
+
+## 结算金额必须随交付时间单调变化——提前得越多越多钱，超时就掉一半。
+func _test_order_settlement_monotonic() -> void:
+	var o := OrderDef.by_id(&"enterprise_batch")   # 3.5h / 300 / 早鸟 15%
+
+	# 提前 2h
+	var early := OrderSettlement.deliver(o, 1.0)
+	# 卡点交付
+	var on_time := OrderSettlement.deliver(o, 3.5)
+	# 超时 1h
+	var late := OrderSettlement.deliver(o, 4.5)
+
+	_check(early.payment > on_time.payment,
+		"提前交付应比卡点多拿钱（%d vs %d）" % [early.payment, on_time.payment])
+	_check(on_time.payment > late.payment,
+		"按期应比超时多拿钱（%d vs %d）" % [on_time.payment, late.payment])
+
+	# 卡点交付没有提前奖励
+	_eq(on_time.early_bonus, 0, "卡点交付不应有提前奖励")
+	_eq(on_time.payment, o.reward_base, "卡点交付应拿到基础报酬全额")
+
+	# 提前奖励公式
+	_eq(early.early_bonus, int(o.reward_base * 0.15 * 2.5),
+		"提前 2.5h 的奖励应为 基础报酬 × 15%% × 2.5")
+
+	# 超时报酬是基础的四成，且绝不倒扣（客户仍收货）
+	_eq(late.payment, int(o.reward_base * 0.35), "超时交付只得基础报酬的 35%")
+	_check(late.payment > 0, "超时交付不应为负数——那是违约的惩罚，不是超时")
+
+
+## 超时绝不能比任何一张按期交付的单更赚。
+##
+## 否则最优解就是：无视时限，专挑报酬最高的展会单慢慢打，让它超时。
+## 这样时限不但不构成压力，反而在奖励拖延。
+func _test_late_never_beats_on_time() -> void:
+	# 每张单在"能按期的最快速度"下的收益
+	var on_time_pays: Array[int] = []
+	for o in OrderDef.presets():
+		on_time_pays.append(OrderSettlement.deliver(o, 0.0).payment)
+	var worst_on_time := 999999
+	for p in on_time_pays:
+		worst_on_time = mini(worst_on_time, p)
+
+	for o in OrderDef.presets():
+		var late := OrderSettlement.deliver(o, o.deadline_h + 10.0)
+		_check(late.payment < worst_on_time,
+			"%s 超时可得 %d 元，不低于任何按期交付的最低值 %d 元——玩家会故意拖延"
+			% [o.display_name, late.payment, worst_on_time])
+
+
+## 违约与超时必须是两种不同的后果，否则"弃单"和"晚点交"会混为一谈。
+func _test_breach_differs_from_late() -> void:
+	var o := OrderDef.by_id(&"expo_showpiece")
+	var late := OrderSettlement.deliver(o, 5.0)
+	var bad := OrderSettlement.breach(o)
+
+	_check(bad.payment < 0, "违约必须倒扣钱（实际 %d）" % bad.payment)
+	_eq(bad.payment, -o.penalty, "违约扣的就是罚金")
+	_check(late.payment > bad.payment,
+		"超时交付（%d）必须好过违约（%d），否则玩家不如直接弃单" % [
+			late.payment, bad.payment])
+	_check(bad.breached and not late.breached, "违约标记应当只在违约时为真")
+
+
+## 结算必须真的改到余额与统计，否则 UI 显示的和实际是两回事。
+func _test_settlement_applies_to_run_state() -> void:
+	var st := FarmRunState.new()
+	var start := st.money
+	var o := OrderDef.by_id(&"trade_bench")
+
+	st.apply_settlement(OrderSettlement.deliver(o, 2.0))
+	_check(st.money > start, "按期交付后余额应增加（%d -> %d）" % [start, st.money])
+	_eq(st.orders_delivered, 1, "交付计数")
+	_eq(st.orders_on_time, 1, "按期计数")
+
+	var after_deliver := st.money
+	st.apply_settlement(OrderSettlement.breach(o))
+	_check(st.money < after_deliver, "违约后余额应减少")
+	_eq(st.orders_breached, 1, "违约计数")
+
+	# total_earned 只累加正收益，不混入违约金
+	_eq(st.total_earned, st.money - start + o.penalty,
+		"累计收入应为 (当前余额 - 初始余额 + 已扣罚金)")
+
+
+## 提前奖励不能让玩家"无限刷"——提前量超过时限本身时应当封顶在时限内。
+func _test_early_bonus_is_bounded() -> void:
+	var o := OrderDef.by_id(&"expo_showpiece")   # 2h 时限
+	# 0 秒完成（理论上不可能，但防御性检查）
+	var instant := OrderSettlement.deliver(o, 0.0)
+	var max_bonus := int(o.reward_base * o.early_bonus_per_hour * o.deadline_h)
+	_eq(instant.early_bonus, max_bonus,
+		"提前奖励上限应为 基础报酬 × 比率 × 时限（不能超过时限本身）")
+	_check(instant.payment == o.reward_base + max_bonus,
+		"最早交付 = 基础报酬 + 满额奖励")
 
 func _make_rng() -> RandomNumberGenerator:
 	var r := RandomNumberGenerator.new()

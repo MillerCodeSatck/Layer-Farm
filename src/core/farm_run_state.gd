@@ -21,6 +21,12 @@ var fail_rate_multiplier: float = 1.0
 var jobs_completed: int = 0
 var jobs_failed: int = 0
 var total_spent: int = 0
+## P5：订单统计
+var orders_delivered: int = 0
+var orders_on_time: int = 0
+var orders_late: int = 0
+var orders_breached: int = 0
+var total_earned: int = 0
 ## 已应用的处置次数，按 PrintFailureAction.Action 计
 var action_counts: Dictionary = {}
 
@@ -34,6 +40,27 @@ func apply(outcome: PrintFailureOutcome) -> void:
 
 func record_action(action: int) -> void:
 	action_counts[action] = int(action_counts.get(action, 0)) + 1
+
+
+## 应用一次订单结算。返回本次净收益（供 UI 直接显示）。
+##
+## 单独一个入口而不是让 UI 自己改 money，是为了让"结算"只有一条路径可被测试。
+func apply_settlement(r: OrderSettlement.Result) -> int:
+	money += r.payment
+	if r.payment > 0:
+		total_earned += r.payment
+	elif r.payment < 0:
+		total_spent += -r.payment
+
+	if r.breached:
+		orders_breached += 1
+	else:
+		orders_delivered += 1
+		if r.on_time:
+			orders_on_time += 1
+		else:
+			orders_late += 1
+	return r.payment
 
 
 func record_completed() -> void:
@@ -60,4 +87,9 @@ func reset() -> void:
 	jobs_completed = 0
 	jobs_failed = 0
 	total_spent = 0
+	total_earned = 0
+	orders_delivered = 0
+	orders_on_time = 0
+	orders_late = 0
+	orders_breached = 0
 	action_counts.clear()

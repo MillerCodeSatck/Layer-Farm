@@ -51,6 +51,16 @@ var _recovery_left: float = 0.0
 ## 上一次处置的结果说明，显示在状态栏
 var _last_outcome_text: String = ""
 
+## P5：当前订单。原型期只有一单在手，做完自动换下一类（轮转）。
+var _order: OrderDef = null
+## 本单已耗游戏小时（从下单起算）。炒面重打、恢复空窗都算在内。
+## 这是"打印得快有没有意义"的唯一度量。
+var _order_elapsed_h: float = 0.0
+## 轮转用的索引：序 → 散客 → 企业 → 展会 → 散客……
+var _order_index: int = -1
+## 订单结算结果，显示在状态栏
+var _last_settlement_text: String = ""
+
 
 func _ready() -> void:
 	_rng = RandomNumberGenerator.new()
@@ -73,6 +83,9 @@ func _ready() -> void:
 	# 验收辅助：--print-fail-rate 打印实际生效的失败率与整单炒面率后退出
 	if OS.get_cmdline_user_args().has("--print-fail-rate"):
 		_print_fail_rate.call_deferred()
+	# 验收辅助：--verify-orders 用三档速度实跑三类订单，打印结算结果后退出
+	if OS.get_cmdline_user_args().has("--verify-orders"):
+		_verify_orders.call_deferred()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -81,7 +94,13 @@ func _ready() -> void:
 ##
 ## keep_ratio > 0 时用于"维修/换喷嘴"：保留已打进度继续打同一件，
 ## 而不是从第 0 层重来。这是四选一里有代价、有回报的关键区别之一。
-func _start_job(keep_ratio: float = 0.0) -> void:
+func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
+	# new_order 只由"弃单"和首单触发：换一件新活、重新计时。
+	# 调参重打（keep_ratio=0）是**同一单从头打**，订单与计时都不该重置——
+	# 否则玩家靠"调参重打"就能无限刷新交付时限，时限就不再是压力。
+	if new_order or _order == null:
+		_advance_order()
+
 	var model := load("res://data/prototype/model_p1.tres")
 	var printer := load("res://data/prototype/printer_p1.tres")
 	var layers := 180
@@ -113,6 +132,47 @@ func _start_job(keep_ratio: float = 0.0) -> void:
 ## "界面写的失效率"和"任务真正用的失效率"对不上。
 func _effective_fail_rate() -> float:
 	return _state.effective_fail_rate(_base_fail_rate) * _debug_fail_mult
+
+
+## 换下一单。原型期按"散客 → 企业 → 展会"轮转，让一次试玩能碰到三类时限。
+func _advance_order() -> void:
+	var all := OrderDef.presets()
+	_order_index = (_order_index + 1) % all.size()
+	_order = all[_order_index]
+	_order_elapsed_h = 0.0
+	_last_settlement_text = ""
+
+
+## 本单已耗游戏小时。炒面、恢复空窗、重打全算——这正是"失败会花钱"的路径。
+func _order_hours() -> float:
+	return _order_elapsed_h
+
+
+## 按模型参数算"这一单从头打到尾要多少游戏小时"（标准档）。
+func _full_job_hours() -> float:
+	if _job == null:
+		return 0.0
+	return float(_job.total_layers) * float(_job.seconds_per_layer) / 3600.0
+
+
+## 本单打完，结算。
+##
+## 结算后立刻换下一单（`_start_job(0, true)`），让原型节奏不断；
+## 上一单的结算文字保留在状态栏，玩家能看到自己刚赚了多少。
+func _settle_order() -> void:
+	if _order == null:
+		return
+	var r := OrderSettlement.deliver(_order, _order_elapsed_h)
+	var paid := _state.apply_settlement(r)
+	var text := "【%s】%s" % [_order.display_name, r.summary]
+	var stats := "余额 %d，交付 %d 单（按期 %d / 超时 %d / 违约 %d）" % [
+		_state.money, _state.orders_delivered,
+		_state.orders_on_time, _state.orders_late, _state.orders_breached]
+	# 先开下一单（_advance_order 会清结算文字），再把文字写回去
+	_start_job(0.0, true)
+	_last_settlement_text = text
+	print("[order] %s 用时 %.2fh / 时限 %.1fh -> %+d 元，%s"
+		% [r.order.display_name, r.delivered_h, r.order.deadline_h, paid, stats])
 
 
 func _push_view_state() -> void:
@@ -181,6 +241,15 @@ func _refresh_status() -> void:
 	else:
 		lines.append("第 %d / %d 层" % [_job.current_layer(), _job.total_layers])
 
+	# P5：订单行。剩余时间是本作唯一"时间压力"的可见来源。
+	if _order != null:
+		var left := OrderSettlement.hours_left(_order, _order_elapsed_h)
+		var mark := "" if left > 0.0 else "  ⚠已超时"
+		lines.append("【%s】%s  剩余 %.1fh / 共 %.1fh%s" % [
+			_order.display_name,
+			OrderDef.client_type_name(_order.client_type),
+			left, _order.deadline_h, mark])
+
 	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
 
 	# 调试倍率必须显眼，否则下次验收会误以为平衡数值被改了
@@ -197,6 +266,8 @@ func _refresh_status() -> void:
 		lines.append("%s（累计已改 %+d%%）" % [eff_text, int(eff_pct - 100.0)])
 
 	lines.append("进度：%d%%" % int(_job.progress_ratio() * 100.0))
+	if not _last_settlement_text.is_empty():
+		lines.append(_last_settlement_text)
 	if not _last_outcome_text.is_empty() and _recovery_left > 0.0:
 		lines.append("→ " + _last_outcome_text)
 
@@ -274,7 +345,17 @@ func _choose_action(action: String) -> void:
 		var keep := _job.progress_ratio() * outcome.keep_progress if _job != null else 0.0
 		_start_job(keep)
 	else:
-		_start_job(0.0)
+		# 弃单：按**订单自己的**违约金结算，而不是 PrintFailureAction 里那个
+		# 固定 80 元。展会单违约罚 260、散客只罚 60——订单不同，代价就不同。
+		# _state.apply(outcome) 里已扣的 80 元在这里冲正，避免重复扣。
+		if _order != null:
+			var r := OrderSettlement.breach(_order, "弃单")
+			_state.money += PrintFailureAction.ABANDON_MONEY  # 冲正固定部分
+			var paid := _state.apply_settlement(r)
+			_last_settlement_text = "【%s】%s" % [_order.display_name, r.summary]
+			print("[order] %s -> %+d 元（违约金），余额 %d" % [
+				r.order.display_name, paid, _state.money])
+		_start_job(0.0, true)
 
 
 func _parse_action(name: String) -> int:
@@ -317,14 +398,8 @@ func _setup_capture() -> void:
 	for arg in OS.get_cmdline_user_args():
 		if arg == "--capture-fail":
 			_capture_fail = true
-	# --verify-debug-restart：验证 R 键（p1_debug_restart）的行为边界，
-	# 打印前后状态后退出。用于确认它在调试构建里可用、且不扣钱不改失效率。
 
 
-## 验证 R 键（`p1_debug_restart`）的边界。
-##
-## 期望：调试构建下可用；**不扣钱、不改失效率**（它是调试工具，不是玩法选项）；
-## 会把恢复空窗清零，方便验收时立刻重跑。
 ## 打印当前实际生效的失败率与整单炒面率，然后退出。
 ## 用于确认 `--fail-rate-mult` 生效且没有污染正式数值。
 func _print_fail_rate() -> void:
@@ -343,6 +418,53 @@ func _print_fail_rate() -> void:
 	get_tree().quit()
 
 
+## 验证订单闭环：三类订单 × 三档速度，打印"能否按期"。
+##
+## 这是 P5 的验收依据——必须一眼看出"展会单用标准档必然超时"，
+## 否则时限就没构成压力。
+func _verify_orders() -> void:
+	var full_h := _full_job_hours()
+	print("[orders] 整单标准档耗时 %.2fh，余额 %d" % [full_h, _state.money])
+	for speed_id in [&"standard", &"overdrive", &"silent"]:
+		var t := PrintSpeedTier.by_id(speed_id)
+		var cost_h := full_h / t.speed_multiplier
+		for o in OrderDef.presets():
+			var r := OrderSettlement.deliver(o, cost_h)
+			print("[orders] %-4s %-8s 用时 %.2fh / 限 %.1fh -> %s %+d 元" % [
+				t.display_name, o.display_name, cost_h, o.deadline_h,
+				"按期" if r.on_time else "超时", r.payment])
+	# 再跑一遍完整闭环：连做 3 单，验证余额真的在累积
+	_verify_order_loop()
+	get_tree().quit()
+
+
+## 连做 3 单，验证结算真的把余额推上去、统计真的在累加。
+func _verify_order_loop() -> void:
+	var st := FarmRunState.new()
+	var total_h := _full_job_hours()
+	var scenarios := [
+		[&"trade_bench", &"silent"],
+		[&"enterprise_batch", &"standard"],
+		[&"expo_showpiece", &"overdrive"],
+	]
+	print("[loop] 起始余额 %d" % st.money)
+	for sc in scenarios:
+		var o := OrderDef.by_id(sc[0])
+		var t := PrintSpeedTier.by_id(sc[1])
+		var cost_h := total_h / t.speed_multiplier
+		var before := st.money
+		var paid := st.apply_settlement(OrderSettlement.deliver(o, cost_h))
+		print("[loop] %-8s @%-4s 用时 %.2fh -> %+d 元（%d -> %d）" % [
+			o.display_name, t.display_name, cost_h, paid, before, st.money])
+	print("[loop] 合计：余额 %d，交付 %d（按期 %d / 超时 %d / 违约 %d），累计收入 %d" % [
+		st.money, st.orders_delivered, st.orders_on_time, st.orders_late,
+		st.orders_breached, st.total_earned])
+
+
+## 验证 R 键（`p1_debug_restart`）的行为边界。
+##
+## 期望：调试构建下可用；**不扣钱、不改失效率**（它是调试工具，不是玩法选项）；
+## 会把恢复空窗清零，方便验收时立刻重跑。
 func _verify_debug_restart() -> void:
 	# 先伪造一个"亏过钱、改过失效率、还在恢复空窗"的局面
 	_state.money = 380
@@ -402,6 +524,8 @@ func _process(delta: float) -> void:
 	# 恢复空窗：维修/换喷嘴期间不推进打印。这是"维修耗时间"的实际体现。
 	if _recovery_left > 0.0:
 		_recovery_left = maxf(0.0, _recovery_left - delta * REAL_SECONDS_TO_GAME_SECONDS)
+		# 等维修同样消耗订单时限——维修贵的不只是钱
+		_order_elapsed_h += delta * REAL_SECONDS_TO_GAME_SECONDS / 3600.0
 		if _recovery_left <= 0.0:
 			_last_outcome_text = ""
 		_refresh_status()
@@ -409,9 +533,12 @@ func _process(delta: float) -> void:
 		return
 	if _job.is_active() and not _watching:
 		_job.advance(delta * REAL_SECONDS_TO_GAME_SECONDS, _tier)
-		# 完成统计：状态刚变成 DONE 时记一次
+		# 打印时间按档位计入订单时限（过载省的是真时间）
+		_order_elapsed_h += (delta * REAL_SECONDS_TO_GAME_SECONDS * _tier.speed_multiplier) / 3600.0
+		# 完成统计：状态刚变成 DONE 时记一次，并立即结算
 		if _job.state == PrintJob.State.DONE:
 			_state.record_completed()
+			_settle_order()
 		_refresh_status()
 	_push_view_state()
 
