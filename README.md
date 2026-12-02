@@ -63,6 +63,19 @@
 
 需要 **Godot 4.4+**（GDScript，无需 .NET 版）。
 
+### 方式一：双击运行（Windows，最省事）
+
+仓库根目录有两个批处理文件：
+
+| 文件 | 作用 |
+|-|-|
+| `run.bat` | 直接进游戏（无需打开编辑器） |
+| `edit.bat`  | 打开 Godot 编辑器（可看场景/脚本，按 F5 运行） |
+
+> 若 Godot 不在 `D:\godot\`，用记事本打开 `.bat`，改掉 `set "GODOT=..."` 那一行。
+
+### 方式二：命令行
+
 ```bash
 git clone https://github.com/MillerCodeSatck/Layer-Farm.git
 cd Layer-Farm

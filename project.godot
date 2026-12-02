@@ -1,8 +1,16 @@
 ; Engine configuration file.
-; 《层积农场》Layer Farm — 原型 P1：2.5D 层积打印演出 Demo
-; 生成于 Godot 4.x；手工维护，改动需谨慎。
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
 
 config_version=5
+
+[animation]
+
+compatibility/default_parent_skeleton_in_mesh_instance_3d=true
 
 [application]
 
@@ -10,7 +18,7 @@ config/name="Layer Farm"
 config/description="Layer Farm prototype P1 — 2.5D layer-stacking print visual test."
 config/version="0.1.0"
 run/main_scene="res://scenes/prototype/p1_print_demo.tscn"
-config/features=PackedStringArray("4.4", "GL Compatibility")
+config/features=PackedStringArray("4.7", "GL Compatibility")
 config/license_name="GPL-3.0-or-later"
 config/license_text="Layer Farm is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version."
 
