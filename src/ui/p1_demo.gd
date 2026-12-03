@@ -232,23 +232,29 @@ func _refresh_status() -> void:
 	if _status == null or _job == null:
 		return
 	var lines: Array[String] = []
-	if _recovery_left > 0.0:
-		lines.append("维修中……剩余 %d 游戏秒" % int(_recovery_left))
-	elif _job.state == PrintJob.State.FAILED:
-		lines.append("第 %d 层炒面了。" % _fail_layer)
-	elif _job.state == PrintJob.State.DONE:
-		lines.append("打完了。这一批可以收了。")
-	else:
-		lines.append("第 %d / %d 层" % [_job.current_layer(), _job.total_layers])
-
-	# P5：订单行。剩余时间是本作唯一"时间压力"的可见来源。
+	# 订单剩余时间（本作唯一的时间压力来源）。低于 0 即已超时。
+	var order_left := 0.0
+	var order_mark := ""
 	if _order != null:
-		var left := OrderSettlement.hours_left(_order, _order_elapsed_h)
-		var mark := "" if left > 0.0 else "  ⚠已超时"
-		lines.append("【%s】%s  剩余 %.1fh / 共 %.1fh%s" % [
+		order_left = OrderSettlement.hours_left(_order, _order_elapsed_h)
+		order_mark = "" if order_left > 0.0 else " ⚠超时"
+
+	if _recovery_left > 0.0:
+		lines.append("维修中……剩余 %d 游戏秒%s" % [int(_recovery_left), order_mark])
+	elif _job.state == PrintJob.State.FAILED:
+		lines.append("第 %d 层炒面了。%s" % [_fail_layer, order_mark])
+	elif _job.state == PrintJob.State.DONE:
+		lines.append("打完了。这一批可以收了。%s" % order_mark)
+	else:
+		lines.append("第 %d / %d 层   剩余 %.1fh%s" % [
+			_job.current_layer(), _job.total_layers, order_left, order_mark])
+
+	# P5：订单行（去掉原来的"剩余时间"，已并入层数行，避免重复）
+	if _order != null:
+		lines.append("【%s】%s  交付时限 %.1fh" % [
 			_order.display_name,
 			OrderDef.client_type_name(_order.client_type),
-			left, _order.deadline_h, mark])
+			_order.deadline_h])
 
 	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
 
