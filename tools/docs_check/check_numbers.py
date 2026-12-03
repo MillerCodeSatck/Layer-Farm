@@ -1,0 +1,100 @@
+"""文档与代码数值一致性校验。
+
+GDD 里写的每个玩法数字，都必须在源码里有出处且完全相同。
+目的：防止"文档写着 3.5h，代码改成 3.0h 却没人发现"这类漂移。
+
+用法（从仓库根目录）：
+    python tools/docs_check/check_numbers.py
+
+SPDX-License-Identifier: GPL-3.0-or-later
+"""
+import pathlib
+import re
+import sys
+
+# 允许从仓库根目录调用；脚本所在目录是 tools/docs_check/
+root = pathlib.Path(__file__).resolve().parents[2]
+gdd = (root / "docs" / "GDD.md").read_text(encoding="utf-8")
+order = (root / "src/core/order_def.gd").read_text(encoding="utf-8")
+tier = (root / "src/core/print_speed_tier.gd").read_text(encoding="utf-8")
+action = (root / "src/core/print_failure_action.gd").read_text(encoding="utf-8")
+settle = (root / "src/core/order_settlement.gd").read_text(encoding="utf-8")
+printer = (root / "data/prototype/printer_p1.tres").read_text(encoding="utf-8")
+
+checks = []
+
+
+def src_value(text: str, pattern: str, label: str) -> str:
+    m = re.search(pattern, text)
+    if not m:
+        checks.append((label, False, "源码中找不到"))
+        return ""
+    return m.group(1)
+
+
+# --- 订单参数：GDD 表 vs order_def.gd ---
+def check_order(gdd_row: str, gd_key: str, field: str, label: str) -> None:
+    global checks
+    src = src_value(order, rf"{gd_key}\.{field}\s*=\s*([\d.]+)", f"{label} 源码")
+    gdd_ok = gdd_row in gdd
+    src_ok = bool(src)
+    match = bool(src) and src in gdd
+    checks.append((label, gdd_ok and src_ok and match,
+                   f"GDD行存在={gdd_ok} 源码值={src or '?'} 值出现在GDD={match}"))
+
+
+check_order("| 散客 trade | 4.0h | 180 | 60 | 10%/h |", "trade", "deadline_h", "散客时限")
+checks.append(("散客报酬", "trade.reward_base = 180" in order and "| 180 |" in gdd, ""))
+checks.append(("散客违约金", "trade.penalty = 60" in order and "| 60 |" in gdd, ""))
+checks.append(("散客早鸟", "trade.early_bonus_per_hour = 0.10" in order and "10%/h" in gdd, ""))
+
+checks.append(("企业时限 3.5", "ent.deadline_h = 3.5" in order and "| 企业 enterprise | 3.5h" in gdd, ""))
+checks.append(("企业报酬 300", "ent.reward_base = 300" in order and "| 300 |" in gdd, ""))
+checks.append(("企业违约金 150", "ent.penalty = 150" in order and "| 150 |" in gdd, ""))
+checks.append(("企业早鸟 15%", "ent.early_bonus_per_hour = 0.15" in order and "15%/h" in gdd, ""))
+
+checks.append(("展会时限 2.0", "expo.deadline_h = 2.0" in order and "| 展会 expo | 2.0h" in gdd, ""))
+checks.append(("展会报酬 520", "expo.reward_base = 520" in order and "| 520 |" in gdd, ""))
+checks.append(("展会违约金 260", "expo.penalty = 260" in order and "| 260 |" in gdd, ""))
+checks.append(("展会早鸟 20%", "expo.early_bonus_per_hour = 0.20" in order and "20%/h" in gdd, ""))
+
+# --- 三档速度 ---
+checks.append(("过载 1.8x/3.5x",
+               'PrintSpeedTier.new(&"overdrive", "过载", 1.8, 3.5, 1.6)' in tier
+               and "| 过载 | 1.8× | ×3.5" in gdd, ""))
+checks.append(("静默 0.8x/0.6x",
+               'PrintSpeedTier.new(&"silent", "静默", 0.8, 0.6, 0.5)' in tier
+               and "| 静默 | 0.8×（但降低磨损） | ×0.6" in gdd, ""))
+
+# --- 基础失败率 ---
+checks.append(("基础失败率 0.06",
+               "base_fail_rate = 0.06" in printer and "0.06/h" in gdd, ""))
+
+# --- 四选一参数 ---
+for label, const, gdd_frag in [
+    ("维修扣款 40", "REPAIR_MONEY := -40", "| 维修 | −40 |"),
+    ("维修保留 60%", "REPAIR_KEEP := 0.60", "60%"),
+    ("换喷嘴扣款 120", "NOZZLE_MONEY := -120", "| 换喷嘴 | −120 |"),
+    ("换喷嘴倍率 0.70", "NOZZLE_FAIL_MULT := 0.70", "×0.70"),
+    ("调参成功 0.60", "TUNE_SUCCESS_FAIL_MULT := 0.60", "×0.60"),
+    ("调参失败 1.20", "TUNE_FAIL_FAIL_MULT := 1.20", "×1.20"),
+    ("弃单扣款 80", "ABANDON_MONEY := -80", "| 弃单 | −80 |"),
+]:
+    checks.append((label, const in action and gdd_frag in gdd, ""))
+
+# --- 结算比例 35% ---
+checks.append(("超时 35%", "order.reward_base * 0.35" in settle and "35%" in gdd, ""))
+
+# --- 输出 ---
+bad = 0
+for label, ok, detail in checks:
+    mark = "OK  " if ok else "FAIL"
+    if not ok:
+        bad += 1
+    print(f"  [{mark}] {label}" + (f"  ({detail})" if detail and not ok else ""))
+
+print()
+if bad:
+    print(f"{bad} 项不一致")
+    sys.exit(1)
+print(f"全部 {len(checks)} 项文档与代码一致")

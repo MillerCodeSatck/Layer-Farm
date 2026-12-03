@@ -33,6 +33,13 @@ jobs:
       - name: Render composition preview
         run: python tools/preview/render_stack_preview.py --out /tmp/preview_stack.png
 
+      # 文档漂移检查：GDD 里写的数值必须与源码一致，表格/链接必须合法。
+      # 改了平衡数值却忘了改文档，这里会红。
+      - name: Check docs match code
+        run: |
+          python tools/docs_check/check_numbers.py
+          python tools/docs_check/check_structure.py
+
       - uses: actions/upload-artifact@v4
         with:
           name: preview-stack
