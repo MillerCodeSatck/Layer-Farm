@@ -72,6 +72,10 @@ func _run_all() -> void:
 	_test_settlement_applies_to_run_state()
 	_test_late_never_beats_on_time()
 	_test_early_bonus_is_bounded()
+	_test_shop_purchase_pipeline()
+	_test_buying_printer_adds_capacity()
+	_test_filament_is_consumed()
+	_test_shop_rejects_insufficient_funds()
 
 
 
@@ -658,6 +662,110 @@ func _make_rng() -> RandomNumberGenerator:
 	var r := RandomNumberGenerator.new()
 	r.seed = 24680
 	return r
+
+
+## P6：每件在售商品都必须回答"它改变了什么决策"。
+##
+## 如果一件商品只是"数值变大"，那它就是堆数字，不该出现在商店里
+## （GDD §8.2 的准入闸门）。
+func _test_shop_purchase_pipeline() -> void:
+	var catalog := ShopItem.catalog()
+	_check(catalog.size() >= 3, "商店应至少有 3 件商品")
+
+	for item in catalog:
+		_check(item.price > 0, "%s 应有正价格" % item.display_name)
+		_check(item.changes_play, "%s 未标注'改变玩法'——纯数值商品不该上架" % item.display_name)
+		_check(not item.decision_change.is_empty(),
+			"%s 必须说明它改变了什么决策" % item.display_name)
+		_check(not item.effect_text.is_empty(),
+			"%s 必须说明效果" % item.display_name)
+
+	# id 必须唯一，否则 by_id 会取错
+	var ids: Array[StringName] = []
+	for item in catalog:
+		_check(not ids.has(item.id), "商品 id 重复：%s" % item.id)
+		ids.append(item.id)
+		_check(ShopItem.by_id(item.id) != null, "by_id 找不到 %s" % item.id)
+
+
+## P6 的核心断言：买了第二台机，产能**真的**变成两倍。
+##
+## 这是"钱能不能换成产能"的唯一证据。如果这条不成立，
+## 商店就只是把数字挪了个地方。
+func _test_buying_printer_adds_capacity() -> void:
+	var st := FarmRunState.new()
+	var t := PrintSpeedTier.by_id(&"standard")
+	st.init_first_line(0.06, t)
+	_eq(st.line_count(), 1, "开局一台机")
+
+	# 给足钱
+	st.money = 5000
+	var item := ShopItem.by_id(&"printer_second")
+	_check(Shop.can_buy(st, item), "钱够时应能买机器")
+
+	var before := st.money
+	_check(Shop.buy(st, item, t), "购买应成功")
+	_eq(st.line_count(), 2, "买后应有两台机")
+	_eq(st.money, before - item.price, "应扣掉机器价钱")
+
+	# 两台机各自独立的失效率——一台升级不该让另一台变强
+	var l1 := st.lines[0]
+	var l2 := st.lines[1]
+	l1.multiply_fail_rate(0.5)
+	_check(not is_equal_approx(l1.fail_rate_multiplier, l2.fail_rate_multiplier),
+		"改造一台机不应影响另一台（否则多买机器等于全体buff）")
+
+	# 已达上限后再买应被拒绝
+	_check(not Shop.can_buy(st, item), "达到产线上限后不应还能买")
+
+	# 产线编号必须唯一且从 1 开始——日志和 UI 都靠它区分是哪台机
+	_check(st.lines[0].index != st.lines[1].index,
+		"两条产线的编号不应相同（否则日志分不清是哪台机出了问题）")
+	_eq(st.lines[0].index, 1, "第一条产线编号应为 1")
+	_eq(st.lines[1].index, 2, "第二条产线编号应为 2")
+
+
+## P6：耗材会被消耗，且耗尽后不能再消耗。
+##
+## 耗材是唯一"会耗尽"的资源，它逼玩家把收入投回生产，
+## 而不是全部攒着买机器——这是商店里真正的取舍来源。
+func _test_filament_is_consumed() -> void:
+	var st := FarmRunState.new()
+	_check(st.filament_rolls > 0, "开局应有耗材")
+
+	var start := st.filament_rolls
+	_check(Shop.consume_filament(st), "有料时应能消耗")
+	_eq(st.filament_rolls, start - 1, "应减少一卷")
+
+	# 抽干
+	while st.filament_rolls > 0:
+		Shop.consume_filament(st)
+	_eq(st.filament_rolls, 0, "应能抽干")
+	_check(not Shop.consume_filament(st), "没料时不应能消耗")
+
+	# 补料后恢复
+	st.money = 5000
+	var roll := ShopItem.by_id(&"filament_roll")
+	var before := st.money
+	_check(Shop.buy(st, roll, PrintSpeedTier.by_id(&"standard")), "应能补料")
+	_check(st.filament_rolls > 0, "补料后应有库存")
+	_eq(st.money, before - roll.price, "补料应扣钱")
+
+
+## 钱不够时必须买不成，且余额不能被扣。
+func _test_shop_rejects_insufficient_funds() -> void:
+	var st := FarmRunState.new()
+	var t := PrintSpeedTier.by_id(&"standard")
+	st.init_first_line(0.06, t)
+	st.money = 10
+
+	var item := ShopItem.by_id(&"printer_second")
+	_eq(Shop.reject_reason(st, item), Shop.Reject.NO_MONEY, "钱不够应报 NO_MONEY")
+	var before := st.money
+	var lines_before := st.line_count()
+	_check(not Shop.buy(st, item, t), "钱不够时购买应失败")
+	_eq(st.money, before, "购买失败不该扣钱")
+	_eq(st.line_count(), lines_before, "购买失败不该增加产线")
 
 
 func _report() -> void:

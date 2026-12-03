@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+## 商店购买的逻辑层（P6）。决定"能不能买、买了发生什么"。
+##
+## 与 UI 分开的原因同 P4b：购买后的状态变化要能被单测断言，
+## 而不是只能靠人点一遍看看。
+class_name Shop
+extends RefCounted
+
+
+## 购买被拒绝的原因
+enum Reject {
+	NONE,
+	NO_MONEY,
+	ALREADY_OWNED,
+	MAX_LINES,
+}
+
+const MAX_LINES := 2
+
+
+static func reject_reason(state: FarmRunState, item: ShopItem) -> Reject:
+	if item == null:
+		return Reject.ALREADY_OWNED
+	if item.kind == ShopItem.Kind.BUY_PRINTER and state.line_count() >= MAX_LINES:
+		return Reject.MAX_LINES
+	if state.money < item.price:
+		return Reject.NO_MONEY
+	return Reject.NONE
+
+
+static func can_buy(state: FarmRunState, item: ShopItem) -> bool:
+	return reject_reason(state, item) == Reject.NONE
+
+
+static func reject_text(r: Reject) -> String:
+	match r:
+		Reject.NO_MONEY: return "余额不足"
+		Reject.ALREADY_OWNED: return "已拥有"
+		Reject.MAX_LINES: return "已达产线上限"
+	return ""
+
+
+## 执行购买。成功返回 true。
+##
+## 副作用全部走 FarmRunState / ProductionLine 的方法，UI 不直接改字段——
+## 保证"买了什么"只有一条路径可被测试。
+static func buy(state: FarmRunState, item: ShopItem, tier_for_new_line: PrintSpeedTier) -> bool:
+	if not can_buy(state, item):
+		return false
+
+	state.money -= item.price
+	state.total_spent += item.price
+	state.record_purchase(item.id)
+
+	match item.kind:
+		ShopItem.Kind.BUY_PRINTER:
+			state.add_line(tier_for_new_line)
+		ShopItem.Kind.UPGRADE_NOZZLE:
+			# 只装在**第一条产线**上。
+			# 曾经这里遍历了所有产线，导致"给一台机换喷嘴"变成"全农场一起变强"——
+			# 那样多买机器的意义就被抹平了。验收脚本抓到了这个 bug。
+			if not state.lines.is_empty():
+				state.lines[0].multiply_fail_rate(0.75)
+		ShopItem.Kind.BUY_FILAMENT:
+			state.filament_rolls += 1
+	return true
+
+
+## 每完成一单消耗一卷耗材。返回是否真消耗了（没有料则为 false）。
+##
+## 耗材是本轮唯一会"耗尽"的资源：它在逼玩家把一部分收入投回生产，
+## 而不是全部攒着买机器。
+static func consume_filament(state: FarmRunState) -> bool:
+	if state.filament_rolls <= 0:
+		return false
+	state.filament_rolls -= 1
+	return true

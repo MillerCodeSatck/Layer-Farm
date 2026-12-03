@@ -12,10 +12,19 @@ class_name FarmRunState
 extends RefCounted
 
 const STARTING_MONEY := 500
+## 开局送几卷耗材，够打几单但不至于让人忘记补料
+const STARTING_FILAMENT := 3
 
 var money: int = STARTING_MONEY
+## P6：耗材库存（卷）。每完成一单消耗 1 卷。
+var filament_rolls: int = STARTING_FILAMENT
+## P6：全部产线。第 0 条是开局那台，之后通过商店增加。
+var lines: Array[ProductionLine] = []
 ## 相对机型基础失败率的累计乘数。1.0 = 原样。
+## P6 起这只是**第一条产线**的值，真正的判定在 ProductionLine 上。
 var fail_rate_multiplier: float = 1.0
+## P6：已购买的商品次数，按 ShopItem.id 计
+var purchase_counts: Dictionary = {}
 
 ## 统计（不参与玩法，供验收看板与测试断言）
 var jobs_completed: int = 0
@@ -36,6 +45,59 @@ func apply(outcome: PrintFailureOutcome) -> void:
 	if outcome.money_delta < 0:
 		total_spent += -outcome.money_delta
 	fail_rate_multiplier = maxf(0.01, fail_rate_multiplier * outcome.fail_rate_multiplier)
+	_sync_first_line()
+
+
+## P6：应用一次处置到**指定产线**。
+##
+## 与 apply() 的区别：只改那一条产线的失效率。
+## 换喷嘴只影响你按下按钮的那台机器，否则"多买一台机"就变成
+## "所有机器一起变强"，改造失去意义。
+func apply_to_line(outcome: PrintFailureOutcome, line: ProductionLine) -> void:
+	money += outcome.money_delta
+	if outcome.money_delta < 0:
+		total_spent += -outcome.money_delta
+	if line != null:
+		line.multiply_fail_rate(outcome.fail_rate_multiplier)
+		if not lines.is_empty() and line == lines[0]:
+			fail_rate_multiplier = line.fail_rate_multiplier
+
+
+## P6：初始化第一条产线
+func init_first_line(base_fail: float, tier: PrintSpeedTier) -> void:
+	lines.clear()
+	lines.append(ProductionLine.new(1, base_fail, tier))
+	fail_rate_multiplier = 1.0
+
+
+## P6：增加一条产线（买机器时调用）
+func add_line(tier: PrintSpeedTier, base_fail: float = 0.06) -> ProductionLine:
+	var line := ProductionLine.new(lines.size() + 1, base_fail, tier)
+	lines.append(line)
+	return line
+
+
+func line_count() -> int:
+	return lines.size()
+
+
+## 找一条空闲产线（没在打印也没在维修）
+func idle_line() -> ProductionLine:
+	for line in lines:
+		if not line.is_busy():
+			return line
+	return null
+
+
+func record_purchase(item_id: StringName) -> void:
+	purchase_counts[item_id] = int(purchase_counts.get(item_id, 0)) + 1
+
+
+## 把 fail_rate_multiplier 同步到第一条产线。
+## 旧单测直接改 fail_rate_multiplier 再断言效果，保持这条路径可用。
+func _sync_first_line() -> void:
+	if not lines.is_empty():
+		lines[0].fail_rate_multiplier = fail_rate_multiplier
 
 
 func record_action(action: int) -> void:
@@ -83,6 +145,8 @@ func is_bankrupt() -> bool:
 
 func reset() -> void:
 	money = STARTING_MONEY
+	filament_rolls = STARTING_FILAMENT
+	lines.clear()
 	fail_rate_multiplier = 1.0
 	jobs_completed = 0
 	jobs_failed = 0

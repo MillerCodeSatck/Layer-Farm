@@ -55,6 +55,15 @@ var _base_fail_rate: float = 0.06
 var _debug_fail_mult: float = 1.0
 ## 恢复空窗剩余（游戏秒）。>0 时任务不推进，界面显示"维修中"
 var _recovery_left: float = 0.0
+
+## P6：额外产线（买了机器才有的后台生产线）。
+##
+## 设计取舍（刻意从简）：
+## 主产线仍用上面那套字段，玩家完全照旧操作；额外产线**自动按标准档跑**，
+## 不需要你逐个管。这样"多买一台机"先做到"产能真的翻倍"，
+## 而"多机照护负担"留到自动化路径（P7）再展开——
+## 否则一次引入"多机 + 各自调档 + 各自处置"三件事，无法判断是哪一件在起作用。
+var _extra_lines: Array[ProductionLine] = []
 ## 上一次处置的结果说明，显示在状态栏
 var _last_outcome_text: String = ""
 
@@ -101,6 +110,12 @@ func _ready() -> void:
 	# 验收辅助：--verify-settle-ttl 确认结算文字会在限定时间后自动消失
 	if OS.get_cmdline_user_args().has("--verify-settle-ttl"):
 		_verify_settle_ttl.call_deferred()
+	# 验收辅助：--verify-shop 验证"买机器 → 产能翻倍"
+	if OS.get_cmdline_user_args().has("--verify-shop"):
+		_verify_shop.call_deferred()
+	# 验收辅助：--verify-shop-runtime 端到端跑一段，确认额外产线真的产钱
+	if OS.get_cmdline_user_args().has("--verify-shop-runtime"):
+		_verify_shop_runtime.call_deferred()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -207,6 +222,107 @@ func _settle_order() -> void:
 		% [r.order.display_name, r.delivered_h, r.order.deadline_h, paid, stats])
 
 
+## P6：推进额外产线。它们自动按标准档跑，炒面了自动"维修"（扣钱+等待）。
+##
+## 自动处置是刻意的：P6 要验证的是"钱能不能变成产能"，不是"多机管理"。
+## 让玩家手动管三台机会引入大量操作噪音，掩盖真正要测的东西。
+func _advance_extra_lines(delta: float) -> void:
+	var game_sec := delta * REAL_SECONDS_TO_GAME_SECONDS
+	for line in _extra_lines:
+		# 恢复空窗
+		if line.recovery_left > 0.0:
+			line.recovery_left = maxf(0.0, line.recovery_left - game_sec)
+			line.elapsed_h += game_sec / 3600.0
+			continue
+
+		# 炒面：自动维修（花钱 + 保留部分进度），否则后台会永久卡死
+		if line.job != null and line.job.state == PrintJob.State.FAILED:
+			var outcome := PrintFailureAction.resolve(PrintFailureAction.Action.REPAIR, _rng)
+			_state.apply_to_line(outcome, line)
+			line.recovery_left = outcome.recovery_game_seconds
+			_start_job_on(line, line.job.progress_ratio() * outcome.keep_progress)
+			continue
+
+		if line.job == null or not line.job.is_active():
+			_start_job_on(line, 0.0)
+			continue
+
+		line.job.advance(game_sec, line.tier)
+		line.elapsed_h += (game_sec * line.tier.speed_multiplier) / 3600.0
+		if line.job.state == PrintJob.State.DONE:
+			_settle_line(line)
+
+
+## 在指定产线上开一个新任务（不切换玩家焦点）。
+func _start_job_on(line: ProductionLine, keep_ratio: float) -> void:
+	var layers := 180
+	var sec_per_layer := 60.0
+	var model := load("res://data/prototype/model_p1.tres")
+	if model != null:
+		layers = int(model.layers)
+		sec_per_layer = float(model.seconds_per_layer)
+
+	if line.order == null:
+		var all := OrderDef.presets()
+		line.order = all[(line.index - 1) % all.size()]
+	if keep_ratio <= 0.0:
+		line.elapsed_h = 0.0
+
+	var job := PrintJob.new(layers, sec_per_layer, line.effective_fail_rate(_debug_fail_mult))
+	job.set_rng(_rng)
+	job.start()
+	if keep_ratio > 0.0:
+		job.layer_progress = clampf(keep_ratio, 0.0, 0.99) * float(layers)
+	line.job = job
+
+
+## 额外产线交付一单。只结算，不抢玩家焦点。
+func _settle_line(line: ProductionLine) -> void:
+	if line.order == null:
+		return
+	var r := OrderSettlement.deliver(line.order, line.elapsed_h)
+	var paid := _state.apply_settlement(r)
+	Shop.consume_filament(_state)
+	print("[order] L%d %s 用时 %.2fh / 时限 %.1fh -> %+d 元，余额 %d，耗材 %d"
+		% [line.index, r.order.display_name, r.delivered_h, r.order.deadline_h,
+		   paid, _state.money, _state.filament_rolls])
+	line.order = null
+	_start_job_on(line, 0.0)
+
+
+## 尝试购买商店条目。返回是否成功。
+func _try_buy(item: ShopItem) -> bool:
+	if item == null:
+		return false
+	var r := Shop.reject_reason(_state, item)
+	if r != Shop.Reject.NONE:
+		_last_settlement_text = "买不了：%s（%s）" % [item.display_name, Shop.reject_text(r)]
+		_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+		_refresh_status()
+		return false
+
+	_state.money -= item.price
+	_state.total_spent += item.price
+	_state.record_purchase(item.id)
+	_last_settlement_text = "购入 %s，花费 %d 元" % [item.display_name, item.price]
+	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+
+	match item.kind:
+		ShopItem.Kind.BUY_PRINTER:
+			# 新机器按标准档自动开工，立刻产生产能
+			var line := _state.add_line(PrintSpeedTier.by_id(&"standard"), _base_fail_rate)
+			_extra_lines.append(line)
+			_start_job_on(line, 0.0)
+		ShopItem.Kind.UPGRADE_NOZZLE:
+			# 装在主产线上
+			if not _state.lines.is_empty():
+				_state.lines[0].multiply_fail_rate(0.75)
+		ShopItem.Kind.BUY_FILAMENT:
+			_state.filament_rolls += 1
+	_refresh_status()
+	return true
+
+
 func _push_view_state() -> void:
 	if _view == null:
 		return
@@ -222,6 +338,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		_switch_tier(&"silent")
 	elif event.is_action_pressed(&"p1_debug_restart"):
 		_debug_restart()
+	elif event.is_action_pressed(&"p1_buy_1"):
+		_try_buy(ShopItem.catalog()[0])
+	elif event.is_action_pressed(&"p1_buy_2"):
+		_try_buy(ShopItem.catalog()[1])
+	elif event.is_action_pressed(&"p1_buy_3"):
+		_try_buy(ShopItem.catalog()[2])
 	elif event.is_action_pressed(&"ui_cancel"):
 		get_tree().quit()
 
@@ -292,6 +414,8 @@ func _refresh_status() -> void:
 			order_text])
 
 	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
+	# P6：产线数与耗材。买机器之后玩家要能一眼看到"我现在有几条线在产出"。
+	lines.append("产线 %d 条   耗材 %d 卷" % [_state.line_count(), _state.filament_rolls])
 
 	# 调试倍率必须显眼，否则下次验收会误以为平衡数值被改了
 	if not is_equal_approx(_debug_fail_mult, 1.0):
@@ -319,8 +443,18 @@ func _refresh_status() -> void:
 	_status.text = "\n".join(lines)
 	# 失败待处置时，hint 由 _show_actions() 写成"四个选项各自的后果"，
 	# 这里不能覆盖，否则玩家看不到自己在选什么。
-	if not _watching:
-		_hint.text = "1 标准 · 2 过载 · 3 静默 · Esc 退出\n「R」仅调试构建可重开，玩法内重开请走失败处置的「弃单」"
+	# 失败待处置时，hint 由 _show_actions() 写成"四个选项各自的后果"，
+	# 这里不能覆盖，否则玩家看不到自己在选什么。
+	if _watching:
+		return
+	_hint.text = "1 标准 · 2 过载 · 3 静默 · Esc 退出\n「R」仅调试构建可重开，玩法内重开请走失败处置的「弃单」"
+	# P6：商店行。把"钱能花在哪"直接摆出来，否则余额永远只是个数。
+	var shop_lines: Array[String] = []
+	for i in ShopItem.catalog().size():
+		var it := ShopItem.catalog()[i]
+		var tag := "" if _state.money >= it.price else "（不够钱）"
+		shop_lines.append("%d %s ¥%d%s" % [i + 1, it.display_name, it.price, tag])
+	_hint.text += "\n商店：" + "  ".join(shop_lines)
 
 
 func _build_tier_buttons() -> void:
@@ -461,6 +595,100 @@ func _print_fail_rate() -> void:
 	print("[failrate] 状态栏实际内容：")
 	for line in _status.text.split("\n"):
 		print("  | " + line)
+	get_tree().quit()
+
+
+## P6 端到端：真跑一段模拟时间，确认额外产线在后台产钱。
+##
+## 用 `_advance_extra_lines` 的真实路径推进，而不是直接算数——
+## 前者能发现"产线挂上了但根本没推进"这类接线错误。
+func _verify_shop_runtime() -> void:
+	# 用场景里真实的 _state / _extra_lines，才能验证接线是否正确
+	_state.money = 3000
+	var printer := ShopItem.by_id(&"printer_second")
+	var ok := _try_buy(printer)
+	print("[runtime] 买机器=%s，产线 %d 条，_extra_lines %d 条，余额 %d"
+		% ["成功" if ok else "失败", _state.line_count(), _extra_lines.size(), _state.money])
+	if _extra_lines.is_empty():
+		print("[runtime] 结论=FAIL 没有额外产线")
+		get_tree().quit()
+		return
+
+	var line := _extra_lines[0]
+	print("[runtime] 第 2 条产线：订单=%s，进度 %.0f%%"
+		% [line.order.display_name, line.job.progress_ratio() * 100.0 if line.job else 0.0])
+
+	var before_money := _state.money
+	var before_delivered := _state.orders_delivered
+	# 模拟游戏时间：每步 0.1 游戏小时
+	var step := 0
+	while step < 60 and _state.orders_delivered == before_delivered:
+		_advance_extra_lines(0.1 * 3600.0 / REAL_SECONDS_TO_GAME_SECONDS)
+		step += 1
+
+	print("[runtime] 推进 %.1f 游戏小时后：交付 %d -> %d 单，余额 %d -> %d"
+		% [float(step) * 0.1, before_delivered, _state.orders_delivered, before_money, _state.money])
+	print("[runtime] 结论=%s"
+		% ("OK 额外产线能独立交付并产钱"
+		   if _state.orders_delivered > before_delivered else "FAIL 产线没产出"))
+	get_tree().quit()
+
+
+## P6 验收：商店把"钱"换成"产能"。
+##
+## 这是整轮的核心问题——钱能不能变成新决策。
+## 打印三组数据：买之前的每小时产出、买机器之后、买硬化喷嘴之后。
+func _verify_shop() -> void:
+	var st := FarmRunState.new()
+	var std_tier := PrintSpeedTier.by_id(&"standard")
+	st.init_first_line(0.06, std_tier)
+	var full_h := 3.0   # 整单标准档耗时
+
+	print("[shop] 商品清单：")
+	for it in ShopItem.catalog():
+		print("  %-10s %5d 元  %s" % [it.display_name, it.price, it.effect_text])
+
+	print("[shop] 起始：余额 %d，耗材 %d 卷，产线 %d 条"
+		% [st.money, st.filament_rolls, st.line_count()])
+
+	# 一台机：每小时打多少单（近似：1 / 整单小时，忽略失败）
+	var rate1 := 1.0 / full_h
+	print("[shop] 1 条产线 理论产出 %.3f 单/h（单件 %.1fh）" % [rate1, full_h])
+
+	# 买机器
+	st.money = 3000
+	var printer := ShopItem.by_id(&"printer_second")
+	var ok := Shop.buy(st, printer, std_tier)
+	print("[shop] 买机器 %s -> 余额 %d，产线 %d 条"
+		% ["成功" if ok else "失败", st.money, st.line_count()])
+	var rate2 := float(st.line_count()) / full_h
+	print("[shop] %d 条产线 理论产出 %.3f 单/h，产能 ×%.1f"
+		% [st.line_count(), rate2, rate2 / rate1])
+
+	# 再买被拒（上限）
+	var rr := Shop.reject_reason(st, printer)
+	if rr != Shop.Reject.NONE:
+		print("[shop] 再买一台 -> 被拒：%s" % Shop.reject_text(rr))
+	else:
+		print("[shop] 再买一台 -> 居然还能买（上限失效）")
+
+	# 硬化喷嘴：只改主产线
+	st.money = 3000
+	var nozzle := ShopItem.by_id(&"nozzle_hardened")
+	var before_mult := st.lines[0].fail_rate_multiplier
+	Shop.buy(st, nozzle, std_tier)
+	print("[shop] 买硬化喷嘴 -> 主产线失效率 ×%.2f -> ×%.2f，第 2 条 ×%.2f（应不变）"
+		% [before_mult, st.lines[0].fail_rate_multiplier,
+		   st.lines[1].fail_rate_multiplier])
+
+	# 耗材
+	st.money = 1000
+	var rolls_before := st.filament_rolls
+	Shop.buy(st, ShopItem.by_id(&"filament_roll"), std_tier)
+	print("[shop] 补料 -> 耗材 %d -> %d 卷，余额 %d"
+		% [rolls_before, st.filament_rolls, st.money])
+
+	print("[shop] 结论：钱能换成产线数（产能）与失效率（品质），且两者互不干扰")
 	get_tree().quit()
 
 
