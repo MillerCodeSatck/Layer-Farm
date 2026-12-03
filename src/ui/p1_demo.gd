@@ -86,6 +86,9 @@ func _ready() -> void:
 	# 验收辅助：--verify-orders 用三档速度实跑三类订单，打印结算结果后退出
 	if OS.get_cmdline_user_args().has("--verify-orders"):
 		_verify_orders.call_deferred()
+	# 验收辅助：--verify-hud 打印三档下的状态栏第一行，确认"模型剩余"随档位变化
+	if OS.get_cmdline_user_args().has("--verify-hud"):
+		_verify_hud.call_deferred()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -146,6 +149,21 @@ func _advance_order() -> void:
 ## 本单已耗游戏小时。炒面、恢复空窗、重打全算——这正是"失败会花钱"的路径。
 func _order_hours() -> float:
 	return _order_elapsed_h
+
+
+## 按**当前档位**算，打完这件模型还剩多少游戏小时。
+##
+## 注意与 `_order_elapsed_h` 区分：那个是订单已经花掉的时间（含维修等待），
+## 这个是"从现在起还要打多久"。两者之差才是真正的余量。
+func _model_hours_left() -> float:
+	if _job == null or not _job.is_active():
+		return 0.0
+	var remain_layers := float(_job.total_layers) - _job.layer_progress
+	if remain_layers <= 0.0:
+		return 0.0
+	# 层耗时按档位折算：过载档每层更快
+	var sec_per_layer := float(_job.seconds_per_layer) / maxf(_tier.speed_multiplier, 0.01)
+	return remain_layers * sec_per_layer / 3600.0
 
 
 ## 按模型参数算"这一单从头打到尾要多少游戏小时"（标准档）。
@@ -246,15 +264,16 @@ func _refresh_status() -> void:
 	elif _job.state == PrintJob.State.DONE:
 		lines.append("打完了。这一批可以收了。%s" % order_mark)
 	else:
-		lines.append("第 %d / %d 层   剩余 %.1fh%s" % [
-			_job.current_layer(), _job.total_layers, order_left, order_mark])
+		# 模型剩余：按当前档位速度，打完剩下的层还要多少游戏小时
+		lines.append("第 %d / %d 层   模型剩余 %.1fh%s" % [
+			_job.current_layer(), _job.total_layers, _model_hours_left(), order_mark])
 
-	# P5：订单行（去掉原来的"剩余时间"，已并入层数行，避免重复）
+	# P5：订单行。显示交付窗口的"已用 / 总"，方便一眼判断还剩多少余量。
 	if _order != null:
-		lines.append("【%s】%s  交付时限 %.1fh" % [
+		lines.append("【%s】%s  交付时间 %.1fh/%.1fh" % [
 			_order.display_name,
 			OrderDef.client_type_name(_order.client_type),
-			_order.deadline_h])
+			_order_elapsed_h, _order.deadline_h])
 
 	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
 
@@ -421,6 +440,34 @@ func _print_fail_rate() -> void:
 	print("[failrate] 状态栏实际内容：")
 	for line in _status.text.split("\n"):
 		print("  | " + line)
+	get_tree().quit()
+
+
+## 验证状态栏两行：模型剩余必须随档位变化，交付时间必须随耗时增长。
+##
+## 这是这两行数字存在的意义——如果切档不改变"模型剩余"，
+## 那玩家就没法用它判断"现在换档还来不来得及"。
+func _verify_hud() -> void:
+	print("[hud] 订单：%s（时限 %.1fh）" % [_order.display_name, _order.deadline_h])
+	for speed_id in [&"standard", &"overdrive", &"silent"]:
+		_tier = PrintSpeedTier.by_id(speed_id)
+		print("[hud] %-4s  第 %d / %d 层   模型剩余 %.1fh" % [
+			_tier.display_name, _job.current_layer(), _job.total_layers, _model_hours_left()])
+
+	# 模拟打到一半再切档，确认剩余时间是"从此刻起还要多久"
+	_job.layer_progress = 90.0
+	print("[hud] —— 打到第 90 层 ——")
+	for speed_id in [&"standard", &"overdrive", &"silent"]:
+		_tier = PrintSpeedTier.by_id(speed_id)
+		print("[hud] %-4s  第 %d / %d 层   模型剩余 %.1fh" % [
+			_tier.display_name, _job.current_layer(), _job.total_layers, _model_hours_left()])
+
+	# 交付时间随已用时间变化
+	print("[hud] —— 交付时间（已用/总）——")
+	for h in [0.0, 1.2, 3.4, 4.5]:
+		_order_elapsed_h = h
+		print("[hud] 已用 %.1fh -> 交付时间 %.1fh/%.1fh%s" % [
+			h, h, _order.deadline_h, "" if h <= _order.deadline_h else " ⚠超时"])
 	get_tree().quit()
 
 
