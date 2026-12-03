@@ -250,30 +250,32 @@ func _refresh_status() -> void:
 	if _status == null or _job == null:
 		return
 	var lines: Array[String] = []
-	# 订单剩余时间（本作唯一的时间压力来源）。低于 0 即已超时。
+	# 订单倒计时（本作唯一的时间压力来源）。<= 0 即已超时。
 	var order_left := 0.0
-	var order_mark := ""
+	var order_text := ""
 	if _order != null:
 		order_left = OrderSettlement.hours_left(_order, _order_elapsed_h)
-		order_mark = "" if order_left > 0.0 else " ⚠超时"
+		# 超时后不显示负数倒计时，改成"已超 X"，正负号不会读错
+		order_text = ("%.1fh" % order_left) if order_left > 0.0 \
+			else ("已超时 %.1fh" % -order_left)
 
 	if _recovery_left > 0.0:
-		lines.append("维修中……剩余 %d 游戏秒%s" % [int(_recovery_left), order_mark])
+		lines.append("维修中……剩余 %d 游戏秒" % int(_recovery_left))
 	elif _job.state == PrintJob.State.FAILED:
-		lines.append("第 %d 层炒面了。%s" % [_fail_layer, order_mark])
+		lines.append("第 %d 层炒面了。" % _fail_layer)
 	elif _job.state == PrintJob.State.DONE:
-		lines.append("打完了。这一批可以收了。%s" % order_mark)
+		lines.append("打完了。这一批可以收了。")
 	else:
 		# 模型剩余：按当前档位速度，打完剩下的层还要多少游戏小时
-		lines.append("第 %d / %d 层   模型剩余 %.1fh%s" % [
-			_job.current_layer(), _job.total_layers, _model_hours_left(), order_mark])
+		lines.append("第 %d / %d 层   模型剩余 %.1fh" % [
+			_job.current_layer(), _job.total_layers, _model_hours_left()])
 
-	# P5：订单行。显示交付窗口的"已用 / 总"，方便一眼判断还剩多少余量。
+	# P5：订单行。交付倒计时——和第一行的"模型剩余"并排，两者之差就是余量。
 	if _order != null:
-		lines.append("【%s】%s  交付时间 %.1fh/%.1fh" % [
+		lines.append("【%s】%s  交付剩余 %s" % [
 			_order.display_name,
 			OrderDef.client_type_name(_order.client_type),
-			_order_elapsed_h, _order.deadline_h])
+			order_text])
 
 	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
 
@@ -462,12 +464,13 @@ func _verify_hud() -> void:
 		print("[hud] %-4s  第 %d / %d 层   模型剩余 %.1fh" % [
 			_tier.display_name, _job.current_layer(), _job.total_layers, _model_hours_left()])
 
-	# 交付时间随已用时间变化
-	print("[hud] —— 交付时间（已用/总）——")
+	# 交付倒计时随已用时间变化，超时后改为显示"已超"
+	print("[hud] —— 交付剩余（倒计时）——")
 	for h in [0.0, 1.2, 3.4, 4.5]:
 		_order_elapsed_h = h
-		print("[hud] 已用 %.1fh -> 交付时间 %.1fh/%.1fh%s" % [
-			h, h, _order.deadline_h, "" if h <= _order.deadline_h else " ⚠超时"])
+		var left := OrderSettlement.hours_left(_order, h)
+		var text := ("%.1fh" % left) if left > 0.0 else ("已超时 %.1fh" % -left)
+		print("[hud] 已用 %.1fh -> 交付剩余 %s" % [h, text])
 	get_tree().quit()
 
 
