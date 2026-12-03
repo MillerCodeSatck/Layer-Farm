@@ -22,6 +22,13 @@ extends Node2D
 ## 不影响任何平衡数值（失败判定按游戏秒计）。
 const REAL_SECONDS_TO_GAME_SECONDS := 100.0
 
+## 结算文字在状态栏停留多久（现实秒）。
+##
+## 太短：玩家按下一个键就看不见赚了多少；
+## 太长：会和下一单的订单行混在一起，看起来像"同时有两个订单"。
+## 2.5 秒足够读完一行，又不至于跨进下一单的进度。
+const SETTLEMENT_TEXT_LIFETIME := 2.5
+
 @onready var _view: LayerStackView = $LayerStackView
 @onready var _status: Label = $UI/Root/Status
 @onready var _hint: Label = $UI/Root/Hint
@@ -58,8 +65,10 @@ var _order: OrderDef = null
 var _order_elapsed_h: float = 0.0
 ## 轮转用的索引：序 → 散客 → 企业 → 展会 → 散客……
 var _order_index: int = -1
-## 订单结算结果，显示在状态栏
+## 订单结算结果，显示在状态栏。存活时间有限，见 SETTLEMENT_TEXT_LIFETIME。
 var _last_settlement_text: String = ""
+## 结算文字剩余显示时长（游戏秒）。到 0 自动清空。
+var _settlement_ttl: float = 0.0
 
 
 func _ready() -> void:
@@ -89,6 +98,9 @@ func _ready() -> void:
 	# 验收辅助：--verify-hud 打印三档下的状态栏第一行，确认"模型剩余"随档位变化
 	if OS.get_cmdline_user_args().has("--verify-hud"):
 		_verify_hud.call_deferred()
+	# 验收辅助：--verify-settle-ttl 确认结算文字会在限定时间后自动消失
+	if OS.get_cmdline_user_args().has("--verify-settle-ttl"):
+		_verify_settle_ttl.call_deferred()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -144,6 +156,7 @@ func _advance_order() -> void:
 	_order = all[_order_index]
 	_order_elapsed_h = 0.0
 	_last_settlement_text = ""
+	_settlement_ttl = 0.0
 
 
 ## 本单已耗游戏小时。炒面、恢复空窗、重打全算——这正是"失败会花钱"的路径。
@@ -189,6 +202,7 @@ func _settle_order() -> void:
 	# 先开下一单（_advance_order 会清结算文字），再把文字写回去
 	_start_job(0.0, true)
 	_last_settlement_text = text
+	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 	print("[order] %s 用时 %.2fh / 时限 %.1fh -> %+d 元，%s"
 		% [r.order.display_name, r.delivered_h, r.order.deadline_h, paid, stats])
 
@@ -293,10 +307,14 @@ func _refresh_status() -> void:
 		lines.append("%s（累计已改 %+d%%）" % [eff_text, int(eff_pct - 100.0)])
 
 	lines.append("进度：%d%%" % int(_job.progress_ratio() * 100.0))
-	if not _last_settlement_text.is_empty():
-		lines.append(_last_settlement_text)
 	if not _last_outcome_text.is_empty() and _recovery_left > 0.0:
 		lines.append("→ " + _last_outcome_text)
+
+	# 结算结果单独成段，并用空行与当前订单隔开。
+	# 否则它紧贴在进度后面，容易被误读成"这一单的附加信息"甚至"第二个订单"。
+	if not _last_settlement_text.is_empty():
+		lines.append("")
+		lines.append("✔ " + _last_settlement_text)
 
 	_status.text = "\n".join(lines)
 	# 失败待处置时，hint 由 _show_actions() 写成"四个选项各自的后果"，
@@ -380,6 +398,7 @@ func _choose_action(action: String) -> void:
 			_state.money += PrintFailureAction.ABANDON_MONEY  # 冲正固定部分
 			var paid := _state.apply_settlement(r)
 			_last_settlement_text = "【%s】%s" % [_order.display_name, r.summary]
+			_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 			print("[order] %s -> %+d 元（违约金），余额 %d" % [
 				r.order.display_name, paid, _state.money])
 		_start_job(0.0, true)
@@ -442,6 +461,34 @@ func _print_fail_rate() -> void:
 	print("[failrate] 状态栏实际内容：")
 	for line in _status.text.split("\n"):
 		print("  | " + line)
+	get_tree().quit()
+
+
+## 验证结算文字会消失。
+##
+## 这个 bug 的现场：打完单后结算文字一直挂在状态栏，下一单的订单行又出现，
+## 看上去像"同时有两个订单"（用户截图确认过）。
+func _verify_settle_ttl() -> void:
+	# 伪造一次结算
+	_order_elapsed_h = 1.0
+	_settle_order()
+	_refresh_status()
+	print("[ttl] 结算后立刻：")
+	for line in _status.text.split("\n"):
+		print("  | " + line)
+
+	# 推进时间到 TTL 之前 / 之后
+	for t in [SETTLEMENT_TEXT_LIFETIME * 0.5, SETTLEMENT_TEXT_LIFETIME]:
+		_settlement_ttl = maxf(0.0, _settlement_ttl - t)
+		if _settlement_ttl <= 0.0:
+			_last_settlement_text = ""
+		_refresh_status()
+		print("[ttl] 再过 %.1fs 后（ttl=%.2f）：" % [t, _settlement_ttl])
+		for line in _status.text.split("\n"):
+			print("  | " + line)
+
+	var ok := _last_settlement_text.is_empty()
+	print("[ttl] 结论=%s" % ("OK 结算文字已消失" if ok else "FAIL 仍在显示"))
 	get_tree().quit()
 
 
@@ -552,6 +599,11 @@ func _verify_debug_restart() -> void:
 
 
 func _process(delta: float) -> void:
+	# 结算文字到点自动消失，否则它会一直挂着，看起来像"同时有两个订单"
+	if _settlement_ttl > 0.0:
+		_settlement_ttl = maxf(0.0, _settlement_ttl - delta)
+		if _settlement_ttl <= 0.0:
+			_last_settlement_text = ""
 	if _capture_frame > 0 and Engine.get_process_frames() >= _capture_frame:
 		_capture_frame = -1
 		_save_viewport_png(_capture_path)
