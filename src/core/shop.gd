@@ -15,7 +15,10 @@ enum Reject {
 	MAX_LINES,
 }
 
-const MAX_LINES := 2
+## 产线上限。UI 是 4 列并排面板（设计稿），因此上限对齐 4——
+## 面板列数与可达产线数不一致的话，界面会长期有两列永远空着，
+## 玩家读不出\"还能买几台\"。
+const MAX_LINES := 4
 
 
 static func reject_reason(state: FarmRunState, item: ShopItem) -> Reject:

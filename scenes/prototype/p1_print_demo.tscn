@@ -1,7 +1,8 @@
-[gd_scene load_steps=4 format=3]
+[gd_scene load_steps=5 format=3]
 
 [ext_resource type="Script" path="res://src/ui/p1_demo.gd" id="1_demo"]
 [ext_resource type="Script" path="res://src/ui/layer_stack_view.gd" id="2_view"]
+[ext_resource type="Script" path="res://src/ui/line_panel.gd" id="3_panel"]
 
 [node name="P1PrintDemo" type="Node2D"]
 script = ExtResource("1_demo")
@@ -12,21 +13,29 @@ script = ExtResource("2_view")
 [node name="UI" type="CanvasLayer" parent="."]
 
 [node name="Root" type="VBoxContainer" parent="UI"]
+anchors_preset = 10
+anchor_right = 1.0
 offset_left = 32.0
-offset_top = 28.0
-offset_right = 960.0
+offset_top = 20.0
+offset_right = -32.0
 offset_bottom = 300.0
+grow_horizontal = 2
+theme_override_constants/separation = 10
+
+[node name="LinePanel" type="VBoxContainer" parent="UI/Root"]
+layout_mode = 2
+script = ExtResource("3_panel")
 
 [node name="Status" type="Label" parent="UI/Root"]
 layout_mode = 2
-theme_override_font_sizes/font_size = 26
+theme_override_font_sizes/font_size = 20
 text = "准备开打。"
 
 [node name="Hint" type="Label" parent="UI/Root"]
 layout_mode = 2
 theme_override_colors/font_color = Color(0.6, 0.64, 0.68, 1)
 theme_override_font_sizes/font_size = 16
-text = "1 标准 · 2 过载 · 3 静默 · R 重打 · Esc 退出"
+text = "1 标准 · 2 过载 · 3 静默 · 4/5/6 商店 · R 重打 · Esc 退出"
 
 [node name="TierBox" type="HBoxContainer" parent="UI/Root"]
 layout_mode = 2

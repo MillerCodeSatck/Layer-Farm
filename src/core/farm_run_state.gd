@@ -81,6 +81,44 @@ func line_count() -> int:
 	return lines.size()
 
 
+## 面板用的产线快照（一行 = 一列）。UI 只读这个，不自己算时间。
+##
+## == 为什么单独做一个快照 ==
+## 面板每帧刷新 4 列 × 2 行文字。若 UI 里各写一遍"剩余多少小时"的算法，
+## 就会和 `ProductionLine.model_hours_left()` 慢慢走偏——
+## 界面上写 1.2h、实际 0.9h 打完，这种偏差最难查。
+## 所以算法留在数据层，UI 只做字符串拼装。
+##
+## 每项字段：
+##   index      产线序号（1 起）
+##   exists     是否已购买
+##   model_left 模型剩余游戏小时（打印中）
+##   order_name 当前订单类型名
+##   order_left 订单剩余游戏小时（负数 = 已超时）
+##   state      一句话状态：打印中 / 维修中 / 等料 / 空闲
+func line_snapshots() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for line in lines:
+		var st := "打印中"
+		if line.is_in_recovery():
+			st = "维修中"
+		elif line.job == null:
+			st = "等料" if filament_rolls <= 0 else "空闲"
+		elif line.job.state == PrintJob.State.FAILED:
+			st = "炒面"
+		elif line.is_idle():
+			st = "空闲"
+		out.append({
+			"index": line.index,
+			"exists": true,
+			"model_left": line.model_hours_left(),
+			"order_name": line.order.display_name if line.order != null else "",
+			"order_left": line.order_hours_left(),
+			"state": st,
+		})
+	return out
+
+
 ## 找一条空闲产线（没在打印也没在维修）
 func idle_line() -> ProductionLine:
 	for line in lines:

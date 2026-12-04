@@ -73,6 +73,7 @@ func _run_all() -> void:
 	_test_late_never_beats_on_time()
 	_test_early_bonus_is_bounded()
 	_test_shop_purchase_pipeline()
+	_test_line_snapshot_advances()
 	_test_buying_printer_adds_capacity()
 	_test_filament_is_consumed()
 	_test_shop_rejects_insufficient_funds()
@@ -715,8 +716,25 @@ func _test_buying_printer_adds_capacity() -> void:
 	_check(not is_equal_approx(l1.fail_rate_multiplier, l2.fail_rate_multiplier),
 		"改造一台机不应影响另一台（否则多买机器等于全体buff）")
 
-	# 已达上限后再买应被拒绝
+	# 已达上限后再买应被拒绝。
+	# 上限改成按常量来买，而不是写死 2——否则以后调 MAX_LINES，这条断言会假通过
+	# （买了 2 台、上限是 4，断言"不能再买"仍然失败，但原因不是测试想要的）。
+	while st.line_count() < Shop.MAX_LINES:
+		_check(Shop.can_buy(st, item), "未达上限时应还能买（当前 %d 台）" % st.line_count())
+		_check(Shop.buy(st, item, t), "上限内购买应成功")
+	_eq(st.line_count(), Shop.MAX_LINES, "买满后产线数应等于上限")
 	_check(not Shop.can_buy(st, item), "达到产线上限后不应还能买")
+
+	# 面板快照必须覆盖已购产线，且带出订单名与剩余时间。
+	# UI 只做字符串拼装，算法错在这里就一定会显示错——
+	# 界面上写 1.2h、实际 0.9h 打完，这种偏差最难查。
+	var snaps := st.line_snapshots()
+	_eq(snaps.size(), Shop.MAX_LINES, "快照应覆盖全部已购产线")
+	for i in snaps.size():
+		_eq(int(snaps[i]["index"]), i + 1, "快照序号应从 1 递增")
+		_check(snaps[i].has("model_left"), "快照应含 model_left")
+		_check(snaps[i].has("order_left"), "快照应含 order_left")
+		_check(snaps[i].has("state"), "快照应含 state")
 
 	# 产线编号必须唯一且从 1 开始——日志和 UI 都靠它区分是哪台机
 	_check(st.lines[0].index != st.lines[1].index,
@@ -758,6 +776,48 @@ func _test_filament_is_consumed() -> void:
 	_check(not Shop.can_start_job(st), "没料时不该能开工")
 	st.filament_rolls = 1
 	_check(Shop.can_start_job(st), "有料时应能开工")
+
+
+## 面板显示的"剩余时间"必须随推进真的减少。
+##
+## 这条锁的是**数据层**：快照里的时间确实是从任务进度算出来的，且会变。
+##
+## 它抓不到"推进没被主循环调用"那一层——那个 bug（后台产线在主产线打印时冻结）
+## 由 `--verify-lines-run` 把关：跑真实 _process 240 帧，比较首末剩余时间。
+## 已做过变异验证：删掉 _process 里的 _advance_extra_lines，该验收立刻报【冻结】。
+func _test_line_snapshot_advances() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st.filament_rolls = 10
+	var second := st.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+
+	# 两台机都开上任务。rng 必须注入——PrintJob.advance 在没有随机源时
+	# 会拒绝推进（那是刻意的保护，避免在不确定的随机下跑平衡），
+	# 这里不注入的话，测试会因为"根本没推进"而假失败。
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 12345
+	for line in [st.lines[0], second]:
+		var job := PrintJob.new(180, 60.0, 0.0)
+		job.set_rng(rng)
+		job.start()
+		line.job = job
+		line.order = OrderDef.presets()[0]
+
+	var before := st.line_snapshots()
+	_check(before.size() == 2, "应有两列")
+
+	# 推进 600 游戏秒（= 10 分钟农场时间）
+	for line in [st.lines[0], second]:
+		line.job.advance(600.0, line.tier)
+		line.elapsed_h += 600.0 / 3600.0
+
+	var after := st.line_snapshots()
+	for i in after.size():
+		_check(float(after[i]["model_left"]) < float(before[i]["model_left"]),
+			"打印机%d 的模型剩余必须随推进减少（冻结过：推进只在主产线停摆的分支里）"
+				% (i + 1))
+		_check(float(after[i]["order_left"]) < float(before[i]["order_left"]),
+			"打印机%d 的订单剩余必须随手推进减少" % (i + 1))
 
 
 ## 钱不够时必须买不成，且余额不能被扣。

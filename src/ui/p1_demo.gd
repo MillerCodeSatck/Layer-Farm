@@ -30,6 +30,7 @@ const REAL_SECONDS_TO_GAME_SECONDS := 100.0
 const SETTLEMENT_TEXT_LIFETIME := 2.5
 
 @onready var _view: LayerStackView = $LayerStackView
+@onready var _panel: VBoxContainer = $UI/Root/LinePanel
 @onready var _status: Label = $UI/Root/Status
 @onready var _hint: Label = $UI/Root/Hint
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
@@ -87,7 +88,13 @@ func _ready() -> void:
 	_tiers = PrintSpeedTier.presets()
 	_tier = _tiers[0]
 
+	# 主产线必须进 _state.lines，否则它是"账外"的一条线：
+	# 面板读不到它、失效率改造同步不回 _state、买机器时编号还会从 1 重来。
+	# 之前只在这里漏了这一步，4 列面板第一版因此把它们全显示成"未购买"。
+	_state.init_first_line(_base_fail_rate, _tier)
+
 	_build_tier_buttons()
+	_refresh_hint()
 	_start_job()
 	# 一次性打印布局信息，便于排查"模型跑到右下角/过小"的问题
 	if _view != null:
@@ -119,6 +126,34 @@ func _ready() -> void:
 	# 验收辅助：--verify-line-vs-none 买机 vs 不买，净收益对比
 	if OS.get_cmdline_user_args().has("--verify-line-vs-none"):
 		_verify_line_vs_no_line.call_deferred()
+	# 验收辅助：--demo-buy=N 开局直接买 N 台机器并给足钱，
+	# 用于截图核对 4 列面板在多机下的样子（手动点不到这么多台）
+	_apply_demo_buy()
+	# 验收辅助：--verify-lines-run 确认后台产线在主产线打印时**也在**推进
+	if OS.get_cmdline_user_args().has("--verify-lines-run"):
+		_verify_lines_run.call_deferred()
+
+
+## --demo-buy=N：把机器和料直接垫上，好让截图/录屏能拍到多产线的状态。
+##
+## 只在带该参数时生效，正常启动完全不受影响——
+## 这是验收工具，不是作弊入口（发布版没有这个参数就没有这段行为）。
+func _apply_demo_buy() -> void:
+	var n := 0
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--demo-buy="):
+			n = int(a.split("=")[1])
+	if n <= 0:
+		return
+	var printer := ShopItem.by_id(&"printer_second")
+	if printer == null:
+		return
+	_state.money = 9999
+	_state.filament_rolls = 20
+	for i in n:
+		if not _try_buy(printer):
+			break
+	_refresh_status()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -165,6 +200,8 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 	_watching = false
 	_fail_layer = -1
 	_hide_actions()
+	# 任务已经换新，此时再同步到 lines[0]，否则面板拿到的是旧任务
+	_sync_primary_order()
 	_refresh_status()
 
 
@@ -184,6 +221,19 @@ func _advance_order() -> void:
 	_order_elapsed_h = 0.0
 	_last_settlement_text = ""
 	_settlement_ttl = 0.0
+
+
+## 把主产线的订单/耗时同步到 lines[0]，供面板读取。
+func _sync_primary_order() -> void:
+	if _state.lines.is_empty():
+		return
+	var p := _state.lines[0]
+	p.order = _order
+	p.elapsed_h = _order_elapsed_h
+	p.job = _job
+	p.tier = _tier
+	p.recovery_left = _recovery_left
+	p.fail_rate_multiplier = _state.fail_rate_multiplier
 
 
 ## 本单已耗游戏小时。炒面、恢复空窗、重打全算——这正是"失败会花钱"的路径。
@@ -351,7 +401,53 @@ func _try_buy(item: ShopItem) -> bool:
 func _push_view_state() -> void:
 	if _view == null:
 		return
+	# 等料时 _job 为 null，视图保持上一次的进度即可（不要清零，那会看着像"白打了"）
+	if _job == null:
+		return
 	_view.set_print_state(_job.progress_ratio(), _tier, _watching or _job.state == PrintJob.State.FAILED)
+
+
+## 刷新 4 列产线面板（设计稿的主动线）。
+func _refresh_panel() -> void:
+	if _panel == null:
+		return
+	_panel.refresh(_state.line_snapshots(), _state.filament_rolls, _state.money)
+
+
+## 底部提示行：操作说明 + 商店。等料时把商店挪到这里，玩家一眼看到该按哪个键。
+func _refresh_hint() -> void:
+	if _hint == null:
+		return
+	var keys := "1 标准 · 2 过载 · 3 静默 · R 重打 · Esc 退出"
+	var shop_rows: Array[String] = []
+	var catalog := ShopItem.catalog()
+	for i in catalog.size():
+		var it := catalog[i]
+		var tag := ""
+		if it.kind == ShopItem.Kind.BUY_PRINTER and _state.line_count() >= Shop.MAX_LINES:
+			tag = "（满）"
+		elif _state.money < it.price:
+			tag = "（不够钱）"
+		shop_rows.append("%d %s ¥%d%s" % [i + 1, it.display_name, it.price, tag])
+	_hint.text = "商店：" + "  ".join(shop_rows) + "\n" + keys
+
+
+## 商店里"补料"是第几个键（1 起）。等料提示要指向正确的键，
+## 写死成 3 的话，一旦商品顺序调整，提示就会指错。
+func _shop_key_for_filament() -> int:
+	var catalog := ShopItem.catalog()
+	for i in catalog.size():
+		if catalog[i].kind == ShopItem.Kind.BUY_FILAMENT:
+			return i + 1
+	return catalog.size()
+
+
+func _filament_price() -> int:
+	var catalog := ShopItem.catalog()
+	for it in catalog:
+		if it.kind == ShopItem.Kind.BUY_FILAMENT:
+			return it.price
+	return 0
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -408,29 +504,19 @@ func _on_failed(layer_index: int) -> void:
 
 
 func _refresh_status() -> void:
+	# 先同步主产线到 lines[0]，面板依赖它（订单名、剩余时间都从这里读）
+	_sync_primary_order()
+	_refresh_panel()
+
 	if _status == null:
 		return
 	# 等料：主产线没开工。必须说明原因，否则玩家以为卡死了。
 	if _job == null:
-		_status.text = "耗材用完，产线停摆。\n余额 ¥%d   产线 %d 条   耗材 %d 卷\n按 3 补料（¥120/卷）后自动复工" % [
-			_state.money, _state.line_count(), _state.filament_rolls]
-		if _hint != null:
-			var shop_rows: Array[String] = []
-			for i in ShopItem.catalog().size():
-				var it0 := ShopItem.catalog()[i]
-				var tag0 := "" if _state.money >= it0.price else "（不够钱）"
-				shop_rows.append("%d %s ¥%d%s" % [i + 1, it0.display_name, it0.price, tag0])
-			_hint.text = "商店：" + "  ".join(shop_rows)
+		_status.text = "耗材用完，产线停摆。按 %d 补料（¥%d/卷）后自动复工。" % [
+			_shop_key_for_filament(), _filament_price()]
+		_refresh_hint()
 		return
 	var lines: Array[String] = []
-	# 订单倒计时（本作唯一的时间压力来源）。<= 0 即已超时。
-	var order_left := 0.0
-	var order_text := ""
-	if _order != null:
-		order_left = OrderSettlement.hours_left(_order, _order_elapsed_h)
-		# 超时后不显示负数倒计时，改成"已超 X"，正负号不会读错
-		order_text = ("%.1fh" % order_left) if order_left > 0.0 \
-			else ("已超时 %.1fh" % -order_left)
 
 	if _recovery_left > 0.0:
 		lines.append("维修中……剩余 %d 游戏秒" % int(_recovery_left))
@@ -439,20 +525,12 @@ func _refresh_status() -> void:
 	elif _job.state == PrintJob.State.DONE:
 		lines.append("打完了。这一批可以收了。")
 	else:
-		# 模型剩余：按当前档位速度，打完剩下的层还要多少游戏小时
-		lines.append("第 %d / %d 层   模型剩余 %.1fh" % [
-			_job.current_layer(), _job.total_layers, _model_hours_left()])
-
-	# P5：订单行。交付倒计时——和第一行的"模型剩余"并排，两者之差就是余量。
-	if _order != null:
-		lines.append("【%s】%s  交付剩余 %s" % [
-			_order.display_name,
-			OrderDef.client_type_name(_order.client_type),
-			order_text])
-
-	lines.append("档位：%s   余额：¥%d" % [_tier.display_name, _state.money])
-	# P6：产线数与耗材。买机器之后玩家要能一眼看到"我现在有几条线在产出"。
-	lines.append("产线 %d 条   耗材 %d 卷" % [_state.line_count(), _state.filament_rolls])
+		# 档位与进度：面板第一行已有"还剩 Xh"，这里只补面板放不下的操作细节。
+		# 订单名和交付倒计时不在这里重复——面板第二行就是它们，
+		# 同一局两处显示同一个数字，玩家会以为是两个订单。
+		lines.append("第 %d / %d 层   档位 %s   进度 %d%%" % [
+			_job.current_layer(), _job.total_layers, _tier.display_name,
+			int(_job.progress_ratio() * 100.0)])
 
 	# 调试倍率必须显眼，否则下次验收会误以为平衡数值被改了
 	if not is_equal_approx(_debug_fail_mult, 1.0):
@@ -467,7 +545,8 @@ func _refresh_status() -> void:
 	if not is_equal_approx(_state.fail_rate_multiplier, 1.0):
 		lines.append("%s（累计已改 %+d%%）" % [eff_text, int(eff_pct - 100.0)])
 
-	lines.append("进度：%d%%" % int(_job.progress_ratio() * 100.0))
+	# 进度已并入上面的状态行，不再单独一行——面板也给不出进度百分比，
+	# 这里保留一份就够，重复显示只会让状态区越堆越长。
 	if not _last_outcome_text.is_empty() and _recovery_left > 0.0:
 		lines.append("→ " + _last_outcome_text)
 
@@ -480,18 +559,10 @@ func _refresh_status() -> void:
 	_status.text = "\n".join(lines)
 	# 失败待处置时，hint 由 _show_actions() 写成"四个选项各自的后果"，
 	# 这里不能覆盖，否则玩家看不到自己在选什么。
-	# 失败待处置时，hint 由 _show_actions() 写成"四个选项各自的后果"，
-	# 这里不能覆盖，否则玩家看不到自己在选什么。
 	if _watching:
 		return
-	_hint.text = "1 标准 · 2 过载 · 3 静默 · Esc 退出\n「R」仅调试构建可重开，玩法内重开请走失败处置的「弃单」"
-	# P6：商店行。把"钱能花在哪"直接摆出来，否则余额永远只是个数。
-	var shop_lines: Array[String] = []
-	for i in ShopItem.catalog().size():
-		var it := ShopItem.catalog()[i]
-		var tag := "" if _state.money >= it.price else "（不够钱）"
-		shop_lines.append("%d %s ¥%d%s" % [i + 1, it.display_name, it.price, tag])
-	_hint.text += "\n商店：" + "  ".join(shop_lines)
+	_refresh_hint()
+
 
 
 func _build_tier_buttons() -> void:
@@ -791,12 +862,15 @@ func _verify_shop() -> void:
 	print("[shop] %d 条产线 理论产出 %.3f 单/h，产能 ×%.1f"
 		% [st.line_count(), rate2, rate2 / rate1])
 
-	# 再买被拒（上限）
+	# 买到上限后再买应被拒
+	while st.line_count() < Shop.MAX_LINES and Shop.can_buy(st, printer):
+		Shop.buy(st, printer, std_tier)
 	var rr := Shop.reject_reason(st, printer)
-	if rr != Shop.Reject.NONE:
-		print("[shop] 再买一台 -> 被拒：%s" % Shop.reject_text(rr))
+	if rr == Shop.Reject.MAX_LINES:
+		print("[shop] 已满 %d 条，再买 -> 被拒：%s" % [st.line_count(), Shop.reject_text(rr)])
 	else:
-		print("[shop] 再买一台 -> 居然还能买（上限失效）")
+		print("[shop] 买满上限失败：产线 %d 条时仍可购买（拒绝原因 %d）"
+			% [st.line_count(), rr])
 
 	# 硬化喷嘴：只改主产线
 	st.money = 3000
@@ -996,6 +1070,8 @@ func _process(delta: float) -> void:
 		_order_elapsed_h += delta * REAL_SECONDS_TO_GAME_SECONDS / 3600.0
 		if _recovery_left <= 0.0:
 			_last_outcome_text = ""
+		# 主产线在维修时，后台产线照常干活——它们不受这台机影响
+		_advance_extra_lines(delta)
 		_refresh_status()
 		_push_view_state()
 		return
@@ -1007,7 +1083,12 @@ func _process(delta: float) -> void:
 		if _job.state == PrintJob.State.DONE:
 			_state.record_completed()
 			_settle_order()
-		_refresh_status()
+	# 额外产线每帧都要推进，不能只在主产线停摆时才推进。
+	# 之前只在 `_job == null` 分支里调用，等于"主产线一开工，后台机器就冻住"——
+	# 4 列面板上表现为打印机 2/3/4 的剩余时间纹丝不动（截图核对时发现）。
+	# `--verify-lines-run` 会抓这个：移除这行后，2/3/4 全部报【冻结】。
+	_advance_extra_lines(delta)
+	_refresh_status()
 	_push_view_state()
 
 
@@ -1016,3 +1097,57 @@ func _save_viewport_png(path: String) -> void:
 	var img := get_viewport().get_texture().get_image()
 	var err := img.save_png(path)
 	print("[capture] ", path, " err=", err, " size=", img.get_size())
+
+
+## --verify-lines-run：确认后台产线在**主产线正常打印时**也在推进。
+##
+## 这个验收补的是纯逻辑测试够不着的一层：推进必须挂在主循环里，
+## 而不是只挂在"主产线停摆"的分支里。
+## 曾经就是这么写错的——4 台机全显示 3.0h 且几百帧过去一个数都没动，
+## 而当时的单元测试全绿（它们直接推任务，不经过 _process）。
+##
+## 做法：买 3 台机，连续跑若干帧，比较首末的剩余时间。
+func _verify_lines_run() -> void:
+	_apply_demo_buy_arg(3)
+	# 等一帧，让额外产线完成开工
+	await get_tree().process_frame
+
+	var first := _state.line_snapshots()
+	if first.size() < 2:
+		print("[lines] 失败：只有 %d 条产线，无法验证" % first.size())
+		get_tree().quit(1)
+		return
+
+	# 跑 240 帧（约 4 秒现实时间 = 400 游戏秒）
+	for i in 240:
+		await get_tree().process_frame
+
+	var last := _state.line_snapshots()
+	var ok := true
+	for i in last.size():
+		var a := float(first[i]["model_left"])
+		var b := float(last[i]["model_left"])
+		var moved := b < a - 0.001
+		print("[lines] 打印机%d：%.3fh -> %.3fh  %s"
+			% [i + 1, a, b, "在跑" if moved else "【冻结】"])
+		if not moved:
+			ok = false
+
+	# 主产线在打印时，后台产线也必须在跑——这正是当初漏掉的场景
+	if not _job.is_active():
+		print("[lines] 注意：主产线本帧不在打印，覆盖不到目标场景")
+	print("[lines] 结论：%s" % ("通过" if ok else "失败——后台产线停住了"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 解析并执行 --demo-buy=N（供验收函数直接调用，不走命令行扫描）。
+func _apply_demo_buy_arg(n: int) -> void:
+	var printer := ShopItem.by_id(&"printer_second")
+	if printer == null:
+		return
+	_state.money = 9999
+	_state.filament_rolls = 20
+	for i in n:
+		if not _try_buy(printer):
+			break
+	_refresh_status()
