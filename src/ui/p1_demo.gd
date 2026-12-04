@@ -31,6 +31,9 @@ const SETTLEMENT_TEXT_LIFETIME := 2.5
 
 @onready var _view: LayerStackView = $LayerStackView
 @onready var _panel: VBoxContainer = $UI/Root/LinePanel
+@onready var _public_info: Label = $UI/Root/PublicInfo
+@onready var _render_slot: Control = $UI/Root/Body/RenderSlot
+@onready var _detail: Label = $UI/Root/Detail
 @onready var _status: Label = $UI/Root/Status
 @onready var _hint: Label = $UI/Root/Hint
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
@@ -80,6 +83,15 @@ var _last_settlement_text: String = ""
 ## 结算文字剩余显示时长（游戏秒）。到 0 自动清空。
 var _settlement_ttl: float = 0.0
 
+## 当前选中的产线下标（0 起，对应面板的某一列）。
+##
+## 点哪台，右侧渲染区就展示哪台。渲染的是 `_state.lines[_selected_line]`，
+## 而**不再是**写死的 `_job`——后者只是"玩家手动操作的那台"。
+##
+## 越界保护统一走 FarmRunState.resolve_selection()：买机器、重开一局、
+## 产线数变化都不能让这个下标指向不存在的线，否则渲染区会读空对象。
+var _selected_line: int = 0
+
 
 func _ready() -> void:
 	_rng = RandomNumberGenerator.new()
@@ -94,6 +106,16 @@ func _ready() -> void:
 	_state.init_first_line(_base_fail_rate, _tier)
 
 	_build_tier_buttons()
+	# 点某一列 → 右侧渲染区换成那台机
+	if _panel != null:
+		_panel.line_selected.connect(_on_line_selected)
+	# 容器排版时序在 headless / 首帧下不可靠（实测 Body 拿不到剩余高度），
+	# 显式声明一次垂直伸缩，避免依赖 .tscn 里那行 size_flags 是否被解析。
+	var body := _render_slot.get_parent() as Control
+	if body != null:
+		body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		_render_slot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_render_slot.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_refresh_hint()
 	_start_job()
 	# 一次性打印布局信息，便于排查"模型跑到右下角/过小"的问题
@@ -132,6 +154,12 @@ func _ready() -> void:
 	# 验收辅助：--verify-lines-run 确认后台产线在主产线打印时**也在**推进
 	if OS.get_cmdline_user_args().has("--verify-lines-run"):
 		_verify_lines_run.call_deferred()
+	# 验收辅助：--verify-select=N 确认点第 N 列后渲染区真的换了机器
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--verify-select="):
+			_verify_select.call_deferred(int(a.get_slice("=", 1)))
+	# 验收辅助：--demo-select=N 截图用，开局就选中第 N 台
+	_apply_demo_select()
 
 
 ## --demo-buy=N：把机器和料直接垫上，好让截图/录屏能拍到多产线的状态。
@@ -398,20 +426,79 @@ func _try_buy(item: ShopItem) -> bool:
 	return true
 
 
+## 把选中的那条产线的状态推给 2.5D 视图。
+##
+## 之前这里写死读 `_job`（= 主产线），等于"点第 3 台也还是显示第 1 台"。
+## 现在读 `lines[_selected_line]`，两个视图数据源统一成"选中的那台"。
 func _push_view_state() -> void:
 	if _view == null:
 		return
-	# 等料时 _job 为 null，视图保持上一次的进度即可（不要清零，那会看着像"白打了"）
-	if _job == null:
+	_layout_render_slot()
+	var line := _selected_line_obj()
+	if line == null:
 		return
-	_view.set_print_state(_job.progress_ratio(), _tier, _watching or _job.state == PrintJob.State.FAILED)
+	# 没开工时保持上一次的进度（不要清零，那会看着像"白打了"）
+	if line.job == null:
+		return
+	# 四选一待处置是**主产线专属**的状态；看别的机器时不该把它带过去，
+	# 否则第 3 台明明打得好好的，画面上却是一坨炒面。
+	var failed := line.job.state == PrintJob.State.FAILED
+	if line == _state.lines[0] and _watching:
+		failed = true
+	_view.set_print_state(line.job.progress_ratio(), line.tier, failed)
 
 
-## 刷新 4 列产线面板（设计稿的主动线）。
+## 当前选中的产线对象；没有则返回 null（不会越界）
+func _selected_line_obj() -> ProductionLine:
+	if _state.lines.is_empty():
+		return null
+	_selected_line = FarmRunState.resolve_selection(_selected_line, _selected_line, _state.lines.size())
+	return _state.lines[_selected_line]
+
+
+## 把 RenderSlot 的位置交给 2.5D 视图。
+##
+## RenderSlot 是 Control 布局算出来的，要用全局坐标；而 LayerStackView 是 Node2D，
+## 直接挂在整个场景下。两者坐标系不同，必须换算，否则模型会和栏位错开。
+func _layout_render_slot() -> void:
+	if _view == null or _render_slot == null:
+		return
+	# 第一帧布局还没算完，size 是 (0,0)。此时喂进去会让模型缩到画面中间。
+	var slot_size := _render_slot.size
+	if slot_size.x < 1.0 or slot_size.y < 1.0:
+		return
+	var origin := Vector2.ZERO
+	var canvas := _view.get_viewport()
+	if canvas != null:
+		origin = canvas.canvas_transform.affine_inverse().origin
+	# 用 get_global_rect()：Control 在 CanvasLayer 下时，global_position 会混入
+	# layer 的变换，读出来是不可靠的。
+	var slot_rect := _render_slot.get_global_rect()
+	_view.set_region(Rect2(slot_rect.position - origin, slot_rect.size))
+
+
+## 点击某一列：只有已购买的列才算数，规则见 FarmRunState.resolve_selection。
+func _on_line_selected(index: int) -> void:
+	var before := _selected_line
+	_selected_line = FarmRunState.resolve_selection(_selected_line, index, _state.lines.size())
+	if _selected_line != before:
+		# 换机器后立刻重画，别等下一帧——否则会看到上一台机的残影
+		_push_view_state()
+	_refresh_status()
+
+
+## 刷新 4 列产线面板（设计稿的主动线）+ 公共信息行。
 func _refresh_panel() -> void:
-	if _panel == null:
-		return
-	_panel.refresh(_state.line_snapshots(), _state.filament_rolls, _state.money)
+	if _panel != null:
+		_panel.refresh(_state.line_snapshots(), _selected_line)
+	# 耗材与余额是全局的，不属于任何一台机器，所以放在面板**下面**、
+	# 紧跟着、靠左——而不是某一行里。放在面板底部跨满一行时，
+	# 玩家会读成"最后那台机的耗材"。
+	if _public_info != null:
+		_public_info.text = "还剩耗材 %d 卷    还有 ¥%d" % [_state.filament_rolls, _state.money]
+		_public_info.add_theme_color_override("font_color",
+			Color(0.95, 0.55, 0.35, 1.0) if _state.filament_rolls <= 0
+			else Color(0.85, 0.88, 0.91, 1.0))
 
 
 ## 底部提示行：操作说明 + 商店。等料时把商店挪到这里，玩家一眼看到该按哪个键。
@@ -503,34 +590,32 @@ func _on_failed(layer_index: int) -> void:
 	_show_actions()
 
 
+## 刷新界面文字。分两层：
+##
+##   Detail —— 选中那台机的细节。点哪台就写哪台，所以第 3 台被选中时
+##             这里必须是那台机的层数，不能还是主产线的（否则两处自相矛盾）。
+##   Status —— 全局消息：结算结果、失效率变化、调试倍率。与选中无关。
+##
+## 以前两者混在一个 Label 里，选中别的机器后完全无法区分
+## "这行到底是哪台的"。拆开之后 Detail 跟选中走、Status 恒定。
 func _refresh_status() -> void:
 	# 先同步主产线到 lines[0]，面板依赖它（订单名、剩余时间都从这里读）
 	_sync_primary_order()
 	_refresh_panel()
 
+	_refresh_detail()
+
 	if _status == null:
-		return
-	# 等料：主产线没开工。必须说明原因，否则玩家以为卡死了。
-	if _job == null:
-		_status.text = "耗材用完，产线停摆。按 %d 补料（¥%d/卷）后自动复工。" % [
-			_shop_key_for_filament(), _filament_price()]
-		_refresh_hint()
 		return
 	var lines: Array[String] = []
 
-	if _recovery_left > 0.0:
-		lines.append("维修中……剩余 %d 游戏秒" % int(_recovery_left))
-	elif _job.state == PrintJob.State.FAILED:
-		lines.append("第 %d 层炒面了。" % _fail_layer)
-	elif _job.state == PrintJob.State.DONE:
-		lines.append("打完了。这一批可以收了。")
-	else:
-		# 档位与进度：面板第一行已有"还剩 Xh"，这里只补面板放不下的操作细节。
-		# 订单名和交付倒计时不在这里重复——面板第二行就是它们，
-		# 同一局两处显示同一个数字，玩家会以为是两个订单。
-		lines.append("第 %d / %d 层   档位 %s   进度 %d%%" % [
-			_job.current_layer(), _job.total_layers, _tier.display_name,
-			int(_job.progress_ratio() * 100.0)])
+	# 等料：主产线没开工。必须说明原因，否则玩家以为卡死了。
+	if _job == null:
+		lines.append("耗材用完，产线停摆。按 %d 补料（¥%d/卷）后自动复工。" % [
+			_shop_key_for_filament(), _filament_price()])
+		_status.text = "\n".join(lines)
+		_refresh_hint()
+		return
 
 	# 调试倍率必须显眼，否则下次验收会误以为平衡数值被改了
 	if not is_equal_approx(_debug_fail_mult, 1.0):
@@ -545,15 +630,11 @@ func _refresh_status() -> void:
 	if not is_equal_approx(_state.fail_rate_multiplier, 1.0):
 		lines.append("%s（累计已改 %+d%%）" % [eff_text, int(eff_pct - 100.0)])
 
-	# 进度已并入上面的状态行，不再单独一行——面板也给不出进度百分比，
-	# 这里保留一份就够，重复显示只会让状态区越堆越长。
 	if not _last_outcome_text.is_empty() and _recovery_left > 0.0:
 		lines.append("→ " + _last_outcome_text)
 
-	# 结算结果单独成段，并用空行与当前订单隔开。
-	# 否则它紧贴在进度后面，容易被误读成"这一单的附加信息"甚至"第二个订单"。
+	# 结算结果单独成段。它属于"刚才发生的事"，与当前选中哪台机器无关。
 	if not _last_settlement_text.is_empty():
-		lines.append("")
 		lines.append("✔ " + _last_settlement_text)
 
 	_status.text = "\n".join(lines)
@@ -562,6 +643,39 @@ func _refresh_status() -> void:
 	if _watching:
 		return
 	_refresh_hint()
+
+
+## 选中那台机的细节行。
+##
+## 只写"面板上没有的"东西：面板第一行是剩余小时、第二行是订单与倒计时，
+## 这里补层数与档位。订单名和倒计时不重复——同一局两处显示同一个数字，
+## 玩家会以为是两个订单（P5 踩过）。
+func _refresh_detail() -> void:
+	if _detail == null:
+		return
+	var line := _selected_line_obj()
+	if line == null:
+		_detail.text = ""
+		return
+
+	var who := "打印机%d" % line.index
+	# 维修空窗：这是这台机自己的状态，不是全局消息
+	if line.recovery_left > 0.0:
+		_detail.text = "%s   维修中……剩余 %d 游戏秒" % [who, int(line.recovery_left)]
+		return
+	if line.job == null:
+		_detail.text = "%s   等料，未开工" % who
+		return
+	if line.job.state == PrintJob.State.FAILED:
+		_detail.text = "%s   炒面了，等待处置" % who
+		return
+	if line.job.state == PrintJob.State.DONE:
+		_detail.text = "%s   打完了，这一批可以收了" % who
+		return
+	var tier_name: String = line.tier.display_name if line.tier != null else "—"
+	_detail.text = "%s   第 %d / %d 层   档位 %s   进度 %d%%" % [
+		who, line.job.current_layer(), line.job.total_layers, tier_name,
+		int(line.job.progress_ratio() * 100.0)]
 
 
 
@@ -1037,12 +1151,15 @@ func _process(delta: float) -> void:
 		_save_viewport_png(_capture_path)
 		get_tree().quit()
 		return
-	if _capture_progress > 0.0 and _job != null:
-		# 直接把任务推进到指定进度，便于抓取固定画面
-		_watching = false
-		_job.state = PrintJob.State.PRINTING
-		_job.layer_progress = _capture_progress * float(_job.total_layers)
-		_capture_progress = -1.0
+	if _capture_progress > 0.0:
+		# 推**选中的那台**，不是写死的主产线——否则截图里选中第 3 台，
+		# 进度却推在第 1 台上，画面和数字对不上（排查时会被误导）。
+		var target := _selected_line_obj()
+		if target != null and target.job != null:
+			_watching = false
+			target.job.state = PrintJob.State.PRINTING
+			target.job.layer_progress = _capture_progress * float(target.job.total_layers)
+			_capture_progress = -1.0
 	if _capture_fail and _job != null and _job.is_active():
 		_on_failed(_job.current_layer())
 		_capture_fail = false
@@ -1151,3 +1268,85 @@ func _apply_demo_buy_arg(n: int) -> void:
 		if not _try_buy(printer):
 			break
 	_refresh_status()
+
+
+## --demo-select=N：截图用。开局就选中第 N 台（1 起），配合 --demo-buy 使用。
+## 与 --demo-buy 一样只在带参数时生效，不影响正常启动。
+func _apply_demo_select() -> void:
+	var n := 0
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--demo-select="):
+			n = int(a.get_slice("=", 1))
+	if n <= 0:
+		return
+	_on_line_selected(n - 1)
+
+
+## --verify-select=N：确认"点第 N 列"真的把**渲染区**切到了那台机器。
+##
+## == 为什么必须有这条 ==
+## 纯逻辑测试能测 resolve_selection() 的规则，但测不到
+## "点击 → 换渲染源 → 画面真的变了"这条链路。
+## 上一次同类漏洞（后台产线冻结）就是死在"逻辑对了但没接上线"上：
+## 单测全绿，画面里打印机 2/3/4 一动不动。
+##
+## 做法：主产线 + 买 2 台 = 共 3 条（第 4 列仍未购买）→ 选第 N 台 → 断言
+##   ① 渲染进度 == 第 N 台的进度
+##   ② 渲染进度 != 主产线进度（否则等于没切）
+##   ③ 渲染档位 == 第 N 台的档位
+##
+## 注意只买 2 台：买 3 台正好等于 Shop.MAX_LINES（4 条全满），
+## 那时"第 4 列"是已购买的，拿它验"点未购买不切换"会得到假失败。
+func _verify_select(which: int) -> void:
+	_apply_demo_buy_arg(2)
+	await get_tree().process_frame
+	# 让各台打出不同进度：直接把后台产线的任务推到不同位置
+	for i in _state.lines.size():
+		var line := _state.lines[i]
+		if line.job != null:
+			line.job.layer_progress = float(20 * (i + 1))
+
+	var target := clampi(which - 1, 0, _state.lines.size() - 1)
+	_on_line_selected(target)
+	await get_tree().process_frame
+
+	var want := _state.lines[target]
+	var primary := _state.lines[0]
+	var got_progress := _view.progress
+	var ok := true
+
+	print("[select] 点了第 %d 列 -> 选中下标 %d（共 %d 条）"
+		% [which, _selected_line, _state.lines.size()])
+	print("[select] 渲染进度 %.3f / 目标机进度 %.3f / 主产线进度 %.3f"
+		% [got_progress, want.job.progress_ratio() if want.job else -1.0,
+		   primary.job.progress_ratio() if primary.job else -1.0])
+	print("[select] 渲染档位 %s / 目标机档位 %s"
+		% [_view.tier.display_name if _view.tier else "—",
+		   want.tier.display_name if want.tier else "—"])
+
+	if want.job == null:
+		print("[select] 失败：目标产线没有任务")
+		ok = false
+	else:
+		if absf(got_progress - want.job.progress_ratio()) > 0.001:
+			print("[select] 失败：渲染进度没跟上目标机")
+			ok = false
+		if primary.job != null and target != 0 \
+				and absf(got_progress - primary.job.progress_ratio()) < 0.001:
+			print("[select] 失败：渲染的仍是主产线")
+			ok = false
+		if want.tier != null and _view.tier != want.tier:
+			print("[select] 失败：渲染档位不是目标机的档位")
+			ok = false
+
+	# 再验证一次"点未购买的列不改变选中"——这是玩家最容易误触的路径
+	var before := _selected_line
+	_on_line_selected(3)
+	if _selected_line != before:
+		print("[select] 失败：点未购买的列却切换了选中")
+		ok = false
+	else:
+		print("[select] 点未购买的列 4 -> 选中保持不变（正确）")
+
+	print("[select] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)

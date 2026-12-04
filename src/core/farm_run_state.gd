@@ -127,6 +127,28 @@ func idle_line() -> ProductionLine:
 	return null
 
 
+## 玩家点了第 N 列之后，到底该选中哪一条产线。
+##
+## UI 上"点了"和"选中了"不是一回事：
+##   点未购买的列 → 不该选中它（那没有机器可以展示），保持原来的选中不变；
+##   买机器后列表变长 → 保持原选中；
+##   某种原因产线变少（重开一局）→ 选中的下标会越界，必须夹回合法范围。
+##
+## 这些规则写在数据层而不是控件里，是因为它们直接影响"渲染区显示的是哪台机"，
+## 而这是本项目最容易出错的一处（见 CHANGELOG：后台产线冻结、主产线不入账）。
+## 放进纯函数后能直接被单测覆盖。
+##
+## 返回合法的产线下标（保证 0 <= 返回值 < lines.size()）。
+static func resolve_selection(current: int, clicked: int, count: int) -> int:
+	if count <= 0:
+		return 0
+	# 点了已存在的一列：接受
+	if clicked >= 0 and clicked < count:
+		return clicked
+	# 点了未购买的列或越界：保持原选中，但原选中本身也可能越界
+	return clampi(current, 0, count - 1)
+
+
 func record_purchase(item_id: StringName) -> void:
 	purchase_counts[item_id] = int(purchase_counts.get(item_id, 0)) + 1
 

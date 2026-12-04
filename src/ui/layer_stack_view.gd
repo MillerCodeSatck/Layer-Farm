@@ -50,6 +50,19 @@ var tier: PrintSpeedTier
 ## 是否处于失败状态（炒面）
 var failed: bool = false
 
+## 右侧渲染栏的矩形（屏幕坐标）。由控制器每帧喂进来。
+##
+## == 为什么改成"外部给矩形" ==
+## 以前 `_default_anchor()` 自己按视口比例猜一个位置（0.62w, 0.72h），
+## 模型浮在画面右下方、没有任何边界——按钮一多就可能压到模型上。
+## 现在布局里有明确的 RenderSlot，模型必须待在它里面。
+##
+## 注意：这里只改**摆放位置**，不改构图（曲线/填充/顶面/走线）。
+## `tools/preview/render_stack_preview.py` 复刻的是构图，它自己传 origin，
+## 所以本次改动**不需要**同步那个脚本。CONTRIBUTING 里"必须保持同构"
+## 针对的是渲染逻辑，不是锚点。
+var region: Rect2 = Rect2()
+
 
 func _ready() -> void:
 	# 自动定位：底板中心放在视口中下部，模型向上生长。
@@ -70,13 +83,53 @@ func _viewport_size() -> Vector2:
 	return Vector2(maxf(s.x, DESIGN_RESOLUTION.x), maxf(s.y, DESIGN_RESOLUTION.y))
 
 
-## 底板中心：水平居中略偏右（给左侧 UI 让位），垂直放在 72% 处给生长留空间
+## 底板中心：由外部给的矩形决定；没给就退回旧的按比例猜。
+##
+## 有矩形时：水平居中于矩形，垂直放在距底边 40px 处——
+## 给模型向上生长的空间，同时保证底板完全在栏内（不会掉出可视区）。
 func _default_anchor() -> Vector2:
-	var s := _viewport_size()
-	return Vector2(s.x * 0.62, s.y * 0.72)
+	if region.size.x > 1.0 and region.size.y > 1.0:
+		# 底板半高也要跟着 scale 放大，否则放大后底板会压到栏位下沿之外
+		var s := _region_scale()
+		var bottom_margin := BED_SIZE * ISO_SQUASH * 0.5 * s + 24.0
+		return Vector2(region.get_center().x, region.end.y - bottom_margin)
+	var s2 := _viewport_size()
+	return Vector2(s2.x * 0.62, s2.y * 0.72)
+
+
+## 控制器每帧喂布局矩形。矩形没变就不重排，避免每帧无谓的重绘。
+func set_region(r: Rect2) -> void:
+	if r == region:
+		return
+	region = r
+	# 先定缩放，再算锚点——锚点依赖缩放后的底板高度
+	scale = Vector2.ONE * _region_scale()
+	position = _default_anchor()
+	queue_redraw()
+
+
+## 模型基准总高（像素）：LAYER_HEIGHT_PX × 总层数。当前 1.55 × 180 ≈ 279。
+func _model_height_px() -> float:
+	return LAYER_HEIGHT_PX * float(_total_layers())
+
+
+## 栏位能容纳模型时放大填满，最小不低于 1.0（不缩小，缩小会让细节糊掉）。
+##
+## 留白必须按缩放后的实际高度算："模型总高 × scale + 上下边距 <= 栏位高"。
+## 只减一个固定 padding 的话，90% 进度时模型顶端会顶穿栏位上沿、压到面板文字上。
+func _region_scale() -> float:
+	if region.size.y <= 1.0:
+		return 1.0
+	var need := _model_height_px()
+	if need <= 1.0:
+		return 1.0
+	# 上下各留 40px：顶部给自己留"还没打满"的余量，底部给底板留位置
+	var room := region.size.y - 80.0
+	return clampf(room / need, 1.0, 1.6)
 
 
 func _on_viewport_resized() -> void:
+	scale = Vector2.ONE * _region_scale()
 	position = _default_anchor()
 	queue_redraw()
 

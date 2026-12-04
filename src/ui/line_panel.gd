@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-## 产线面板：4 台打印机并排，每台两行（机器剩余 / 订单还要多久）。
+## 产线面板：4 台打印机并排，每台两行（机器剩余 / 订单还要多久），可点击选中。
 ##
 ## == 为什么从"一个状态栏"改成"四列面板" ==
 ## P6 之前全场只有一台机，一行状态栏就够。买了第二台之后，
 ## 旧界面只在末尾写"产线 N 条"——玩家知道有几台，但**不知道其他几台在干嘛**。
 ## 那等于多买机器的人只能看主机的进度，产能翻倍在画面上不可见。
 ##
-## 设计稿：
-##   打印机1还剩 --h   打印机2还剩 --h   打印机3还剩 --h   打印机4还剩 --h
-##   【订单类型】还需 --h 【订单类型】还需 --h 【订单类型】还需 --h 【订单类型】还需 --h
-##   还剩耗材--卷   还有--￥
+## == 为什么每一列要能点 ==
+## 面板只写"还剩 2.8h"不够——你还要看那台机长什么样（2.5D 逐层生长）。
+## 于是每一列就是一个可点击的条目：点谁，右侧渲染区就展示谁。
+## 未购买的列不可点（mouse_filter = IGNORE），否则会点出"空机器"。
 ##
 ## 只读 FarmRunState.line_snapshots() 的结果，不自己算时间——
 ## 算法两边各写一遍，迟早会和真实剩余对不上（详见 farm_run_state 的注释）。
 extends VBoxContainer
+
+## 玩家点了某一列。参数是**列下标**（0 起），不是产线编号（1 起）。
+## 由控制器用 FarmRunState.resolve_selection() 决定是否真的切换。
+signal line_selected(index: int)
 
 ## 尚未购买的产线占位文字。保持列宽稳定，避免买机器时其他列左右跳动。
 const EMPTY_SLOT := "打印机%d  未购买"
@@ -21,13 +25,20 @@ const EMPTY_SLOT := "打印机%d  未购买"
 ## 未开工时的占位
 const NO_ORDER := "——"
 
+## 列高。两行字（22px + 18px）加内边距，留出呼吸空间。
+## 设计稿允许"增加该区域高度"，所以不吝啬：96 比贴边的 60 好读得多。
+const COLUMN_HEIGHT := 96
+## 列与列之间的间隔
+const COLUMN_GAP := 12
+## 选中态左侧竖条宽
+const BAR_WIDTH := 4
+
 @export var slot_count: int = 4
 
-var _header_row: HBoxContainer
-var _order_row: HBoxContainer
-var _footer: Label
+var _columns: Array[PanelContainer] = []
 var _headers: Array[Label] = []
 var _orders: Array[Label] = []
+var _selected: int = 0
 
 
 func _ready() -> void:
@@ -37,49 +48,71 @@ func _ready() -> void:
 func _build() -> void:
 	for c in get_children():
 		c.queue_free()
+	_columns.clear()
 	_headers.clear()
 	_orders.clear()
 
-	_header_row = HBoxContainer.new()
-	_header_row.add_theme_constant_override("separation", 24)
-	_header_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	add_child(_header_row)
+	add_theme_constant_override("separation", 0)
 
-	_order_row = HBoxContainer.new()
-	_order_row.add_theme_constant_override("separation", 24)
-	_order_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	add_child(_order_row)
-
-	_footer = Label.new()
-	_footer.add_theme_font_size_override("font_size", 20)
-	add_child(_footer)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", COLUMN_GAP)
+	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	add_child(row)
 
 	for i in slot_count:
+		var col := PanelContainer.new()
+		col.custom_minimum_size = Vector2(288, COLUMN_HEIGHT)
+		col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		col.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		col.gui_input.connect(_on_column_input.bind(i))
+		row.add_child(col)
+
+		var box := VBoxContainer.new()
+		box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		box.alignment = BoxContainer.ALIGNMENT_CENTER
+		box.add_theme_constant_override("separation", 6)
+		col.add_child(box)
+
 		var h := Label.new()
+		h.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		h.add_theme_font_size_override("font_size", 22)
-		h.custom_minimum_size = Vector2(288, 0)
-		h.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		h.text = EMPTY_SLOT % (i + 1)
-		_header_row.add_child(h)
-		_headers.append(h)
+		box.add_child(h)
 
 		var o := Label.new()
+		o.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		o.add_theme_font_size_override("font_size", 18)
 		o.add_theme_color_override("font_color", Color(0.72, 0.76, 0.80, 1.0))
-		o.custom_minimum_size = Vector2(288, 0)
-		o.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		o.text = NO_ORDER
-		_order_row.add_child(o)
+		box.add_child(o)
+
+		_columns.append(col)
+		_headers.append(h)
 		_orders.append(o)
+
+	_apply_selection_style()
+
+
+func _on_column_input(event: InputEvent, index: int) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
+			line_selected.emit(index)
+			accept_event()
 
 
 ## 每帧由控制器调用。
-func refresh(snapshots: Array[Dictionary], filament: int, money: int) -> void:
-	if _footer == null:
+##
+## 耗材与余额**不在这里**：它们属于"公共信息"，位置在面板下方靠左，
+## 而面板只负责"每台机器自己"的信息。摆在一起会让玩家以为
+## 耗材是某一台机器的属性。
+func refresh(snapshots: Array[Dictionary], selected: int = 0) -> void:
+	if _headers.is_empty():
 		return
 
+	_selected = clampi(selected, 0, slot_count - 1)
+
 	for i in slot_count:
-		if i < snapshots.size():
+		var exists: bool = i < snapshots.size()
+		if exists:
 			var s: Dictionary = snapshots[i]
 			var idx: int = int(s.get("index", i + 1))
 			var state: String = s.get("state", "")
@@ -87,17 +120,44 @@ func refresh(snapshots: Array[Dictionary], filament: int, money: int) -> void:
 				idx, float(s.get("model_left", 0.0)), _state_tag(state)]
 			_headers[i].add_theme_color_override("font_color", _state_color(state))
 			_orders[i].text = _order_text(s)
-			_orders[i].visible = true
 		else:
 			# 未购买：两行都写占位，列宽不变
 			_headers[i].text = EMPTY_SLOT % (i + 1)
 			_headers[i].add_theme_color_override("font_color", Color(0.45, 0.47, 0.50, 1.0))
 			_orders[i].text = NO_ORDER
-			_orders[i].visible = true
 
-	_footer.text = "还剩耗材 %d 卷    还有 ¥%d" % [filament, money]
-	_footer.add_theme_color_override("font_color",
-		Color(0.95, 0.55, 0.35, 1.0) if filament <= 0 else Color(0.85, 0.88, 0.91, 1.0))
+		# 未购买的列不可点：没有机器可展示，点它只会把渲染区清空。
+		# IGNORE 同时让光标不再是手型，玩家一眼知道这台还没买。
+		_columns[i].mouse_filter = (Control.MOUSE_FILTER_STOP if exists
+			else Control.MOUSE_FILTER_IGNORE)
+		_columns[i].mouse_default_cursor_shape = (Control.CURSOR_POINTING_HAND if exists
+			else Control.CURSOR_ARROW)
+
+	_apply_selection_style()
+
+
+## 选中态：淡底 + 左侧竖条。两处一起用，因为只靠底色在深色主题下几乎看不出来。
+func _apply_selection_style() -> void:
+	for i in _columns.size():
+		var col := _columns[i]
+		if col == null:
+			continue
+		var box := StyleBoxFlat.new()
+		box.bg_color = (Color(0.20, 0.24, 0.30, 1.0) if i == _selected
+			else Color(0.13, 0.15, 0.17, 1.0))
+		box.content_margin_left = 12
+		box.content_margin_right = 12
+		box.content_margin_top = 10
+		box.content_margin_bottom = 10
+		if i == _selected:
+			box.border_width_left = BAR_WIDTH
+			box.border_color = Color(0.36, 0.72, 0.98, 1.0)
+		col.add_theme_stylebox_override("panel", box)
+
+
+## 当前选中列（供控制器读取，免得两边各存一份）
+func selected() -> int:
+	return _selected
 
 
 func _order_text(s: Dictionary) -> String:

@@ -77,6 +77,7 @@ func _run_all() -> void:
 	_test_buying_printer_adds_capacity()
 	_test_filament_is_consumed()
 	_test_shop_rejects_insufficient_funds()
+	_test_line_selection_rules()
 
 
 
@@ -834,6 +835,41 @@ func _test_shop_rejects_insufficient_funds() -> void:
 	_check(not Shop.buy(st, item, t), "钱不够时购买应失败")
 	_eq(st.money, before, "购买失败不该扣钱")
 	_eq(st.line_count(), lines_before, "购买失败不该增加产线")
+
+## 点击某列后到底选中哪台机——UI 与渲染区都依赖这条规则。
+##
+## 为什么放在纯函数里测：这个下标直接决定"右侧渲染区画的是哪台机"，
+## 一旦算错，玩家点第 3 台却在看第 1 台，而且**画面上没有任何报错**——
+## 只能靠人肉对比截图才能发现。放在数据层后，至少规则本身可以被钉死。
+##
+## 链路那一段（点击信号 → 换渲染源 → 画面真的变了）纯逻辑测不到，
+## 由 `--verify-select=N` 跑真实场景把关。
+func _test_line_selection_rules() -> void:
+	# 点已存在的列：接受
+	_eq(FarmRunState.resolve_selection(0, 2, 4), 2, "点第 3 列（共 4 台）应选中下标 2")
+	_eq(FarmRunState.resolve_selection(3, 0, 4), 0, "点回第 1 列应选中下标 0")
+
+	# 点未购买的列：保持原选中不变。
+	# 未购买的列没有机器可渲染，切过去只会得到一片空白。
+	_eq(FarmRunState.resolve_selection(1, 3, 2), 1, "点未购买的列应保持原选中")
+	_eq(FarmRunState.resolve_selection(0, 99, 2), 0, "点越界的列应保持原选中")
+
+	# 产线变少（重开一局）后，原选中会越界，必须夹回合法范围
+	_eq(FarmRunState.resolve_selection(3, 3, 1), 0, "产线只剩 1 条时越界选中应夹到 0")
+	_eq(FarmRunState.resolve_selection(5, -1, 3), 2, "产线 3 条时下标 5 应夹到 2")
+
+	# 一条产线都没有：不能返回负数，否则调用方拿它去索引会崩
+	_check(FarmRunState.resolve_selection(2, 1, 0) == 0, "没有产线时应返回 0 而不是负数/越界")
+
+	# 选中值本身永远不能越界——这是调用方的硬前提
+	for count in [1, 2, 3, 4]:
+		for current in [-3, 0, 2, 10]:
+			for clicked in [-1, 0, 1, 9]:
+				var got := FarmRunState.resolve_selection(current, clicked, count)
+				_check(got >= 0 and got < count,
+					"resolve_selection(%d, %d, %d) 返回 %d 越界——渲染区会读到不存在的产线"
+					% [current, clicked, count, got])
+
 
 
 func _report() -> void:
