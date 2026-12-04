@@ -751,6 +751,14 @@ func _test_filament_is_consumed() -> void:
 	_check(st.filament_rolls > 0, "补料后应有库存")
 	_eq(st.money, before - roll.price, "补料应扣钱")
 
+	# 耗材必须真的能卡住生产。
+	# 只扣数不限制的话，料耗到 0 也照常打，玩家永远不会为它做决定，
+	# 补料这件商品就白设计了。
+	st.filament_rolls = 0
+	_check(not Shop.can_start_job(st), "没料时不该能开工")
+	st.filament_rolls = 1
+	_check(Shop.can_start_job(st), "有料时应能开工")
+
 
 ## 钱不够时必须买不成，且余额不能被扣。
 func _test_shop_rejects_insufficient_funds() -> void:

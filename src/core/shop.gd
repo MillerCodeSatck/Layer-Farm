@@ -75,3 +75,11 @@ static func consume_filament(state: FarmRunState) -> bool:
 		return false
 	state.filament_rolls -= 1
 	return true
+
+
+## 能不能开工。没料就开不了工——这是耗材真正有约束力的地方。
+##
+## 只"消耗"不"限制"的话，耗材就只是个计数器：扣到 0 也照常打，
+## 玩家永远不会为它做决定。补料那 120 元也就白设计了。
+static func can_start_job(state: FarmRunState) -> bool:
+	return state.filament_rolls > 0

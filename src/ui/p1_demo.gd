@@ -116,6 +116,9 @@ func _ready() -> void:
 	# 验收辅助：--verify-shop-runtime 端到端跑一段，确认额外产线真的产钱
 	if OS.get_cmdline_user_args().has("--verify-shop-runtime"):
 		_verify_shop_runtime.call_deferred()
+	# 验收辅助：--verify-line-vs-none 买机 vs 不买，净收益对比
+	if OS.get_cmdline_user_args().has("--verify-line-vs-none"):
+		_verify_line_vs_no_line.call_deferred()
 
 
 ## 用 GDD §6.1 的字段口径构造任务；数值来自 res://data/prototype/。
@@ -130,6 +133,15 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 	# 否则玩家靠"调参重打"就能无限刷新交付时限，时限就不再是压力。
 	if new_order or _order == null:
 		_advance_order()
+
+	# P6：没耗材就开不了工。主产线同样受约束，
+	# 否则"耗材"只卡后台产线、不卡玩家亲手操作的那台，逻辑就自相矛盾了。
+	if not Shop.can_start_job(_state):
+		_job = null
+		_watching = false
+		_hide_actions()
+		_refresh_status()
+		return
 
 	var model := load("res://data/prototype/model_p1.tres")
 	var printer := load("res://data/prototype/printer_p1.tres")
@@ -255,6 +267,12 @@ func _advance_extra_lines(delta: float) -> void:
 
 ## 在指定产线上开一个新任务（不切换玩家焦点）。
 func _start_job_on(line: ProductionLine, keep_ratio: float) -> void:
+	# 没料就开不了工。留空 job，界面会显示"等料"，
+	# 玩家必须去商店补料——这才让 120 元那件商品有存在意义。
+	if not Shop.can_start_job(_state):
+		line.job = null
+		return
+
 	var layers := 180
 	var sec_per_layer := 60.0
 	var model := load("res://data/prototype/model_p1.tres")
@@ -319,6 +337,13 @@ func _try_buy(item: ShopItem) -> bool:
 				_state.lines[0].multiply_fail_rate(0.75)
 		ShopItem.Kind.BUY_FILAMENT:
 			_state.filament_rolls += 1
+			# 买料后主产线若在停摆，立刻复工——玩家买料就是为了继续干活，
+			# 不该再要求他多做一步。
+			if _job == null:
+				_start_job()
+				for line in _extra_lines:
+					if line.job == null:
+						_start_job_on(line, 0.0)
 	_refresh_status()
 	return true
 
@@ -383,7 +408,19 @@ func _on_failed(layer_index: int) -> void:
 
 
 func _refresh_status() -> void:
-	if _status == null or _job == null:
+	if _status == null:
+		return
+	# 等料：主产线没开工。必须说明原因，否则玩家以为卡死了。
+	if _job == null:
+		_status.text = "耗材用完，产线停摆。\n余额 ¥%d   产线 %d 条   耗材 %d 卷\n按 3 补料（¥120/卷）后自动复工" % [
+			_state.money, _state.line_count(), _state.filament_rolls]
+		if _hint != null:
+			var shop_rows: Array[String] = []
+			for i in ShopItem.catalog().size():
+				var it0 := ShopItem.catalog()[i]
+				var tag0 := "" if _state.money >= it0.price else "（不够钱）"
+				shop_rows.append("%d %s ¥%d%s" % [i + 1, it0.display_name, it0.price, tag0])
+			_hint.text = "商店：" + "  ".join(shop_rows)
 		return
 	var lines: Array[String] = []
 	# 订单倒计时（本作唯一的时间压力来源）。<= 0 即已超时。
@@ -598,7 +635,96 @@ func _print_fail_rate() -> void:
 	get_tree().quit()
 
 
-## P6 端到端：真跑一段模拟时间，确认额外产线在后台产钱。
+## 回答"买机器和不买到底差多少"。
+##
+## 用真实推进路径跑同一段时间，对比 1 条线 vs 2 条线的产出与净收益。
+## 这才是"买不买"的唯一判据：钱有没有真的变成更多钱。
+func _verify_line_vs_no_line() -> void:
+	# 场景 A：不买
+	var a := FarmRunState.new()
+	a.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	a.money = 500
+
+	# 场景 B：买（余额同起点，扣掉 900）
+	var b := FarmRunState.new()
+	b.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	b.money = 500
+
+	# 两条线都跑 20 游戏小时（= 2000 现实秒等效）
+	var total_game_h := 20.0
+	var step_h := 0.1
+	# 两边都给足料，只比较机器数量带来的差别
+	a.filament_rolls = 99
+	b.filament_rolls = 99
+	var a_lines: Array[ProductionLine] = [a.lines[0]]
+	var b_lines: Array[ProductionLine] = [b.lines[0]]
+	_start_job_on(a_lines[0], 0.0)
+	_start_job_on(b_lines[0], 0.0)
+	var extra := b.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+	# 真扣机器钱，否则对比的是"花钱"和"没花钱"，结论没有意义
+	b.money -= 900
+	b.total_spent += 900
+	_start_job_on(extra, 0.0)
+	b_lines.append(extra)
+
+	var t := 0.0
+	while t < total_game_h:
+		_tick_lines(a, a_lines, step_h)
+		_tick_lines(b, b_lines, step_h)
+		t += step_h
+
+	print("[cmp] 跑 %.0f 游戏小时（%.0f 现实秒）：" % [total_game_h, total_game_h * 100.0])
+	print("[cmp]   不买：产线 %d，交付 %d 单，净收益 %d 元（起始 500）"
+		% [a.line_count(), a.orders_delivered, a.money - 500])
+	print("[cmp]   买机：产线 %d，交付 %d 单，净收益 %d 元（起始 500，扣 900 后）"
+		% [b.line_count(), b.orders_delivered, b.money - 500 - 900])
+	var gap := a.money - b.money
+	print("[cmp]   A 余额 %d，B 余额 %d（B 已扣机器钱 900）" % [a.money, b.money])
+	print("[cmp]   差额：买机比不买%s %d 元"
+		% ["多" if gap < 0 else "少", absi(gap)])
+
+	# 回收期：B 什么时候追上 A
+	var rate_a := float(a.money - 500) / total_game_h
+	var rate_b := float(b.money - 500 + 900) / total_game_h
+	print("[cmp]   A 产出 %.1f 元/游戏小时，B %.1f 元/游戏小时（未扣机器钱）"
+		% [rate_a, rate_b])
+	if rate_b > rate_a:
+		var break_even := 900.0 / (rate_b - rate_a)
+		print("[cmp]   每小时多赚 %.1f 元 -> 回收 %d 元需 %.1f 游戏小时（≈%.0f 现实秒）"
+			% [rate_b - rate_a, 900, break_even, break_even * 100.0])
+	else:
+		print("[cmp]   买机每小时产出没有提升——机器钱永远收不回来")
+	get_tree().quit()
+
+
+## 按给定小时数推进一组产线（复用真实推进逻辑）。
+func _tick_lines(st: FarmRunState, lines: Array[ProductionLine], game_h: float) -> void:
+	var save := _state
+	_state = st
+	for line in lines:
+		_advance_extra_lines_by(line, game_h * 3600.0)
+	_state = save
+
+
+## 推进单条产线指定 game 秒（含炒面自动维修，与游戏内一致）。
+func _advance_extra_lines_by(line: ProductionLine, game_sec: float) -> void:
+	if line.recovery_left > 0.0:
+		line.recovery_left = maxf(0.0, line.recovery_left - game_sec)
+		line.elapsed_h += game_sec / 3600.0
+		return
+	if line.job != null and line.job.state == PrintJob.State.FAILED:
+		var oc := PrintFailureAction.resolve(PrintFailureAction.Action.REPAIR, _rng)
+		_state.apply_to_line(oc, line)
+		line.recovery_left = oc.recovery_game_seconds
+		_start_job_on(line, line.job.progress_ratio() * oc.keep_progress)
+		return
+	if line.job == null or not line.job.is_active():
+		_start_job_on(line, 0.0)
+		return
+	line.job.advance(game_sec, line.tier)
+	line.elapsed_h += (game_sec * line.tier.speed_multiplier) / 3600.0
+	if line.job.state == PrintJob.State.DONE:
+		_settle_line(line)
 ##
 ## 用 `_advance_extra_lines` 的真实路径推进，而不是直接算数——
 ## 前者能发现"产线挂上了但根本没推进"这类接线错误。
@@ -856,6 +982,12 @@ func _process(delta: float) -> void:
 					   _job.current_layer() if _job != null else -1])
 			_auto_action = ""
 	if _job == null:
+		# 等料：没耗材时主产线停摆。显示原因，别让玩家以为是卡住了。
+		if not Shop.can_start_job(_state):
+			_last_outcome_text = "耗材用完——按 3 补料才能开工"
+		_advance_extra_lines(delta)
+		_refresh_status()
+		_push_view_state()
 		return
 	# 恢复空窗：维修/换喷嘴期间不推进打印。这是"维修耗时间"的实际体现。
 	if _recovery_left > 0.0:
