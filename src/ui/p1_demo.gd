@@ -39,9 +39,7 @@ const SETTLEMENT_TEXT_LIFETIME := 2.5
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
 @onready var _action_box: HBoxContainer = $UI/Root/ActionBox
 
-var _job: PrintJob
 var _rng: RandomNumberGenerator
-var _tier: PrintSpeedTier
 var _tiers: Array[PrintSpeedTier] = []
 var _watching: bool = false          ## 失败后是否处于"处置选择"状态
 var _fail_layer: int = -1
@@ -57,8 +55,6 @@ var _base_fail_rate: float = 0.06
 ##
 ## 关掉（=1.0）时行为与正式数值完全一致，GDD §10.1 的 83.5% 判据不受影响。
 var _debug_fail_mult: float = 1.0
-## 恢复空窗剩余（游戏秒）。>0 时任务不推进，界面显示"维修中"
-var _recovery_left: float = 0.0
 
 ## P6：额外产线（买了机器才有的后台生产线）。
 ##
@@ -67,15 +63,64 @@ var _recovery_left: float = 0.0
 ## 不需要你逐个管。这样"多买一台机"先做到"产能真的翻倍"，
 ## 而"多机照护负担"留到自动化路径（P7）再展开——
 ## 否则一次引入"多机 + 各自调档 + 各自处置"三件事，无法判断是哪一件在起作用。
-var _extra_lines: Array[ProductionLine] = []
+##
+## Stage 2 起改为**派生视图**：不再平行维护一个数组，
+## 而是从 `_state.lines` 里取 index > 0 的那些。两份列表迟早会不同步。
+var _extra_lines: Array[ProductionLine]:
+	get:
+		var out: Array[ProductionLine] = []
+		for i in range(1, _state.lines.size()):
+			out.append(_state.lines[i])
+		return out
 ## 上一次处置的结果说明，显示在状态栏
 var _last_outcome_text: String = ""
 
 ## P5：当前订单。原型期只有一单在手，做完自动换下一类（轮转）。
-var _order: OrderDef = null
+##
+## == 从 Stage 2 起这些是"属性投影" ==
+## `_job` / `_tier` / `_order` / `_recovery_left` / `_order_elapsed_h`
+## 曾经是独立字段，每帧靠 `_sync_primary_order()` 手工抄回 `lines[0]`。
+## 抄写漏一处（或调用顺序错）界面就显示上一帧的状态——
+## 已经出过三次同类 bug（渲染源写死主产线、档位写死主产线、时间流速写死档位）。
+##
+## 现在它们只是 `lines[0]` 上同名字段的**另一个名字**：没有自己的存储，
+## 也就不存在"忘记同步"这回事。读法写法一个字都不用改。
+var _order: OrderDef:
+	get:
+		return _state.lines[0].order if not _state.lines.is_empty() else null
+	set(value):
+		if not _state.lines.is_empty():
+			_state.lines[0].order = value
+
 ## 本单已耗游戏小时（从下单起算）。炒面重打、恢复空窗都算在内。
 ## 这是"打印得快有没有意义"的唯一度量。
-var _order_elapsed_h: float = 0.0
+var _order_elapsed_h: float:
+	get:
+		return _state.lines[0].elapsed_h if not _state.lines.is_empty() else 0.0
+	set(value):
+		if not _state.lines.is_empty():
+			_state.lines[0].elapsed_h = value
+
+var _job: PrintJob:
+	get:
+		return _state.lines[0].job if not _state.lines.is_empty() else null
+	set(value):
+		if not _state.lines.is_empty():
+			_state.lines[0].job = value
+
+var _tier: PrintSpeedTier:
+	get:
+		return _state.lines[0].tier if not _state.lines.is_empty() else null
+	set(value):
+		if not _state.lines.is_empty():
+			_state.lines[0].tier = value
+
+var _recovery_left: float:
+	get:
+		return _state.lines[0].recovery_left if not _state.lines.is_empty() else 0.0
+	set(value):
+		if not _state.lines.is_empty():
+			_state.lines[0].recovery_left = value
 ## 轮转用的索引：序 → 散客 → 企业 → 展会 → 散客……
 var _order_index: int = -1
 ## 订单结算结果，显示在状态栏。存活时间有限，见 SETTLEMENT_TEXT_LIFETIME。
@@ -98,12 +143,16 @@ func _ready() -> void:
 	_rng.randomize()
 
 	_tiers = PrintSpeedTier.presets()
-	_tier = _tiers[0]
 
 	# 主产线必须进 _state.lines，否则它是"账外"的一条线：
 	# 面板读不到它、失效率改造同步不回 _state、买机器时编号还会从 1 重来。
 	# 之前只在这里漏了这一步，4 列面板第一版因此把它们全显示成"未购买"。
-	_state.init_first_line(_base_fail_rate, _tier)
+	#
+	# ⚠ 顺序陷阱：`_tier` 现在是 `lines[0].tier` 的属性投影，
+	# **必须先 init_first_line 再赋值**。反过来写的话 lines 还是空的，
+	# setter 会静默丢弃（属性没有自己的存储），这一行等于没执行。
+	_state.init_first_line(_base_fail_rate, _tiers[0])
+	_tier = _tiers[0]
 
 	_build_tier_buttons()
 	# 点某一列 → 右侧渲染区换成那台机
@@ -241,8 +290,6 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 	_watching = false
 	_fail_layer = -1
 	_hide_actions()
-	# 任务已经换新，此时再同步到 lines[0]，否则面板拿到的是旧任务
-	_sync_primary_order()
 	_refresh_status()
 
 
@@ -262,19 +309,6 @@ func _advance_order() -> void:
 	_order_elapsed_h = 0.0
 	_last_settlement_text = ""
 	_settlement_ttl = 0.0
-
-
-## 把主产线的订单/耗时同步到 lines[0]，供面板读取。
-func _sync_primary_order() -> void:
-	if _state.lines.is_empty():
-		return
-	var p := _state.lines[0]
-	p.order = _order
-	p.elapsed_h = _order_elapsed_h
-	p.job = _job
-	p.tier = _tier
-	p.recovery_left = _recovery_left
-	p.fail_rate_multiplier = _state.fail_rate_multiplier
 
 
 ## 本单已耗游戏小时。炒面、恢复空窗、重打全算——这正是"失败会花钱"的路径。
@@ -423,9 +457,10 @@ func _try_buy(item: ShopItem) -> bool:
 
 	match item.kind:
 		ShopItem.Kind.BUY_PRINTER:
-			# 新机器按标准档自动开工，立刻产生产能
+			# 新机器按标准档自动开工，立刻产生产能。
+			# 不需要再往 _extra_lines 里 append——它是 lines[1..] 的派生视图，
+			# add_line 之后自然就在里面了。
 			var line := _state.add_line(PrintSpeedTier.by_id(&"standard"), _base_fail_rate)
-			_extra_lines.append(line)
 			_start_job_on(line, 0.0)
 		ShopItem.Kind.UPGRADE_NOZZLE:
 			# 装在主产线上
@@ -599,9 +634,11 @@ func _debug_restart() -> void:
 ## 玩家会以为档位按钮坏了。
 ##
 ## 现在按选中项分流：
-##   · 主产线（下标 0）→ 改 `_tier`。`_process` 推进主产线用的是它，
-##     `_sync_primary_order()` 每帧也把它写回 `lines[0].tier`，两处必须一致。
-##   · 其他产线 → 改 `line.tier`。`_advance_extra_lines()` 直接用 `line.tier` 推进。
+##   · 主产线（下标 0）→ 改 `_tier`（它是 `lines[0].tier` 的别名，见字段声明）
+##   · 其他产线 → 改 `line.tier`
+##
+## Stage 2 之后 `_tier` 就是 `lines[0].tier` 本身，所以下面两行等价，
+## 保留分隔是为了让"选中哪台就改哪台"的意图在代码里显式可见。
 func _switch_tier(tier_id: StringName) -> void:
 	var line := _selected_line_obj()
 	if line == null:
@@ -610,11 +647,7 @@ func _switch_tier(tier_id: StringName) -> void:
 	# 空机改档没有意义，反而让玩家以为改完就会开工。
 	if line.job == null or not line.job.is_active():
 		return
-	var tier := PrintSpeedTier.by_id(tier_id)
-	line.tier = tier
-	# 主产线的档位真源在 `_tier`，必须同步，否则 _process 仍按旧档推进
-	if line == _state.lines[0]:
-		_tier = tier
+	line.tier = PrintSpeedTier.by_id(tier_id)
 	_refresh_status()
 
 
@@ -637,8 +670,6 @@ func _on_failed(layer_index: int) -> void:
 ## 以前两者混在一个 Label 里，选中别的机器后完全无法区分
 ## "这行到底是哪台的"。拆开之后 Detail 跟选中走、Status 恒定。
 func _refresh_status() -> void:
-	# 先同步主产线到 lines[0]，面板依赖它（订单名、剩余时间都从这里读）
-	_sync_primary_order()
 	_refresh_panel()
 
 	_refresh_detail()
