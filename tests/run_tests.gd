@@ -78,6 +78,7 @@ func _run_all() -> void:
 	_test_filament_is_consumed()
 	_test_shop_rejects_insufficient_funds()
 	_test_line_selection_rules()
+	_test_line_tiers_are_independent()
 
 
 
@@ -869,6 +870,42 @@ func _test_line_selection_rules() -> void:
 				_check(got >= 0 and got < count,
 					"resolve_selection(%d, %d, %d) 返回 %d 越界——渲染区会读到不存在的产线"
 					% [current, clicked, count, got])
+
+
+## 每条产线的档位必须互相独立——改一台不能连带改另一台。
+##
+## 这是"选中第 2 台按过载，第 1 台却变快"那个 bug 的数据层表述。
+## 该 bug 的根因不在 `ProductionLine`，而在 UI 层把档位写死到了主产线字段上；
+## 这里把"每台机各自持有档位"的前提钉住，免得有人改成共享档位。
+func _test_line_tiers_are_independent() -> void:
+	var st := FarmRunState.new()
+	var std_tier := PrintSpeedTier.by_id(&"standard")
+	st.init_first_line(0.06, std_tier)
+	st.money = 5000
+	var second := st.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+
+	# 只改第 2 台
+	second.tier = PrintSpeedTier.by_id(&"overdrive")
+	_check(st.lines[0].tier.id == &"standard",
+		"改第 2 台的档位不应影响第 1 台（当前第 1 台是 %s）" % st.lines[0].tier.id)
+	_check(second.tier.id == &"overdrive", "第 2 台的档位应真的变成过载")
+
+	# 档位不同的两台机，同样的游戏时长应走出不同层数。
+	# 每层 1 秒（与 _test_speed_multiplier 同口径）：5 游戏秒标准走 5 层、过载走 9 层。
+	# 用真实模型的 60 秒/层会只推出 0.08 层，两台都是 0 层，反而看不出差别。
+	var slow := PrintJob.new(180, 1.0, 0.0)
+	slow.set_rng(_make_rng())
+	slow.start()
+	slow.advance(5.0, st.lines[0].tier)
+
+	var fast := PrintJob.new(180, 1.0, 0.0)
+	fast.set_rng(_make_rng())
+	fast.start()
+	fast.advance(5.0, second.tier)
+
+	_check(fast.current_layer() > slow.current_layer(),
+		"过载档 5 游戏秒应比标准档走得快（%d vs %d）——档位必须真的作用于各自的任务"
+		% [fast.current_layer(), slow.current_layer()])
 
 
 

@@ -158,8 +158,14 @@ func _ready() -> void:
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--verify-select="):
 			_verify_select.call_deferred(int(a.get_slice("=", 1)))
+		if a.begins_with("--verify-tier="):
+			_verify_tier.call_deferred(int(a.get_slice("=", 1)))
 	# 验收辅助：--demo-select=N 截图用，开局就选中第 N 台
 	_apply_demo_select()
+	# 验收辅助：--demo-tier=standard|overdrive|silent 开局按档位键，
+	# 配合 --demo-select 截图，用来肉眼核对"档位有没有落到选中那台上"。
+	# 必须在 _apply_demo_select 之后：切档作用于"当前选中"。
+	_apply_demo_tier()
 
 
 ## --demo-buy=N：把机器和料直接垫上，好让截图/录屏能拍到多产线的状态。
@@ -573,10 +579,30 @@ func _debug_restart() -> void:
 	_start_job()
 
 
+## 切换**选中那台机器**的打印档位。
+##
+## == 这里的坑 ==
+## 以前直接改 `_tier`（主产线的档位字段）。选中第 2 台时按 1/2/3，
+## 改的还是主产线——面板上第 2 台的"还剩 Xh"纹丝不动，第 1 台却变了。
+## 玩家会以为档位按钮坏了。
+##
+## 现在按选中项分流：
+##   · 主产线（下标 0）→ 改 `_tier`。`_process` 推进主产线用的是它，
+##     `_sync_primary_order()` 每帧也把它写回 `lines[0].tier`，两处必须一致。
+##   · 其他产线 → 改 `line.tier`。`_advance_extra_lines()` 直接用 `line.tier` 推进。
 func _switch_tier(tier_id: StringName) -> void:
-	if not _job.is_active():
+	var line := _selected_line_obj()
+	if line == null:
 		return
-	_tier = PrintSpeedTier.by_id(tier_id)
+	# 维修中/没开工的机器不接档：档位只影响"正在打的那件"，
+	# 空机改档没有意义，反而让玩家以为改完就会开工。
+	if line.job == null or not line.job.is_active():
+		return
+	var tier := PrintSpeedTier.by_id(tier_id)
+	line.tier = tier
+	# 主产线的档位真源在 `_tier`，必须同步，否则 _process 仍按旧档推进
+	if line == _state.lines[0]:
+		_tier = tier
 	_refresh_status()
 
 
@@ -604,6 +630,8 @@ func _refresh_status() -> void:
 	_refresh_panel()
 
 	_refresh_detail()
+	# 档位按钮跟选中走：换一台机就要换成那台的档位
+	_refresh_tier_buttons()
 
 	if _status == null:
 		return
@@ -685,8 +713,32 @@ func _build_tier_buttons() -> void:
 	for tier in _tiers:
 		var b := Button.new()
 		b.text = tier.display_name
+		b.toggle_mode = true
+		# 按钮要能反映"这台机现在是什么档"，否则切到第 2 台时
+		# 三个按钮长得一模一样，玩家无从判断当前档位。
 		b.pressed.connect(_switch_tier.bind(tier.id))
 		_tier_box.add_child(b)
+	_refresh_tier_buttons()
+
+
+## 按选中那台机器的档位，把对应按钮压下去。
+##
+## 空机/维修中的机器没有"当前档位"可显示，就全部弹起——
+## 这比随便高亮一个更能说明"这台现在切不了档"。
+func _refresh_tier_buttons() -> void:
+	if _tier_box == null:
+		return
+	var line := _selected_line_obj()
+	var current: PrintSpeedTier = null
+	if line != null and line.job != null and line.job.is_active():
+		current = line.tier
+	var kids := _tier_box.get_children()
+	for i in mini(kids.size(), _tiers.size()):
+		var b := kids[i] as Button
+		if b == null:
+			continue
+		b.set_pressed_no_signal(current != null and _tiers[i] == current)
+		b.disabled = current == null
 
 
 func _show_actions() -> void:
@@ -1280,6 +1332,81 @@ func _apply_demo_select() -> void:
 	if n <= 0:
 		return
 	_on_line_selected(n - 1)
+
+
+## --demo-tier=standard|overdrive|silent：截图用，开局给**选中的那台**切档。
+##
+## 存在的理由：截图是唯一能看出"档位落到了哪台机上"的方式。
+## 文字断言只看数据，看不出面板上第 1 台有没有被连带改掉。
+func _apply_demo_tier() -> void:
+	var id := ""
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--demo-tier="):
+			id = a.get_slice("=", 1)
+	if id.is_empty():
+		return
+	_switch_tier(StringName(id))
+
+
+## --verify-tier=N：确认按档位键改的是**选中那台**的档位，不是永远改主产线。
+##
+## == 为什么要单列一条 ==
+## 这是一个只在"买了第二台之后"才会暴露的硬伤：
+## 选中第 2 台 → 按"过载" → 第 2 台纹丝不动，第 1 台却变快了。
+## 玩家会以为档位按钮坏了，而画面**没有任何报错**——只能靠人肉比对截图发现。
+## `--verify-select` 只验证了渲染源，没验证"操作目标"，所以漏掉了它。
+##
+## 断言：
+##   ① 选第 2 台按过载 → lines[1].tier 变过载
+##   ② 同时主产线 lines[0].tier **不受影响**（否则等于没分流）
+##   ③ 选回第 1 台按静默 → lines[0].tier 变静默，lines[1] 保持过载
+func _verify_tier(which: int) -> void:
+	_apply_demo_buy_arg(2)
+	await get_tree().process_frame
+
+	var target := clampi(which - 1, 1, _state.lines.size() - 1)
+	_on_line_selected(target)
+	await get_tree().process_frame
+
+	var primary := _state.lines[0]
+	var other := _state.lines[target]
+	var primary_before := primary.tier.id
+	var ok := true
+
+	_switch_tier(&"overdrive")
+	await get_tree().process_frame
+	print("[tier] 选中第 %d 台按过载 -> 该机 %s / 主产线 %s"
+		% [which, other.tier.id, primary.tier.id])
+
+	if other.tier.id != &"overdrive":
+		print("[tier] 失败：选中那台的档位没变")
+		ok = false
+	if primary.tier.id != primary_before:
+		print("[tier] 失败：主产线被误改（选中第 %d 台却改了第 1 台）" % which)
+		ok = false
+	# 主产线的档位真源是 _tier，两处必须一致，否则 _process 推进用旧档
+	if primary.tier.id != _tier.id:
+		print("[tier] 失败：_tier(%s) 与 lines[0].tier(%s) 不一致"
+			% [_tier.id, primary.tier.id])
+		ok = false
+
+	# 选回主产线，确认档位改在这里仍然生效
+	var other_before := other.tier.id
+	_on_line_selected(0)
+	await get_tree().process_frame
+	_switch_tier(&"silent")
+	await get_tree().process_frame
+	print("[tier] 选中第 1 台按静默 -> 主产线 %s / 第 %d 台 %s"
+		% [primary.tier.id, which, other.tier.id])
+	if primary.tier.id != &"silent":
+		print("[tier] 失败：主产线档位没变（切回第 1 台就失效了）")
+		ok = false
+	if other.tier.id != other_before:
+		print("[tier] 失败：切回第 1 台时误改了第 %d 台" % which)
+		ok = false
+
+	print("[tier] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
 
 
 ## --verify-select=N：确认"点第 N 列"真的把**渲染区**切到了那台机器。

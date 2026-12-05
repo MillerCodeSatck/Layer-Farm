@@ -1,0 +1,24 @@
+fix(ui): tier keys apply to the selected printer, not always line 1
+
+切到第 2 台后按 1/2/3，改的还是第 1 台。
+
+_switch_tier 里写死 `_tier = ...`。_tier 是主产线的档位字段（_process 推进主产线用它，
+_sync_primary_order 每帧把它写回 lines[0].tier），所以不管选中哪台改的都是第 1 台。
+
+上一轮没抓到，是因为 --verify-select 只验证了"渲染源跟着选中走"，
+没验证"操作目标跟着选中走"。看得对 != 点得对。上一条提交把"看"修好了，"点"还留着同一个毛病。
+
+修法按选中项分流：
+  · 主产线（下标 0）→ 写 _tier，同时写 lines[0].tier，两处必须一致
+  · 其他产线 → 只写 line.tier，不碰 _tier（碰了就是老 bug 重现）
+
+档位按钮改 toggle 并跟选中高亮；空机/维修中置灰弹起，避免"按了没反应又不知道为什么"。
+
+截图核对（--demo-buy=2 --demo-select=N --demo-tier=id）：
+  选第 2 台切过载 -> 机1 3.0h 不变 / 机2 1.6h / 机3 3.0h 不变，机2 走线变橙黄
+  选第 3 台切静默 -> 机1 机2 都不变 / 机3 3.7h，走线淡蓝
+
+--verify-tier=N 变异验证过：改回只写 _tier，立刻输出"该机 standard / 主产线 overdrive"
+并报两条失败。另补 _test_line_tiers_are_independent() 钉住每台机各自持有档位。
+
+476 tests.
