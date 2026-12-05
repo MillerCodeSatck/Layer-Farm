@@ -65,6 +65,7 @@ func _run_all() -> void:
 	_test_tune_is_a_gamble()
 	_test_run_state_applies_outcomes()
 	_test_fail_rate_is_per_line()
+	_test_shop_nozzle_hits_selected_line()
 	_test_repair_preserves_progress()
 	_test_every_restart_has_a_cost()
 	_test_debug_fail_rate_multiplier_is_transparent()
@@ -521,6 +522,63 @@ func _test_fail_rate_is_per_line() -> void:
 	_check(r1 < third.effective_fail_rate(),
 		"换过喷嘴的机（%.4f）应低于没换的机（%.4f）"
 		% [r1, third.effective_fail_rate()])
+
+
+## 商店的硬化喷嘴必须装到**调用方指定的那台机**上。
+##
+## == 抓的是什么 ==
+## `Shop.buy` 曾写死 `state.lines[0].multiply_fail_rate(0.75)`。
+## 这在数据层不会报错、界面也「如实」显示 1 号变强——所以看着一切正常，
+## 只是玩家点着 2 号买喷嘴，改的却是 1 号。
+##
+## 关键在于：这类错**任何"断言总失效率变了"的测试都抓不到**，
+## 必须逐台断言"变的是不是你点名的那台"。
+func _test_shop_nozzle_hits_selected_line() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st.money = 5000
+	var second := st.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+	var third := st.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+
+	var nozzle := ShopItem.by_id(&"nozzle_hardened")
+	_check(nozzle != null, "商店应出售硬化喷嘴")
+	if nozzle == null:
+		return
+
+	# 点名 2 号
+	_check(Shop.buy(st, nozzle, PrintSpeedTier.by_id(&"standard"), second),
+		"买硬化喷嘴应成功")
+	_check(abs(second.fail_rate_multiplier - 0.75) < 1e-9,
+		"2 号应收到 ×0.75（实际 ×%.3f）" % second.fail_rate_multiplier)
+	_check(is_equal_approx(st.lines[0].fail_rate_multiplier, 1.0),
+		"指定 2 号时 1 号不应变（实际 ×%.2f）" % st.lines[0].fail_rate_multiplier)
+	_check(is_equal_approx(third.fail_rate_multiplier, 1.0),
+		"指定 2 号时 3 号不应变（实际 ×%.2f）" % third.fail_rate_multiplier)
+
+	# 点名 3 号，再给 2 号叠一次 → 各自累积，互不串台
+	_check(Shop.buy(st, nozzle, PrintSpeedTier.by_id(&"standard"), third), "第二次购买应成功")
+	_check(abs(third.fail_rate_multiplier - 0.75) < 1e-9, "3 号应收到 ×0.75")
+	_check(Shop.buy(st, nozzle, PrintSpeedTier.by_id(&"standard"), second), "第三次购买应成功")
+	_check(abs(second.fail_rate_multiplier - 0.75 * 0.75) < 1e-9,
+		"2 号买两次应叠乘为 ×0.5625（实际 ×%.4f）" % second.fail_rate_multiplier)
+	_check(abs(third.fail_rate_multiplier - 0.75) < 1e-9,
+		"3 号只买了一次，不该跟着叠（实际 ×%.4f）" % third.fail_rate_multiplier)
+	_check(is_equal_approx(st.lines[0].fail_rate_multiplier, 1.0),
+		"全程点名 2/3 号，1 号始终不该变")
+
+	# 兜底契约：不指定目标时装主产线（兼容旧调用方 / 测试）
+	var st2 := FarmRunState.new()
+	st2.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st2.money = 5000
+	var st2_second := st2.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+	_check(Shop.buy(st2, nozzle, PrintSpeedTier.by_id(&"standard")), "不传目标时仍应能买")
+	_check(abs(st2.lines[0].fail_rate_multiplier - 0.75) < 1e-9,
+		"不传目标时应退回主产线")
+	_check(is_equal_approx(st2_second.fail_rate_multiplier, 1.0),
+		"不传目标时第 2 条不应变")
+
+
+## 端到端：维修后应"从失败点继续"，而不是从第 0 层重来。
 ## 这条测的是 Demo 里的进度保留逻辑，是四选一"有回报"的基础。
 ## 这里用 PrintJob 直接模拟 _start_job(keep) 的行为，避免依赖场景树。
 func _test_repair_preserves_progress() -> void:

@@ -58,8 +58,8 @@ static func catalog() -> Array[ShopItem]:
 	nozzle.display_name = "硬化喷嘴"
 	nozzle.kind = Kind.UPGRADE_NOZZLE
 	nozzle.price = 420
-	nozzle.decision_change = "过载档不再是纯赌博，可以更频繁地押注"
-	nozzle.effect_text = "本机失效率 ×0.75，可与换喷嘴叠加"
+	nozzle.decision_change = "装在哪台机上：把 ¥420 压在最有产能的那台，还是平摊"
+	nozzle.effect_text = "装在你选中的那台机上，失效率 ×0.75，可与换喷嘴叠加"
 	out.append(nozzle)
 
 	var fil := ShopItem.new()

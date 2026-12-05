@@ -460,10 +460,18 @@ func _try_buy(item: ShopItem) -> bool:
 		return false
 
 	var before_lines := _state.line_count()
-	var ok := Shop.buy(_state, item, PrintSpeedTier.by_id(&"standard"))
+	# 改造装到**当前选中**的那台机上——玩家点着 2 号买喷嘴，就该改 2 号。
+	# 这里必须显式传：Shop.buy 拿不到"界面选中了谁"这个状态。
+	var target := _selected_line_obj()
+	var ok := Shop.buy(_state, item, PrintSpeedTier.by_id(&"standard"), target)
 	if not ok:
 		return false
-	_last_settlement_text = "购入 %s，花费 %d 元" % [item.display_name, item.price]
+	# 改造类商品要说清落在哪台机上，否则玩家只看到"花了 420"却不确认效果在哪。
+	if item.kind == ShopItem.Kind.UPGRADE_NOZZLE and target != null:
+		_last_settlement_text = "购入 %s，花费 %d 元（装于%s失效率 ×%.2f）" % [
+			item.display_name, item.price, _line_prefix(target), target.fail_rate_multiplier]
+	else:
+		_last_settlement_text = "购入 %s，花费 %d 元" % [item.display_name, item.price]
 	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 
 	match item.kind:
@@ -1145,14 +1153,24 @@ func _verify_shop() -> void:
 		print("[shop] 买满上限失败：产线 %d 条时仍可购买（拒绝原因 %d）"
 			% [st.line_count(), rr])
 
-	# 硬化喷嘴：只改主产线
+	# 硬化喷嘴：装到**指定那台**，别的不许动。
+	#
+	# 这里刻意传 lines[1] 而不是默认值：默认退回 lines[0] 是兼容旧调用的兜底，
+	# 不是游戏行为。真正要验的是"我指定 2 号，就只有 2 号变"。
 	st.money = 3000
 	var nozzle := ShopItem.by_id(&"nozzle_hardened")
-	var before_mult := st.lines[0].fail_rate_multiplier
-	Shop.buy(st, nozzle, std_tier)
-	print("[shop] 买硬化喷嘴 -> 主产线失效率 ×%.2f -> ×%.2f，第 2 条 ×%.2f（应不变）"
-		% [before_mult, st.lines[0].fail_rate_multiplier,
-		   st.lines[1].fail_rate_multiplier])
+	var b0 := st.lines[0].fail_rate_multiplier
+	var b1 := st.lines[1].fail_rate_multiplier
+	Shop.buy(st, nozzle, std_tier, st.lines[1])
+	var a1 := st.lines[1].fail_rate_multiplier
+	print("[shop] 硬化喷嘴装到第 2 条 -> 第 2 条 ×%.2f -> ×%.2f，第 1 条 ×%.2f -> ×%.2f（应不变）"
+		% [b1, a1, b0, st.lines[0].fail_rate_multiplier])
+	if is_equal_approx(st.lines[0].fail_rate_multiplier, b0) and a1 < b1:
+		print("[shop] 喷嘴落点：通过")
+	else:
+		print("[shop] 喷嘴落点：失败——指定 2 号却被装到了别处")
+		get_tree().quit(1)
+		return
 
 	# 耗材
 	st.money = 1000
@@ -1757,6 +1775,28 @@ func _verify_nozzle_isolation() -> void:
 		ok = false
 	if text_second.find("打印机1") >= 0:
 		print("[nozzle] 失败：选中 2 号时状态栏出现了 1 号的失效率")
+		ok = false
+
+	# ---- 商店：选中 2 号买硬化喷嘴，必须装在 2 号 ----
+	#
+	# 这一步走的是真实购买路径（_try_buy），而不是直接调 Shop.buy：
+	# 这一层的错就出在"UI 没把选中那台传下去"，绕过 UI 就抓不到。
+	var m1 := _state.lines[0].fail_rate_multiplier
+	var m2 := second.fail_rate_multiplier
+	_on_line_selected(1)
+	await get_tree().process_frame
+	_try_buy(ShopItem.by_id(&"nozzle_hardened"))
+	await get_tree().process_frame
+	print("[nozzle] 选中 2 号买硬化喷嘴后：1 号 ×%.3f -> ×%.3f / 2 号 ×%.3f -> ×%.3f"
+		% [m1, _state.lines[0].fail_rate_multiplier, m2, second.fail_rate_multiplier])
+	if not is_equal_approx(_state.lines[0].fail_rate_multiplier, m1):
+		print("[nozzle] 失败：给 2 号买喷嘴，1 号却变了")
+		ok = false
+	if not (_state.lines[1].fail_rate_multiplier < m2):
+		print("[nozzle] 失败：选中 2 号买喷嘴，2 号却没变强")
+		ok = false
+	if _status.text.find("装于") < 0:
+		print("[nozzle] 失败：购买提示没说明喷嘴装在了哪台机上")
 		ok = false
 
 	print("[nozzle] 结论：%s" % ("通过" if ok else "失败"))
