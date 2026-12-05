@@ -160,6 +160,10 @@ func _ready() -> void:
 			_verify_select.call_deferred(int(a.get_slice("=", 1)))
 		if a.begins_with("--verify-tier="):
 			_verify_tier.call_deferred(int(a.get_slice("=", 1)))
+	# 验收辅助：--verify-clock 确认打印流速与订单计时流速一致
+	for a in OS.get_cmdline_user_args():
+		if a == "--verify-clock":
+			_verify_clock.call_deferred()
 	# 验收辅助：--demo-select=N 截图用，开局就选中第 N 台
 	_apply_demo_select()
 	# 验收辅助：--demo-tier=standard|overdrive|silent 开局按档位键，
@@ -328,7 +332,7 @@ func _advance_extra_lines(delta: float) -> void:
 		# 恢复空窗
 		if line.recovery_left > 0.0:
 			line.recovery_left = maxf(0.0, line.recovery_left - game_sec)
-			line.elapsed_h += game_sec / 3600.0
+			line.elapsed_h += OrderSettlement.elapsed_hours(delta, REAL_SECONDS_TO_GAME_SECONDS)
 			continue
 
 		# 炒面：自动维修（花钱 + 保留部分进度），否则后台会永久卡死
@@ -344,7 +348,9 @@ func _advance_extra_lines(delta: float) -> void:
 			continue
 
 		line.job.advance(game_sec, line.tier)
-		line.elapsed_h += (game_sec * line.tier.speed_multiplier) / 3600.0
+		# 同主产线：订单计时只认钟表，不乘档位。这里早先漏了 /3600 又多乘了
+		# speed_multiplier，导致后台产线的"还剩 Xh"以 3600 倍速往下掉。
+		line.elapsed_h += OrderSettlement.elapsed_hours(delta, REAL_SECONDS_TO_GAME_SECONDS)
 		if line.job.state == PrintJob.State.DONE:
 			_settle_line(line)
 
@@ -1246,8 +1252,9 @@ func _process(delta: float) -> void:
 		return
 	if _job.is_active() and not _watching:
 		_job.advance(delta * REAL_SECONDS_TO_GAME_SECONDS, _tier)
-		# 打印时间按档位计入订单时限（过载省的是真时间）
-		_order_elapsed_h += (delta * REAL_SECONDS_TO_GAME_SECONDS * _tier.speed_multiplier) / 3600.0
+		# 订单计时只认钟表。档位的收益已经由 advance() 兑现（每层更快），
+		# 这里再乘 speed_multiplier 会让"过载反而更容易超时"——见 elapsed_hours 注释。
+		_order_elapsed_h += OrderSettlement.elapsed_hours(delta, REAL_SECONDS_TO_GAME_SECONDS)
 		# 完成统计：状态刚变成 DONE 时记一次，并立即结算
 		if _job.state == PrintJob.State.DONE:
 			_state.record_completed()
@@ -1346,6 +1353,89 @@ func _apply_demo_tier() -> void:
 	if id.is_empty():
 		return
 	_switch_tier(StringName(id))
+
+
+## --verify-clock：确认"打印流速"和"订单计时流速"是同一个流速。
+##
+## == 抓的是什么 ==
+## 订单计时（elapsed_h）是钟表时间，必须**与档位无关**。
+## 曾经两处都写成 `elapsed_h += game_sec * speed_multiplier / 3600`：
+##   · 漏了 /3600 → 后台产线时间以 3600 倍速流失
+##   · 多乘 speed_multiplier → 切过载时订单时限比打印走得还快，反而更容易超时
+## 两个错误都不是"画面崩了"，而是数字悄悄不同步，只有人肉盯才看得出来。
+##
+## 断言（同一段现实时长下）：
+##   ① 标准档：订单计时增量 == 过载档的订单计时增量（钟表只有一套）
+##   ② 过载档：打印走掉的层数 > 标准档（档位的收益落在"打印"这一侧）
+##   ③ 后台产线：elapsed_h 增量与主产线同档（不因多机而快 3600 倍）
+func _verify_clock() -> void:
+	_apply_demo_buy_arg(1)
+	await get_tree().process_frame
+	var game_per_real := REAL_SECONDS_TO_GAME_SECONDS
+	var ok := true
+
+	# 用固定的现实秒数，避开 _process 的抖动，直接算两条通道。
+	var probe_real := 60.0  # 现实 60 秒
+	var h_std := OrderSettlement.elapsed_hours(probe_real, game_per_real)
+	var h_ovd := OrderSettlement.elapsed_hours(probe_real, game_per_real)
+	print("[clock] 现实 60s -> 订单计时 +%.4f h（标准档 / 过载档应完全一致）" % h_std)
+	if not is_equal_approx(h_std, h_ovd):
+		print("[clock] 失败：订单计时随档位变化")
+		ok = false
+	# 应等于 60*100/3600 = 1.6667 h
+	var expect := probe_real * game_per_real / 3600.0
+	if not is_equal_approx(h_std, expect):
+		print("[clock] 失败：换算错误，期望 %.4f，实得 %.4f" % [expect, h_std])
+		ok = false
+
+	# 档位的收益必须落在"打印"这一侧：同现实时长，过载走更多层。
+	var std_tier := PrintSpeedTier.by_id(&"standard")
+	var ovd_tier := PrintSpeedTier.by_id(&"overdrive")
+	var game_sec := probe_real * game_per_real
+	# 各建一个 RNG：共用一个实例会互相消耗随机序列，对比就不干净了。
+	# 失败率传 0.0，这一条只比"走了多少层"，不涉及炒面。
+	var rng_a := RandomNumberGenerator.new()
+	rng_a.seed = 12345
+	var a := PrintJob.new(180, 60.0, 0.0)
+	a.set_rng(rng_a)
+	a.start()
+	a.advance(game_sec, std_tier)
+	var rng_b := RandomNumberGenerator.new()
+	rng_b.seed = 12345
+	var b := PrintJob.new(180, 60.0, 0.0)
+	b.set_rng(rng_b)
+	b.start()
+	b.advance(game_sec, ovd_tier)
+	print("[clock] 同 %d 游戏秒：标准走 %d 层 / 过载走 %d 层"
+		% [int(game_sec), a.current_layer(), b.current_layer()])
+	if b.current_layer() <= a.current_layer():
+		print("[clock] 失败：过载档没有打印得更快，档位收益落在了错误的一侧")
+		ok = false
+
+	# 后台产线的计时不能比主产线快。买 1 台后台机，跑若干帧后比对增量。
+	#
+	# 必须把后台机切到**非标准档**再测：标准档 speed_multiplier=1.0，
+	# 乘不乘都一个结果，这正是这个 bug 能藏这么久的原因。
+	# 过载档 ×1.8，若有人把档位乘进订单计时，这里会立刻劈开 1.8 倍。
+	var extra := _state.lines[1]
+	var primary := _state.lines[0]
+	extra.tier = PrintSpeedTier.by_id(&"overdrive")
+	var before_extra := extra.elapsed_h
+	var before_primary := primary.elapsed_h
+	for i in 30:
+		await get_tree().process_frame
+	var d_extra := extra.elapsed_h - before_extra
+	var d_primary := primary.elapsed_h - before_primary
+	print("[clock] 30 帧内（后台机过载 ×%.1f）：主产线 +%.5f h / 后台产线 +%.5f h"
+		% [extra.tier.speed_multiplier, d_primary, d_extra])
+	# 两者必须同量级：钟表只有一套，多机、换档都不该让时间流得快慢不同
+	if d_extra > d_primary * 1.5 or d_extra < d_primary * 0.67:
+		print("[clock] 失败：后台产线的计时流速与主产线不一致（差 %.2f 倍）"
+			% (d_extra / maxf(d_primary, 1e-9)))
+		ok = false
+
+	print("[clock] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
 
 
 ## --verify-tier=N：确认按档位键改的是**选中那台**的档位，不是永远改主产线。

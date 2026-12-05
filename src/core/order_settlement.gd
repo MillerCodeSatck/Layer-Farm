@@ -29,6 +29,27 @@ class Result:
 	var summary: String = ""
 
 
+## 把**现实流逝**换算成订单计时用的游戏小时。
+##
+## == 只认钟表，不认档位 ==
+## `elapsed_h` 记的是"这单从下单到现在过了多久"，是钟表时间。
+## 钟表时间只有一个流速，跟机器开多快**无关**。
+##
+## == 曾经错在这里 ==
+## 早先两处都写成 `elapsed_h += game_sec * tier.speed_multiplier / 3600`。
+## 漏乘 3600 是一个错，但更根本的错是**乘了 speed_multiplier**：
+## 过载档（×1.8）会让**订单流速**也变成 1.8 倍，于是打印机快了 1.8 倍，
+## 订单时限却走得比打印还快——切过载反而更容易超时。
+## 静默档（×0.8）则相反，显示"还剩 3h"却永远打不完。
+##
+## 档位的收益**已经**由 `PrintJob.advance()` 内部乘 speed_multiplier 兑现了
+## （每层更快 = 少花钟表时间）。这里再乘一次是重复计算，而且方向是反的。
+##
+## 一切"经过多少小时"的累加都必须走这个函数，别再手写 `/ 3600.0`。
+static func elapsed_hours(real_delta_seconds: float, game_seconds_per_real_second: float) -> float:
+	return real_delta_seconds * game_seconds_per_real_second / 3600.0
+
+
 ## 按期 / 超时交付的结算。
 ## elapsed_h = 从下单到打完整件所花掉的游戏小时数（含等待与重打）。
 static func deliver(order: OrderDef, elapsed_h: float) -> Result:

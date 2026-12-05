@@ -79,6 +79,7 @@ func _run_all() -> void:
 	_test_shop_rejects_insufficient_funds()
 	_test_line_selection_rules()
 	_test_line_tiers_are_independent()
+	_test_order_clock_ignores_tier()
 
 
 
@@ -872,7 +873,53 @@ func _test_line_selection_rules() -> void:
 					% [current, clicked, count, got])
 
 
-## 每条产线的档位必须互相独立——改一台不能连带改另一台。
+## 订单计时必须只认钟表——档位的收益落在"打印更快"，不落在"时间流得更快"。
+##
+## 这条 bug 在当时两处都写错（主产线 + 后台产线），而且是同一个错法，
+## 说明它不是笔误，是**概念错**：以为"开过载 = 世界时间加速"。
+## 实际上过载让每层变短，订单时限就该跟着变宽（更容易按期）；
+## 若再把 speed_multiplier 乘进 elapsed_h，时限反而收窄——
+## 切过载越切越容易超时，玩家的最优解是不切档。整个档位系统就废了。
+func _test_order_clock_ignores_tier() -> void:
+	# 同一个现实时长，无论什么档，换算出的小时数必须完全一致。
+	var real_sec := 60.0
+	var per_real := 100.0
+	var h := OrderSettlement.elapsed_hours(real_sec, per_real)
+	_check(is_equal_approx(h, real_sec * per_real / 3600.0),
+		"elapsed_hours 换算错误：期望 %.4f，实得 %.4f" % [real_sec * per_real / 3600.0, h])
+	# 60 现实秒 × 100 = 6000 游戏秒 = 1.6667 小时
+	_check(is_equal_approx(h, 1.6666667),
+		"elapsed_hours(60, 100) 应为 1.6667h，实得 %.4f" % h)
+
+	# 核心事实：档位只作用在"打印"上，两条通道必须解耦。
+	var std_tier := PrintSpeedTier.by_id(&"standard")
+	var ovd_tier := PrintSpeedTier.by_id(&"overdrive")
+	var game_sec := real_sec * per_real
+
+	var slow := PrintJob.new(180, 60.0, 0.0)
+	var ra := RandomNumberGenerator.new()
+	ra.seed = 7
+	slow.set_rng(ra)
+	slow.start()
+	slow.advance(game_sec, std_tier)
+
+	var fast := PrintJob.new(180, 60.0, 0.0)
+	var rb := RandomNumberGenerator.new()
+	rb.seed = 7
+	fast.set_rng(rb)
+	fast.start()
+	fast.advance(game_sec, ovd_tier)
+
+	_check(fast.current_layer() > slow.current_layer(),
+		"同样 %d 游戏秒，过载应比标准走更多层（%d vs %d）"
+		% [int(game_sec), fast.current_layer(), slow.current_layer()])
+	# 过载走得更快 => 同样现实时长里，它把订单往前推得更多，
+	# 也就是"订单计时相对打印进度更宽裕"。反过来（乘进 elapsed_h）就会更紧。
+	var std_left := 180 - slow.current_layer()
+	var ovd_left := 180 - fast.current_layer()
+	_check(ovd_left < std_left,
+		"过载档之后剩余层数应更少（%d vs %d）——档位收益必须体现在打印侧"
+		% [ovd_left, std_left])
 ##
 ## 这是"选中第 2 台按过载，第 1 台却变快"那个 bug 的数据层表述。
 ## 该 bug 的根因不在 `ProductionLine`，而在 UI 层把档位写死到了主产线字段上；
