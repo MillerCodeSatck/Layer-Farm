@@ -48,6 +48,7 @@ func _run_all() -> void:
 	_test_rng_required()
 	_test_tier_presets()
 	_test_tier_fallback()
+	_test_tier_identity_trap()
 	_test_data_resources()
 	_test_sim_matches_impl()
 	_test_success_rate_definition()
@@ -156,6 +157,43 @@ func _test_tier_presets() -> void:
 
 func _test_tier_fallback() -> void:
 	_eq(PrintSpeedTier.by_id(&"nonexistent").id, &"standard", "未知档位应回落到标准")
+
+
+## 档位是"值"，不是"对象"。
+##
+## == 抓的是什么 ==
+## `presets()` 每次调用都 new 一批新实例，`by_id()` 内部又调一次 presets()。
+## 所以 `Presets()[1] == by_id(&"overdrive")` 用 `==` 比是 **false**：
+## RefCounted 的 `==` 比的是引用，不是内容。
+##
+## == 这曾经造成什么 ==
+## 档位按钮高亮写成 `_tiers[i] == line.tier`，恒为 false →
+## 选中过载档的机器时，三个按钮一个都不亮。
+## 而 Detail 那行显示的是 `line.tier.display_name`，文字完全正确，
+## 于是画面变成"信息说在过载、按钮说没选档"，玩家报"选中机型与信息不同步"。
+##
+## **单测和 `--verify-tier` 当时都是绿的**——它们比的是 `.id` 字符串，
+## 恰好绕开了陷阱。这条测试把"按 id 相等"钉成契约。
+func _test_tier_identity_trap() -> void:
+	var a := PrintSpeedTier.by_id(&"overdrive")
+	var b := PrintSpeedTier.by_id(&"overdrive")
+	var fresh := PrintSpeedTier.presets()[1]
+
+	# 前提：这三个确实是不同对象（否则下面的断言是空转）
+	_check(a != b, "前提：by_id 每次应返回新实例（若改为单例，本测试需重写）")
+	_check(a != fresh, "前提：by_id 的结果不应是全量预设里的那个实例")
+
+	# 契约：按 id 相等，且数值一致
+	_eq(a.id, b.id, "同 id 的两次 by_id 应同 id")
+	_eq(a.id, fresh.id, "by_id 与 presets()[1] 应同 id")
+	_check(is_equal_approx(a.speed_multiplier, fresh.speed_multiplier),
+		"同 id 的档位数值必须一致，否则同名不同速")
+	_check(is_equal_approx(a.failure_multiplier, fresh.failure_multiplier),
+		"同 id 的失败倍率必须一致")
+
+	# 不同 id 必须真的不同（防止有人把所有档位改成同一个对象）
+	_check(PrintSpeedTier.by_id(&"overdrive").id != PrintSpeedTier.by_id(&"silent").id,
+		"过载与静默必须是两个不同档位")
 
 
 ## 校验 data/prototype 下的资源能被正确解析（曾经因缺 [gd_resource] 头而静默失败）

@@ -768,6 +768,20 @@ func _build_tier_buttons() -> void:
 	_refresh_tier_buttons()
 
 
+## 当前处于按下状态的档位按钮文字；没有则返回空串。仅供验收断言使用。
+##
+## 存在的理由：档位"数据对"和"玩家看得见"是两件事。
+## 数据对了而按钮不亮时，`--verify-tier` 当时全绿——它只比 `.id`。
+func _pressed_tier_button_text() -> String:
+	if _tier_box == null:
+		return ""
+	for c in _tier_box.get_children():
+		var b := c as Button
+		if b != null and b.button_pressed:
+			return b.text
+	return ""
+
+
 ## 按选中那台机器的档位，把对应按钮压下去。
 ##
 ## 空机/维修中的机器没有"当前档位"可显示，就全部弹起——
@@ -784,7 +798,18 @@ func _refresh_tier_buttons() -> void:
 		var b := kids[i] as Button
 		if b == null:
 			continue
-		b.set_pressed_no_signal(current != null and _tiers[i] == current)
+		# ⚠ 必须比 id，不能比对象。
+		#
+		# `PrintSpeedTier.presets()` 每次调用都 new 一批新实例，`by_id()` 内部
+		# 又调一次 presets()，于是 `line.tier` 和 `_tiers[i]` 永远是**不同对象**，
+		# `_tiers[i] == current` 恒为 false——按钮一个都按不下去。
+		#
+		# 这个 bug 当初没被发现：Detail 那行写的是 `line.tier.display_name`，
+		# 显示完全正确（"档位 过载"），只有按钮没亮。
+		# `--verify-tier` 也比的是 `.id` 字符串，所以单测和验收都照样绿。
+		# 是截图核对抓到的（玩家报了"选中机型与信息显示不同步"）。
+		var is_current := current != null and _tiers[i].id == current.id
+		b.set_pressed_no_signal(is_current)
 		b.disabled = current == null
 
 
@@ -1600,6 +1625,17 @@ func _verify_tier(which: int) -> void:
 			% [_tier.id, primary.tier.id])
 		ok = false
 
+	# == 档位按钮高亮 ==
+	# 数据对了不等于玩家看得见。曾经数据全对，但三个按钮一个都不亮，
+	# 因为高亮写成 `_tiers[i] == line.tier`（RefCounted 比引用，恒 false）。
+	# 面板上于是变成"Detail 说在过载、按钮说没选档"——正是玩家报的那条。
+	# 这里直接读按钮的按下状态，是唯一能覆盖"看得见"这一层的断言。
+	var btn_text := _pressed_tier_button_text()
+	print("[tier] 档位按钮当前按下的是「%s」（应为「过载」）" % btn_text)
+	if btn_text != "过载":
+		print("[tier] 失败：选中第 %d 台过载，但按钮高亮的是「%s」" % [which, btn_text])
+		ok = false
+
 	# 选回主产线，确认档位改在这里仍然生效
 	var other_before := other.tier.id
 	_on_line_selected(0)
@@ -1613,6 +1649,13 @@ func _verify_tier(which: int) -> void:
 		ok = false
 	if other.tier.id != other_before:
 		print("[tier] 失败：切回第 1 台时误改了第 %d 台" % which)
+		ok = false
+
+	# 按钮高亮也要跟着切回主产线
+	var btn_text2 := _pressed_tier_button_text()
+	print("[tier] 切回主产线后按钮高亮「%s」（应为「静默」）" % btn_text2)
+	if btn_text2 != "静默":
+		print("[tier] 失败：主产线静默，但按钮高亮的是「%s」" % btn_text2)
 		ok = false
 
 	print("[tier] 结论：%s" % ("通过" if ok else "失败"))

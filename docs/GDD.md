@@ -912,7 +912,7 @@ godot --path . -- --fail-rate-mult=8          # 76.3% 单次炒面率，便于�
 **共同点**：这些量在 UI 层各有一份存储，靠 `_sync_primary_order()` 每帧
 手工抄进 `lines[0]`。抄写漏一处、或调用顺序错一步，界面就显示上一帧的状态。
 
-**收敛规则（三条纪律）**：
+**收敛规则（四条纪律）**：
 
 1. **主产线的字段是属性投影，不是存储。**
    `_job` / `_tier` / `_order` / `_recovery_left` / `_order_elapsed_h` 都是
@@ -940,6 +940,20 @@ godot --path . -- --fail-rate-mult=8          # 76.3% 单次炒面率，便于�
 `_ready()` 与 `init_first_line()` 里的赋值顺序因此变得重要，
 两处都已加注释。重构时它顺带暴露了一个测试漏洞——某个测试从不建产线，
 等于在测一个游戏里不存在的状态。
+
+**第 4 条纪律：值是值，对象是对象。**
+`PrintSpeedTier` / `OrderDef` / `ShopItem` 都是 `RefCounted`，`==` 比引用。
+但 `presets()` 每次调用都 `new` 新实例，`by_id()` 内部又调一次——
+所以 `by_id(&"overdrive") == presets()[1]` 是 **false**。
+凡比较，一律比 `.id`（`StringName`）。
+
+曾因此出过：档位按钮高亮写成 `_tiers[i] == line.tier` 恒为 false，
+Detail 说"档位 过载"、三个按钮一个不亮。数据层单测和 `--verify-tier`
+都比 `.id`，所以全程绿灯——**只有玩家看得见的那一层是坏的**。
+
+> **教训**：断言"数据对不对"和断言"玩家看不看得见"是两回事。
+> 界面上的每一处数字、高亮、文案，至少要有一条**读控件实际状态**
+> （`button_pressed` / `text`）的断言，否则它随时可以静默失效。
 
 ---
 
