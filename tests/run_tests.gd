@@ -66,6 +66,7 @@ func _run_all() -> void:
 	_test_run_state_applies_outcomes()
 	_test_fail_rate_is_per_line()
 	_test_shop_nozzle_hits_selected_line()
+	_test_actions_do_not_touch_filament()
 	_test_repair_preserves_progress()
 	_test_every_restart_has_a_cost()
 	_test_debug_fail_rate_multiplier_is_transparent()
@@ -576,6 +577,38 @@ func _test_shop_nozzle_hits_selected_line() -> void:
 		"不传目标时应退回主产线")
 	_check(is_equal_approx(st2_second.fail_rate_multiplier, 1.0),
 		"不传目标时第 2 条不应变")
+
+
+## 处置选项与耗材的关系：维修/换喷嘴/调参重打都不该消耗耗材。
+##
+## == 抓的是什么 ==
+## "没耗材时维修按钮救不回活"的根因不在 `PrintFailureAction`，而在 UI 的
+## `_start_job` 把"开工门禁"套用到了"复工"上（见 `--verify-repair-no-filament`）。
+## 这里从数据层把契约钉住：处置本身不动耗材，所以零耗材时也应当能结算。
+##
+## 这两条一起构成"维修与耗材无关"的护栏：
+##   ① outcome 上没有耗材字段/扣减逻辑；
+##   ② 零耗材状态下结算 outcome 照常生效（钱扣了，进度系数给出来了）。
+func _test_actions_do_not_touch_filament() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st.money = 500
+	st.filament_rolls = 0
+	var line := st.lines[0]
+	var before_money := st.money
+
+	var repair := PrintFailureAction.describe(PrintFailureAction.Action.REPAIR)
+	st.apply_to_line(repair, line)
+
+	_eq(st.filament_rolls, 0, "维修不应改变耗材库存")
+	_check(st.money == before_money + PrintFailureAction.REPAIR_MONEY,
+		"零耗材时维修仍应扣钱（%d -> %d）" % [before_money, st.money])
+	_check(is_equal_approx(line.fail_rate_multiplier, 1.0), "维修不改变失效率")
+
+	# 换喷嘴同样不动耗材
+	var nozzle := PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE)
+	st.apply_to_line(nozzle, line)
+	_eq(st.filament_rolls, 0, "换喷嘴不应改变耗材库存")
 
 
 ## 端到端：维修后应"从失败点继续"，而不是从第 0 层重来。

@@ -212,6 +212,9 @@ func _ready() -> void:
 	# 验收辅助：--verify-nozzle-isolation 确认失效率按产线隔离，且状态栏说的是选中那台
 	if OS.get_cmdline_user_args().has("--verify-nozzle-isolation"):
 		_verify_nozzle_isolation.call_deferred()
+	# 验收辅助：--verify-repair-no-filament 没耗材时维修必须照样能修好
+	if OS.get_cmdline_user_args().has("--verify-repair-no-filament"):
+		_verify_repair_no_filament.call_deferred()
 	# 验收辅助：--verify-clock 确认打印流速与订单计时流速一致
 	for a in OS.get_cmdline_user_args():
 		if a == "--verify-clock":
@@ -271,15 +274,25 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 
 	# P6：没耗材就开不了工。主产线同样受约束，
 	# 否则"耗材"只卡后台产线、不卡玩家亲手操作的那台，逻辑就自相矛盾了。
-	if not Shop.can_start_job(_state):
+	#
+	# == 但不能拦"复工" ==
+	# 维修/换喷嘴/调参重打都是**接着打原来那件活**，卷料在上一单开工时就已经
+	# 被算进这件活了——它们不该再要一卷新料。
+	# 曾经这条门禁没有区分，于是零耗材时：玩家看到 -40 元、机器进入"维修中"，
+	# 而任务被下面这段直接置空，144/180 层的进度无声蒸发。
+	# 这比"按钮点不动"更糟：它收了钱、给了反馈，然后把活弄没了。
+	if new_order and not Shop.can_start_job(_state):
 		_job = null
 		_watching = false
 		_hide_actions()
+		_last_outcome_text = "耗材用完——按 3 补料才能开工"
 		_refresh_status()
 		return
 
 	var model := load("res://data/prototype/model_p1.tres")
-	_start_job_on(_state.lines[0], keep_ratio)
+	# 复工（keep_ratio > 0）不需要新料，见上面的门禁说明。
+	# 调参重打是 keep_ratio == 0，但它也是"接着打同一单"，所以看 new_order 判断。
+	_start_job_on(_state.lines[0], keep_ratio, not new_order)
 	# 主产线的任务要接失败信号（后台产线靠轮询状态，见 _advance_extra_lines）
 	if _job != null and not _job.failed_at_layer.is_connected(_on_failed):
 		_job.failed_at_layer.connect(_on_failed)
@@ -386,7 +399,8 @@ func _advance_extra_lines(delta: float) -> void:
 			var outcome := PrintFailureAction.resolve(PrintFailureAction.Action.REPAIR, _rng)
 			_state.apply_to_line(outcome, line)
 			line.recovery_left = outcome.recovery_game_seconds
-			_start_job_on(line, line.job.progress_ratio() * outcome.keep_progress)
+			# resume=true：这是修好后接着打，不是新开工，不该再要料。
+			_start_job_on(line, line.job.progress_ratio() * outcome.keep_progress, true)
 			continue
 
 		if line.job == null or not line.job.is_active():
@@ -402,10 +416,15 @@ func _advance_extra_lines(delta: float) -> void:
 ## **这是全项目唯一的任务构造入口。** 主产线走 `_start_job`（外面包一层 UI 副作用），
 ## 后台产线直接调这里。之前两份实现各自 load .tres、各自算层数、各自灌 keep_ratio，
 ## 只差"订单怎么选"和几个 UI 副作用——正是那种"改了一处忘了另一处"的温床。
-func _start_job_on(line: ProductionLine, keep_ratio: float) -> void:
+##
+## `resume` = 接着打原来那件活（维修 / 换喷嘴 / 调参重打），而不是新领一单。
+## 差别只在耗材门禁上：新开工要一卷料，复工不要——见 `_start_job` 里的说明。
+## 后台产线的自动维修也走这里，所以同样必须放行，否则零耗材时
+## `_advance_extra_lines` 每帧都会"维修 → 建任务失败 → 再维修"地空转。
+func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false) -> void:
 	# 没料就开不了工。留空 job，界面会显示"等料"，
 	# 玩家必须去商店补料——这才让 120 元那件商品有存在意义。
-	if not Shop.can_start_job(_state):
+	if not resume and not Shop.can_start_job(_state):
 		line.job = null
 		return
 
@@ -867,6 +886,13 @@ func _show_actions() -> void:
 		if o.money_delta < 0 and _state.money + o.money_delta < 0:
 			b.disabled = true
 			b.tooltip_text = o.summary + "（余额不足）"
+		# 没料时把"打不打得下去"提前写出来。
+		#
+		# 维修/换喷嘴/调参重打都能把活救回来（料是上一单领的，不用再要），
+		# 但修完之后**这件活交付时没料可扣**。
+		# 不提示的话，玩家会以为花 40 元就能白赚一个半成品，交到柜台才发现。
+		if _state.filament_rolls <= 0 and o.continues:
+			b.tooltip_text = o.summary + "（⚠ 耗材已用完，修好也交不了货，先按 3 补料）"
 		b.pressed.connect(_choose_action.bind(PrintFailureAction.action_name(act)))
 		_action_box.add_child(b)
 	_action_box.visible = true
@@ -1070,7 +1096,7 @@ func _advance_extra_lines_by(line: ProductionLine, game_sec: float) -> void:
 		var oc := PrintFailureAction.resolve(PrintFailureAction.Action.REPAIR, _rng)
 		_state.apply_to_line(oc, line)
 		line.recovery_left = oc.recovery_game_seconds
-		_start_job_on(line, line.job.progress_ratio() * oc.keep_progress)
+		_start_job_on(line, line.job.progress_ratio() * oc.keep_progress, true)
 		return
 	if line.job == null or not line.job.is_active():
 		_start_job_on(line, 0.0)
@@ -1800,6 +1826,102 @@ func _verify_nozzle_isolation() -> void:
 		ok = false
 
 	print("[nozzle] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
+
+
+## --verify-repair-no-filament：没耗材时，四选一里的"维修"能不能真的执行。
+##
+## == 抓的是什么 ==
+## `_start_job` 开头有一条 `if not Shop.can_start_job(state): ... return`。
+## 那是给"开工"用的门禁（没料不许开新单），但它同时也拦住了**复工**：
+## 维修/换喷嘴/调参重打本质是"接着打原来的任务"，并不需要新领一卷料。
+##
+## 后果是一组连锁的静默失败：
+##   ① 钱照扣（`apply_to_line` 先扣了 40 元）；
+##   ② 恢复空窗也照跑（outcome 已写进 line）；
+##   ③ 但 `_start_job` 直接把 `_job` 置空 → 进度全丢，且没有任何文字说明；
+##   ④ 状态栏随即显示"耗材用完——按 3 补料"，玩家会以为"维修没生效是因为没料"，
+##      而实际上补完料也回不到那件已经打到一半的活。
+##
+## 注意：维修本来就要花 40 元，所以只有"钱够、料不够"时才会踩到。
+func _verify_repair_no_filament() -> void:
+	await get_tree().process_frame
+	var ok := true
+
+	# 造现场：够钱、主产线打到一半，然后把料抽干。
+	#
+	# 必须先给 1 卷料再开工：耗材为 0 时 `_start_job` 连**第一单**都建不出来
+	# （这本身也是同一个门禁的副作用，见下方"已知边界"）。
+	# 真实玩家的路径是"打着打着把最后一卷耗完"，所以这里照着复刻。
+	_state.money = 500
+	_state.filament_rolls = 1
+	_start_job(0.0, true)
+	await get_tree().process_frame
+	if _job == null:
+		print("[repair] 无法造现场：开局就没任务")
+		get_tree().quit(1)
+		return
+	_job.layer_progress = 0.8 * float(_job.total_layers)
+	_state.filament_rolls = 0   # 最后一卷在上一单交付时消耗掉了
+	var layer_before := _job.current_layer()
+	var money_before := _state.money
+	print("[repair] 现场：余额 %d，耗材 %d，第 %d / %d 层"
+		% [_state.money, _state.filament_rolls, layer_before, _job.total_layers])
+
+	_on_failed(_job.current_layer())
+	await get_tree().process_frame
+	_choose_action("维修")
+	await get_tree().process_frame
+
+	var layer_after := _job.current_layer() if _job != null else -1
+	print("[repair] 选「维修」后：余额 %d -> %d，耗材 %d，第 %d -> %d 层"
+		% [money_before, _state.money, _state.filament_rolls, layer_before, layer_after])
+
+	# ① 钱必须扣（维修不是免费的）
+	if _state.money >= money_before:
+		print("[repair] 失败：维修没有扣钱（%d -> %d）" % [money_before, _state.money])
+		ok = false
+	# ② 任务必须还在（这是致命点：job 被置空 = 这单白打了）
+	if _job == null:
+		print("[repair] 失败：维修把任务弄没了——进度全丢，玩家只能重头打")
+		ok = false
+	elif layer_after <= 0:
+		print("[repair] 失败：维修后从第 %d 层重来，进度没保留" % layer_after)
+		ok = false
+	# ③ 必须真的接着打，而不是卡在"等料"
+	elif not _job.is_active():
+		print("[repair] 失败：维修后任务状态是 %d，没有继续打印" % _job.state)
+		ok = false
+	# ④ 玩家得看得到"修好了"，而不是"耗材用完"
+	#
+	# 这里不能只找"维修"两个字：summary 正文写的是"修好继续打…"，
+	# 断言应当盯"这条提示确实在讲修好后的状态"，而不是某个固定词。
+	if _last_outcome_text.find("修好") < 0 and _last_outcome_text.find("维修") < 0:
+		print("[repair] 失败：状态栏没告诉玩家维修已生效（当前：%s）" % _last_outcome_text)
+		ok = false
+
+	# ⑤ 真的能继续打：先等过维修的恢复空窗，再跑一段，层数要往前走。
+	#
+	# 维修本身有恢复空窗（REPAIR_RECOVERY = 900 游戏秒），这段时间**本来就不该推进**。
+	# 所以不等它过去就断言"层数变了"会得到假失败。
+	for i in 60:
+		await get_tree().process_frame
+	var layer_resumed := _job.current_layer() if _job != null else -1
+	var recovery_at_resume := _recovery_left
+	# 直接跳过恢复空窗（等价于玩家等着），比按真实时间跑 900 游戏秒快得多
+	_recovery_left = 0.0
+	if _state.lines.size() > 0:
+		_state.lines[0].recovery_left = 0.0
+	for i in 60:
+		await get_tree().process_frame
+	var layer_now := _job.current_layer() if _job != null else -1
+	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑 60 帧：第 %d -> %d 层"
+		% [recovery_at_resume, layer_resumed, layer_now])
+	if layer_now <= layer_resumed:
+		print("[repair] 失败：维修后任务没有继续推进")
+		ok = false
+
+	print("[repair] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
 
 
