@@ -252,7 +252,14 @@ func _apply_demo_buy() -> void:
 ##
 ## keep_ratio > 0 时用于"维修/换喷嘴"：保留已打进度继续打同一件，
 ## 而不是从第 0 层重来。这是四选一里有代价、有回报的关键区别之一。
+## 主产线开工 = "在 lines[0] 上开工" + 几项 UI 副作用（换模型、收起四选一）。
+##
+## Stage 3 起 `_start_job_on` 是**唯一**的任务构造入口，这里不再自己造 PrintJob——
+## 之前两份实现各自 load .tres、各自定层数、各自灌 keep_ratio，
+## 只差"订单怎么选"和几个 UI 副作用，迟早会分叉。
 func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
+	if _state.lines.is_empty():
+		return
 	# new_order 只由"弃单"和首单触发：换一件新活、重新计时。
 	# 调参重打（keep_ratio=0）是**同一单从头打**，订单与计时都不该重置——
 	# 否则玩家靠"调参重打"就能无限刷新交付时限，时限就不再是压力。
@@ -269,22 +276,10 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 		return
 
 	var model := load("res://data/prototype/model_p1.tres")
-	var printer := load("res://data/prototype/printer_p1.tres")
-	var layers := 180
-	var sec_per_layer := 60.0
-	if model != null:
-		layers = int(model.layers)
-		sec_per_layer = float(model.seconds_per_layer)
-	if printer != null:
-		_base_fail_rate = float(printer.base_fail_rate)
-
-	_job = PrintJob.new(layers, sec_per_layer, _effective_fail_rate())
-	_job.set_rng(_rng)
-	_job.failed_at_layer.connect(_on_failed)
-	_job.start()
-	# 保留进度：直接置于指定层，但状态仍是 PRINTING
-	if keep_ratio > 0.0:
-		_job.layer_progress = clampf(keep_ratio, 0.0, 0.99) * float(layers)
+	_start_job_on(_state.lines[0], keep_ratio)
+	# 主产线的任务要接失败信号（后台产线靠轮询状态，见 _advance_extra_lines）
+	if _job != null and not _job.failed_at_layer.is_connected(_on_failed):
+		_job.failed_at_layer.connect(_on_failed)
 	if _view != null:
 		_view.model_data = model
 	_watching = false
@@ -396,6 +391,10 @@ func _advance_extra_lines(delta: float) -> void:
 
 
 ## 在指定产线上开一个新任务（不切换玩家焦点）。
+##
+## **这是全项目唯一的任务构造入口。** 主产线走 `_start_job`（外面包一层 UI 副作用），
+## 后台产线直接调这里。之前两份实现各自 load .tres、各自算层数、各自灌 keep_ratio，
+## 只差"订单怎么选"和几个 UI 副作用——正是那种"改了一处忘了另一处"的温床。
 func _start_job_on(line: ProductionLine, keep_ratio: float) -> void:
 	# 没料就开不了工。留空 job，界面会显示"等料"，
 	# 玩家必须去商店补料——这才让 120 元那件商品有存在意义。
@@ -439,6 +438,10 @@ func _settle_line(line: ProductionLine) -> void:
 
 
 ## 尝试购买商店条目。返回是否成功。
+##
+## Stage 3 起不再自己实现一遍购买逻辑（那等于 `Shop.buy` 的复制品，
+## 而 `Shop.buy` 反倒成了"只有测试在用"的幽灵路径）。
+## 这里只保留两件 UI 该管的事：提示文字、以及买完之后要不要复工。
 func _try_buy(item: ShopItem) -> bool:
 	if item == null:
 		return false
@@ -449,32 +452,29 @@ func _try_buy(item: ShopItem) -> bool:
 		_refresh_status()
 		return false
 
-	_state.money -= item.price
-	_state.total_spent += item.price
-	_state.record_purchase(item.id)
+	var before_lines := _state.line_count()
+	var ok := Shop.buy(_state, item, PrintSpeedTier.by_id(&"standard"))
+	if not ok:
+		return false
 	_last_settlement_text = "购入 %s，花费 %d 元" % [item.display_name, item.price]
 	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 
 	match item.kind:
 		ShopItem.Kind.BUY_PRINTER:
 			# 新机器按标准档自动开工，立刻产生产能。
-			# 不需要再往 _extra_lines 里 append——它是 lines[1..] 的派生视图，
-			# add_line 之后自然就在里面了。
-			var line := _state.add_line(PrintSpeedTier.by_id(&"standard"), _base_fail_rate)
-			_start_job_on(line, 0.0)
-		ShopItem.Kind.UPGRADE_NOZZLE:
-			# 装在主产线上
-			if not _state.lines.is_empty():
-				_state.lines[0].multiply_fail_rate(0.75)
+			# 它已经在 _state.lines 里了（_extra_lines 是派生视图）。
+			if _state.line_count() > before_lines:
+				_start_job_on(_state.lines[_state.line_count() - 1], 0.0)
 		ShopItem.Kind.BUY_FILAMENT:
-			_state.filament_rolls += 1
 			# 买料后主产线若在停摆，立刻复工——玩家买料就是为了继续干活，
 			# 不该再要求他多做一步。
 			if _job == null:
 				_start_job()
-				for line in _extra_lines:
-					if line.job == null:
-						_start_job_on(line, 0.0)
+			for line in _extra_lines:
+				if line.job == null:
+					_start_job_on(line, 0.0)
+		_:
+			pass
 	_refresh_status()
 	return true
 
