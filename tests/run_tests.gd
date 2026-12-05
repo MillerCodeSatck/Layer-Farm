@@ -64,6 +64,7 @@ func _run_all() -> void:
 	_test_failure_action_progress()
 	_test_tune_is_a_gamble()
 	_test_run_state_applies_outcomes()
+	_test_fail_rate_is_per_line()
 	_test_repair_preserves_progress()
 	_test_every_restart_has_a_cost()
 	_test_debug_fail_rate_multiplier_is_transparent()
@@ -471,7 +472,55 @@ func _test_run_state_applies_outcomes() -> void:
 	_eq(int(st.action_counts.get(PrintFailureAction.Action.REPAIR, 0)), 1, "处置计数")
 
 
-## 端到端：维修后应"从失败点继续"，而不是从第 0 层重来。
+## 失效率是**每台机自己的**属性，不能被别的机器的改造污染。
+##
+## == 抓的是什么 ==
+## 玩家报过："2 号打印机没买强化喷嘴，却显示失效率下降。"
+## 根因有两处，两处都属于"同一个量挂错机器"：
+##   ① UI：Status 那行写死读 `_state.fail_rate_multiplier`（= lines[0]），
+##      选中 2 号时显示的是 1 号的数字；
+##   ② 数据：`_choose_action` 调 `apply()`，而它把"改 lines[0]"藏起来了。
+##
+## 这条测试钉住数据层的契约：给某一台换喷嘴，**只有那台**变。
+## UI 那一侧由 `--verify-nozzle-isolation` 读控件文字来覆盖。
+func _test_fail_rate_is_per_line() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st.money = 5000
+	var second := st.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+
+	_check(is_equal_approx(st.lines[0].fail_rate_multiplier, 1.0), "1 号初始应为 1.0")
+	_check(is_equal_approx(second.fail_rate_multiplier, 1.0), "2 号初始应为 1.0")
+
+	# 给 2 号换喷嘴
+	var nozzle := PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE)
+	st.apply_to_line(nozzle, second)
+
+	_check(abs(second.fail_rate_multiplier - PrintFailureAction.NOZZLE_FAIL_MULT) < 1e-9,
+		"2 号换喷嘴后应为 ×%.2f（实际 ×%.3f）"
+		% [PrintFailureAction.NOZZLE_FAIL_MULT, second.fail_rate_multiplier])
+	_check(is_equal_approx(st.lines[0].fail_rate_multiplier, 1.0),
+		"给 2 号换喷嘴不应影响 1 号（实际 ×%.3f）——失效率必须按产线隔离"
+		% st.lines[0].fail_rate_multiplier)
+
+	# 反过来：给 1 号换喷嘴，2 号不受影响
+	var before2 := second.fail_rate_multiplier
+	st.apply_to_line(nozzle, st.lines[0])
+	_check(abs(st.lines[0].fail_rate_multiplier - PrintFailureAction.NOZZLE_FAIL_MULT) < 1e-9,
+		"1 号换喷嘴后应生效")
+	_check(is_equal_approx(second.fail_rate_multiplier, before2),
+		"给 1 号换喷嘴不应改变 2 号已有的 ×%.2f" % before2)
+
+	# 实际生效的失效率（喂给 PrintJob 的那个数）也必须分开
+	var r1 := st.lines[0].effective_fail_rate()
+	var r2 := second.effective_fail_rate()
+	_check(abs(r1 - r2) < 1e-9,
+		"两台机同样被换过喷嘴，生效失效率应相同（%.4f vs %.4f）" % [r1, r2])
+	# 与没换过喷嘴的第三台对比：必须真的更低，否则上面那条是空转
+	var third := st.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+	_check(r1 < third.effective_fail_rate(),
+		"换过喷嘴的机（%.4f）应低于没换的机（%.4f）"
+		% [r1, third.effective_fail_rate()])
 ## 这条测的是 Demo 里的进度保留逻辑，是四选一"有回报"的基础。
 ## 这里用 PrintJob 直接模拟 _start_job(keep) 的行为，避免依赖场景树。
 func _test_repair_preserves_progress() -> void:

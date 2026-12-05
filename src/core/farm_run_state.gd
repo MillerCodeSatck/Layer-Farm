@@ -50,6 +50,11 @@ var total_earned: int = 0
 var action_counts: Dictionary = {}
 
 
+## ⚠ 只给测试用的旧入口：**写死作用在 lines[0]**。
+##
+## 游戏内请一律用 `apply_to_line(outcome, line)` —— 让它自己挑产线的，
+## 迟早会变成"给 2 号换喷嘴，1 号却变强了"（P6 真出过这个 bug）。
+## 保留它只是因为 `tests/run_tests.gd` 里几条旧断言还在用单产线场景。
 func apply(outcome: PrintFailureOutcome) -> void:
 	money += outcome.money_delta
 	if outcome.money_delta < 0:

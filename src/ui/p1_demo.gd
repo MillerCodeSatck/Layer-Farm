@@ -209,6 +209,9 @@ func _ready() -> void:
 			_verify_select.call_deferred(int(a.get_slice("=", 1)))
 		if a.begins_with("--verify-tier="):
 			_verify_tier.call_deferred(int(a.get_slice("=", 1)))
+	# 验收辅助：--verify-nozzle-isolation 确认失效率按产线隔离，且状态栏说的是选中那台
+	if OS.get_cmdline_user_args().has("--verify-nozzle-isolation"):
+		_verify_nozzle_isolation.call_deferred()
 	# 验收辅助：--verify-clock 确认打印流速与订单计时流速一致
 	for a in OS.get_cmdline_user_args():
 		if a == "--verify-clock":
@@ -665,14 +668,35 @@ func _on_failed(layer_index: int) -> void:
 	_show_actions()
 
 
+## 选中那台机的失效率修正（1.0 = 没被改造过）。
+##
+## 失效率是**每台机自己的**属性：换喷嘴 / 调参只影响按下按钮的那台。
+## Status 那一行以前写死读 `_state.fail_rate_multiplier`（= lines[0]），
+## 于是选中 2/3/4 号时，显示的仍是 1 号机的数字——
+## 玩家会以为"我明明没给这台买喷嘴，怎么失效率降了"。
+## 现在跟着选中走；但停摆提示等全局消息仍然只认主产线（见 _refresh_status）。
+func _selected_line_fail_mult() -> float:
+	var line := _selected_line_obj()
+	return line.fail_rate_multiplier if line != null else 1.0
+
+
+## 机器名前缀，如 "打印机2   "。没有产线时返回空串。
+##
+## Detail 与 Status 两处都用它，避免一个写"打印机2"、另一个写"2号"——
+## 同一个玩家概念应该是同一个词。
+func _line_prefix(line: ProductionLine) -> String:
+	return "" if line == null else "打印机%d   " % line.index
+
+
 ## 刷新界面文字。分两层：
 ##
 ##   Detail —— 选中那台机的细节。点哪台就写哪台，所以第 3 台被选中时
 ##             这里必须是那台机的层数，不能还是主产线的（否则两处自相矛盾）。
-##   Status —— 全局消息：结算结果、失效率变化、调试倍率。与选中无关。
+##   Status —— 全局消息：结算结果、调试倍率，**以及选中那台机的失效率**。
+##             失效率是"这台机被改造了多少"，属于机器本身，所以跟选中走。
 ##
 ## 以前两者混在一个 Label 里，选中别的机器后完全无法区分
-## "这行到底是哪台的"。拆开之后 Detail 跟选中走、Status 恒定。
+## "这行到底是哪台的"。拆开之后 Detail/失效率 跟选中走、结算文字恒定。
 func _refresh_status() -> void:
 	_refresh_panel()
 
@@ -699,11 +723,17 @@ func _refresh_status() -> void:
 			(1.0 - exp(-_effective_fail_rate() * float(_job.total_layers)
 				* float(_job.seconds_per_layer) / 3600.0)) * 100.0])
 
-	# 失效率：只有偏离基准时才显示，避免干扰
-	var eff_pct := _state.fail_rate_multiplier * 100.0
-	var eff_text := "失效率 ×%.2f" % _state.fail_rate_multiplier
-	if not is_equal_approx(_state.fail_rate_multiplier, 1.0):
-		lines.append("%s（累计已改 %+d%%）" % [eff_text, int(eff_pct - 100.0)])
+	# 失效率：只有偏离基准时才显示，避免干扰。
+	#
+	# ⚠ 读的是**选中那台**机自己的倍率，不是 `_state.fail_rate_multiplier`。
+	# 后者是 lines[0] 的别名，用它会让 2/3/4 号显示 1 号机的数字——
+	# 玩家报过"2 号没买强化喷嘴却也显示失效率下降"。
+	# 行首写明机器号：同一个数字挂在哪台机名下，必须一眼看出来。
+	var sel_mult := _selected_line_fail_mult()
+	if not is_equal_approx(sel_mult, 1.0):
+		var eff_pct := sel_mult * 100.0
+		lines.append("%s失效率 ×%.2f（累计已改 %+d%%）" % [
+			_line_prefix(_selected_line_obj()), sel_mult, int(eff_pct - 100.0)])
 
 	if not _last_outcome_text.is_empty() and _recovery_left > 0.0:
 		lines.append("→ " + _last_outcome_text)
@@ -858,7 +888,11 @@ func _choose_action(action: String) -> void:
 	if act < 0:
 		return
 	var outcome := PrintFailureAction.resolve(act as PrintFailureAction.Action, _rng)
-	_state.apply(outcome)
+	# 四选一永远是**主产线**这台机的失败（_on_failed 只在 lines[0] 炒面时触发）。
+	# 以前调 `_state.apply()`——它把"改 lines[0]"这件事藏进了数据层，
+	# 读代码的人看不出这刀砍在哪台机上。现在把产线显式传进去。
+	# 也别改成"选中那台"：玩家可能一边看着 2 号一边处置 1 号。
+	_state.apply_to_line(outcome, _state.lines[0] if not _state.lines.is_empty() else null)
 	_state.record_action(act)
 	_last_outcome_text = outcome.summary
 	_recovery_left = outcome.recovery_game_seconds
@@ -1659,6 +1693,73 @@ func _verify_tier(which: int) -> void:
 		ok = false
 
 	print("[tier] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
+
+
+## --verify-nozzle-isolation：确认失效率是**每台机自己的**，且界面说的和做的一致。
+##
+## == 抓的是什么 ==
+## 玩家报："2 号打印机没买强化喷嘴，仍显示失效率下降。"
+## 这句话背后其实有两个独立的错，任何一个都会让玩家读到假消息：
+##
+##   ① **显示错**：Status 那行写死读 `_state.fail_rate_multiplier`，
+##      而它是 lines[0] 的别名。于是选中 2 号时，屏幕上挂着 1 号的失效率。
+##      玩家看到"这台在降"，其实降的是另一台。
+##   ② **作用错**：`_choose_action` 调 `apply()`，写死改 lines[0]。
+##      万一以后有人以为它是"改当前选中那台"，2 号换喷嘴就会让 1 号变强。
+##
+## 只测数据不够——①这个错在数据层完全看不出来（数据是对的，只是贴错了行）。
+## 所以这里**读 _status 的实际文字**，逐项核对：
+##
+##   选 1 号（被换过喷嘴）→ 屏幕上出现失效率行，且含"打印机1"
+##   选 2 号（没买喷嘴）  → 屏幕上**不出现**任何失效率行
+func _verify_nozzle_isolation() -> void:
+	_apply_demo_buy_arg(2)
+	await get_tree().process_frame
+
+	var ok := true
+	var primary := _state.lines[0]
+	var second := _state.lines[1]
+
+	# 给 1 号换喷嘴（直接调数据层，等价于玩家在四选一里按"换喷嘴"）
+	_state.apply_to_line(
+		PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE), primary)
+	await get_tree().process_frame
+
+	print("[nozzle] 给 1 号换喷嘴后：1 号 ×%.2f / 2 号 ×%.2f"
+		% [primary.fail_rate_multiplier, second.fail_rate_multiplier])
+	if not is_equal_approx(second.fail_rate_multiplier, 1.0):
+		print("[nozzle] 失败：2 号没买喷嘴，失效率却变成 ×%.2f"
+			% second.fail_rate_multiplier)
+		ok = false
+
+	# ---- 显示：选中 1 号时该看到失效率 ----
+	_on_line_selected(0)
+	await get_tree().process_frame
+	var text_primary := _status.text
+	var has_primary_row := text_primary.find("失效率") >= 0
+	print("[nozzle] 选中 1 号，状态栏：%s" % text_primary.replace("\n", " | "))
+	if not has_primary_row:
+		print("[nozzle] 失败：1 号换过喷嘴，选中它却看不到失效率行")
+		ok = false
+	elif text_primary.find("打印机1") < 0:
+		print("[nozzle] 失败：1 号的失效率行没写机器号，玩家不知道这数字属于谁")
+		ok = false
+
+	# ---- 显示：选中 2 号时不该看到失效率 ----
+	_on_line_selected(1)
+	await get_tree().process_frame
+	var text_second := _status.text
+	print("[nozzle] 选中 2 号，状态栏：%s" % text_second.replace("\n", " | "))
+	if text_second.find("失效率") >= 0:
+		print("[nozzle] 失败：2 号没买喷嘴，状态栏却显示失效率"
+			+ "（这行要么读了 lines[0]，要么根本没跟选中走）")
+		ok = false
+	if text_second.find("打印机1") >= 0:
+		print("[nozzle] 失败：选中 2 号时状态栏出现了 1 号的失效率")
+		ok = false
+
+	print("[nozzle] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
 
 
