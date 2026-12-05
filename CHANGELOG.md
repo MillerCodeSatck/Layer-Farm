@@ -6,6 +6,54 @@
 
 ## [Unreleased]
 
+### 重构：状态收敛，消灭"同一个量几处各算各的"（2026-12）
+
+**起因**：同一类 bug 出现了三次，每次都是"某个量在 UI 层有一份存储，
+靠 `_sync_primary_order()` 每帧手工抄进 `lines[0]`"。
+
+| # | 症状 |
+|-|-|
+| 1 | 选中第 3 台，画面却画第 1 台 |
+| 2 | 选中第 2 台按过载，第 1 台变快 |
+| 3 | 切过载反而更容易超时 |
+
+按 5 个阶段执行，每阶段一个可独立回滚的 commit：
+
+**Stage 0+1 — 时钟只能有一套**（`e30e1ae`）
+
+- 修 **bug B**：`_advance_extra_lines_by` 第 968 行仍是旧公式。上一条提交
+  只修了主产线和 `_advance_extra_lines`，漏了第三份——因为验收模拟器
+  只用标准档（×1.0），乘不乘都一样。
+- 修 **bug A**：主产线交付不扣耗材。`Shop.consume_filament` 只写在后台产线
+  路径里。后果：只玩一台机的玩家耗材永远不减，"补料 ¥120"是死商品，
+  **整条耗材经济学在单人玩法里根本不存在**。
+- `ProductionLine.tick(game_sec)` 成为唯一的时间累加入口，删除另外两份。
+
+**Stage 2 — 五个字段改属性投影**（`31a34d4`）
+
+`_job` / `_tier` / `_order` / `_recovery_left` / `_order_elapsed_h`
+不再有自己的存储，只是 `lines[0]` 上同名字段的另一个名字。
+删除 `_sync_primary_order()`。"忘记同步"从语法上不可能发生。
+
+**Stage 3 — 开工与购买各一个入口**（`121dbe9`）
+
+`_start_job_on()` 成为唯一任务构造入口；`_try_buy()` 改为调用 `Shop.buy()`
+（此前 `Shop.buy` 是"只有测试在用"的幽灵路径）。
+
+**Stage 4 — 交付统一 + 最后一个别名**（`751371d`）
+
+`FarmRunState.fail_rate_multiplier` 改属性投影，删除 `_sync_first_line()`。
+`_settle_order` 与 `_settle_line` 共用结算语义。
+
+**顺带暴露的测试漏洞**：`_test_run_state_applies_outcomes` 从不调用
+`init_first_line`，实际在测"没有产线也能改失效率"——一个游戏里不存在的状态。
+属性投影下它会读到 1.0，测试失败。**这不是重构引入的 bug，是重构暴露了它。**
+
+**验收**：490 单测 + 全部 `--verify-*` 通过；截图逐像素一致；
+`--verify-clock` 与 `--verify-filament-e2e` 各做变异验证。
+
+---
+
 ### 修正：打印流速与订单计时流速不一致（2026-12）
 
 **用户报的问题**：感觉打印时间流速和交付时间流速不一样。
