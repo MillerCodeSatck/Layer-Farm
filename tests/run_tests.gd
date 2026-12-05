@@ -402,6 +402,10 @@ func _test_tune_is_a_gamble() -> void:
 ## FarmRunState 应正确累积：扣钱、乘失效率、记统计。
 func _test_run_state_applies_outcomes() -> void:
 	var st := FarmRunState.new()
+	# 必须建第一条产线：`fail_rate_multiplier` 现在是 `lines[0].fail_rate_multiplier`
+	# 的属性投影（Stage 4），没有产线时读写都退化成空操作。
+	# 之前这个测试靠的是旧字段"没有产线也能存值"，等于测了一个不存在于游戏里的状态。
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
 	_eq(st.money, FarmRunState.STARTING_MONEY, "初始余额应为起始值")
 	_check(is_equal_approx(st.effective_fail_rate(0.06), 0.06), "初始失效率应等于基础值")
 

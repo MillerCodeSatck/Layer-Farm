@@ -21,8 +21,18 @@ var filament_rolls: int = STARTING_FILAMENT
 ## P6：全部产线。第 0 条是开局那台，之后通过商店增加。
 var lines: Array[ProductionLine] = []
 ## 相对机型基础失败率的累计乘数。1.0 = 原样。
+##
 ## P6 起这只是**第一条产线**的值，真正的判定在 ProductionLine 上。
-var fail_rate_multiplier: float = 1.0
+##
+## Stage 4 起改为属性投影：它不再有独立存储，就是 `lines[0].fail_rate_multiplier`。
+## 之前靠 `_sync_first_line()` 在三个地方手工同步（apply / apply_to_line / reset），
+## 而 `apply_to_line` 又反过来从产线抄一次——两边互相抄，谁先谁后都对不上。
+var fail_rate_multiplier: float:
+	get:
+		return lines[0].fail_rate_multiplier if not lines.is_empty() else 1.0
+	set(value):
+		if not lines.is_empty():
+			lines[0].fail_rate_multiplier = value
 ## P6：已购买的商品次数，按 ShopItem.id 计
 var purchase_counts: Dictionary = {}
 
@@ -44,8 +54,8 @@ func apply(outcome: PrintFailureOutcome) -> void:
 	money += outcome.money_delta
 	if outcome.money_delta < 0:
 		total_spent += -outcome.money_delta
+	# 直接写在 lines[0] 上（属性投影），不再需要事后同步
 	fail_rate_multiplier = maxf(0.01, fail_rate_multiplier * outcome.fail_rate_multiplier)
-	_sync_first_line()
 
 
 ## P6：应用一次处置到**指定产线**。
@@ -59,11 +69,15 @@ func apply_to_line(outcome: PrintFailureOutcome, line: ProductionLine) -> void:
 		total_spent += -outcome.money_delta
 	if line != null:
 		line.multiply_fail_rate(outcome.fail_rate_multiplier)
-		if not lines.is_empty() and line == lines[0]:
-			fail_rate_multiplier = line.fail_rate_multiplier
+	# 不需要再"同步回 fail_rate_multiplier"——它读的就是 line 自己。
+	# 曾经这里是 `fail_rate_multiplier = line.fail_rate_multiplier`，
+	# 而 apply() 又反过来把 fail_rate_multiplier 抄进 line，两边互抄。
 
 
 ## P6：初始化第一条产线
+##
+## ⚠ 顺序：先 append 再动 fail_rate_multiplier。属性投影在 lines 为空时
+## 读写都会退化成"无操作"，先写会静默丢失。
 func init_first_line(base_fail: float, tier: PrintSpeedTier) -> void:
 	lines.clear()
 	lines.append(ProductionLine.new(1, base_fail, tier))
@@ -151,13 +165,6 @@ static func resolve_selection(current: int, clicked: int, count: int) -> int:
 
 func record_purchase(item_id: StringName) -> void:
 	purchase_counts[item_id] = int(purchase_counts.get(item_id, 0)) + 1
-
-
-## 把 fail_rate_multiplier 同步到第一条产线。
-## 旧单测直接改 fail_rate_multiplier 再断言效果，保持这条路径可用。
-func _sync_first_line() -> void:
-	if not lines.is_empty():
-		lines[0].fail_rate_multiplier = fail_rate_multiplier
 
 
 func record_action(action: int) -> void:

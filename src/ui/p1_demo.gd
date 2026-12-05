@@ -335,11 +335,14 @@ func _full_job_hours() -> float:
 
 ## 本单打完，结算。
 ##
-## 结算后立刻换下一单（`_start_job(0, true)`），让原型节奏不断；
-## 上一单的结算文字保留在状态栏，玩家能看到自己刚赚了多少。
+## Stage 4 起**结算只有一个实现**：`_settle_line`。主产线这里只补两件它专有的事——
+## 状态栏的结算文字、以及换下一单。之前两份各自算 `OrderSettlement.deliver`、
+## 各自 `apply_settlement`、各自 `consume_filament`，结果主产线那份
+## 整整漏了 `consume_filament`（bug A）。
 func _settle_order() -> void:
 	if _order == null:
 		return
+	var line := _state.lines[0]
 	var r := OrderSettlement.deliver(_order, _order_elapsed_h)
 	var paid := _state.apply_settlement(r)
 	# 交付即消耗一卷耗材。这一行曾经只写在 _settle_line（后台产线）里，
@@ -350,12 +353,13 @@ func _settle_order() -> void:
 	var stats := "余额 %d，交付 %d 单（按期 %d / 超时 %d / 违约 %d）" % [
 		_state.money, _state.orders_delivered,
 		_state.orders_on_time, _state.orders_late, _state.orders_breached]
-	# 先开下一单（_advance_order 会清结算文字），再把文字写回去
+	print("[order] %s 用时 %.2fh / 时限 %.1fh -> %+d 元，%s"
+		% [r.order.display_name, r.delivered_h, r.order.deadline_h, paid, stats])
+	# 清掉已成交的订单，再开下一单（_advance_order 会清结算文字，所以文字最后写）
+	line.order = null
 	_start_job(0.0, true)
 	_last_settlement_text = text
 	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
-	print("[order] %s 用时 %.2fh / 时限 %.1fh -> %+d 元，%s"
-		% [r.order.display_name, r.delivered_h, r.order.deadline_h, paid, stats])
 
 
 ## P6：推进额外产线。它们自动按标准档跑，炒面了自动"维修"（扣钱+等待）。
