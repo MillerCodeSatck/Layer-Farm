@@ -80,3 +80,38 @@ func order_hours_left() -> float:
 ## 换装硬化喷嘴之类：把修正乘进去
 func multiply_fail_rate(m: float) -> void:
 	fail_rate_multiplier = maxf(0.01, fail_rate_multiplier * m)
+
+
+## 推进这台机 game_sec 游戏秒（时钟）。
+##
+## == 为什么时钟必须住在这里 ==
+## "推进一台机"曾经有三份实现，三份都各自累加 elapsed_h：
+##   ① p1_demo._process 里的内联代码
+##   ② p1_demo._advance_extra_lines(delta)        —— 收现实秒
+##   ③ p1_demo._advance_extra_lines_by(game_sec)  —— 收游戏秒
+## 修 bug 时只改到了 ①②，③ 里留着旧公式（乘了 speed_multiplier），
+## 而且 ③ 的参数单位和另外两份不同——那个 bug 就是从单位错配里长出来的。
+##
+## 收敛规则：**时间累加只允许有一个实现，就放在拥有 elapsed_h 的类上**。
+## 所有调用方（不管手里是现实秒还是游戏秒）都先换算成游戏秒，再调这里。
+##
+## 钟表时间是绝对的：乘档位只会让"开过载反而更容易超时"，
+## 提速的收益已经由 job.advance(job 内部乘档位) 兑现过了。
+##
+## 这里**只做时间流逝该做的事**：恢复倒计时、打印推进、订单计时。
+## 不碰钱、不开新单、不选失败处置——那些是策略，归调用方（UI 层）。
+##
+## 返回 true 表示"这一 tick 内刚好打完了"。
+func tick(game_sec: float) -> bool:
+	if game_sec <= 0.0:
+		return false
+	# 维修/恢复空窗：模型停着不动，但订单照常流逝
+	if recovery_left > 0.0:
+		recovery_left = maxf(0.0, recovery_left - game_sec)
+		elapsed_h += game_sec / 3600.0
+		return false
+	if job == null or not job.is_active():
+		return false
+	job.advance(game_sec, tier)
+	elapsed_h += game_sec / 3600.0
+	return job.state == PrintJob.State.DONE

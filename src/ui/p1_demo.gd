@@ -164,6 +164,9 @@ func _ready() -> void:
 	for a in OS.get_cmdline_user_args():
 		if a == "--verify-clock":
 			_verify_clock.call_deferred()
+	# 验收辅助：--verify-filament-e2e 让主产线真打完一单，确认耗材真的减了
+	if OS.get_cmdline_user_args().has("--verify-filament-e2e"):
+		_verify_filament_e2e.call_deferred()
 	# 验收辅助：--demo-select=N 截图用，开局就选中第 N 台
 	_apply_demo_select()
 	# 验收辅助：--demo-tier=standard|overdrive|silent 开局按档位键，
@@ -310,6 +313,10 @@ func _settle_order() -> void:
 		return
 	var r := OrderSettlement.deliver(_order, _order_elapsed_h)
 	var paid := _state.apply_settlement(r)
+	# 交付即消耗一卷耗材。这一行曾经只写在 _settle_line（后台产线）里，
+	# 主产线漏了——后果是只玩一台机的人耗材永远不减，"补料 ¥120"
+	# 变成死商品，整条耗材经济学在单人玩法里根本不存在。
+	Shop.consume_filament(_state)
 	var text := "【%s】%s" % [_order.display_name, r.summary]
 	var stats := "余额 %d，交付 %d 单（按期 %d / 超时 %d / 违约 %d）" % [
 		_state.money, _state.orders_delivered,
@@ -326,13 +333,16 @@ func _settle_order() -> void:
 ##
 ## 自动处置是刻意的：P6 要验证的是"钱能不能变成产能"，不是"多机管理"。
 ## 让玩家手动管三台机会引入大量操作噪音，掩盖真正要测的东西。
+##
+## 时钟本身交给 ProductionLine.tick（唯一实现）；这里只跑"策略"——
+## 炒面自动维修、空闲自动开工、打完自动结算。**此函数不许再碰 elapsed_h。**
 func _advance_extra_lines(delta: float) -> void:
 	var game_sec := delta * REAL_SECONDS_TO_GAME_SECONDS
 	for line in _extra_lines:
-		# 恢复空窗
+		# 策略先于时钟：炒面 / 空闲的判断必须在推进之前，
+		# 否则这一帧的时间会被白白丢掉。
 		if line.recovery_left > 0.0:
-			line.recovery_left = maxf(0.0, line.recovery_left - game_sec)
-			line.elapsed_h += OrderSettlement.elapsed_hours(delta, REAL_SECONDS_TO_GAME_SECONDS)
+			line.tick(game_sec)
 			continue
 
 		# 炒面：自动维修（花钱 + 保留部分进度），否则后台会永久卡死
@@ -347,11 +357,7 @@ func _advance_extra_lines(delta: float) -> void:
 			_start_job_on(line, 0.0)
 			continue
 
-		line.job.advance(game_sec, line.tier)
-		# 同主产线：订单计时只认钟表，不乘档位。这里早先漏了 /3600 又多乘了
-		# speed_multiplier，导致后台产线的"还剩 Xh"以 3600 倍速往下掉。
-		line.elapsed_h += OrderSettlement.elapsed_hours(delta, REAL_SECONDS_TO_GAME_SECONDS)
-		if line.job.state == PrintJob.State.DONE:
+		if line.tick(game_sec):
 			_settle_line(line)
 
 
@@ -950,10 +956,13 @@ func _tick_lines(st: FarmRunState, lines: Array[ProductionLine], game_h: float) 
 
 
 ## 推进单条产线指定 game 秒（含炒面自动维修，与游戏内一致）。
+##
+## 时钟在 ProductionLine.tick 里；这里只剩策略。这份函数和
+## `_advance_extra_lines` 是同一套策略的两种输入单位（游戏秒 vs 现实秒）——
+## 单位换算也在调用方做，绝不进 tick。
 func _advance_extra_lines_by(line: ProductionLine, game_sec: float) -> void:
 	if line.recovery_left > 0.0:
-		line.recovery_left = maxf(0.0, line.recovery_left - game_sec)
-		line.elapsed_h += game_sec / 3600.0
+		line.tick(game_sec)
 		return
 	if line.job != null and line.job.state == PrintJob.State.FAILED:
 		var oc := PrintFailureAction.resolve(PrintFailureAction.Action.REPAIR, _rng)
@@ -964,9 +973,7 @@ func _advance_extra_lines_by(line: ProductionLine, game_sec: float) -> void:
 	if line.job == null or not line.job.is_active():
 		_start_job_on(line, 0.0)
 		return
-	line.job.advance(game_sec, line.tier)
-	line.elapsed_h += (game_sec * line.tier.speed_multiplier) / 3600.0
-	if line.job.state == PrintJob.State.DONE:
+	if line.tick(game_sec):
 		_settle_line(line)
 ##
 ## 用 `_advance_extra_lines` 的真实路径推进，而不是直接算数——
@@ -1239,10 +1246,18 @@ func _process(delta: float) -> void:
 		_push_view_state()
 		return
 	# 恢复空窗：维修/换喷嘴期间不推进打印。这是"维修耗时间"的实际体现。
+	#
+	# 时钟本体在 ProductionLine.tick 里（唯一实现）。这里只跑主产线专属策略：
+	# 等玩家做四选一、打完带结算文字。**此处不许再出现 elapsed_h。**
+	# 注意 _recovery_left 与 lines[0].recovery_left 是同一份数据的两个名字
+	# （_sync_primary_order 每帧抄写），所以 tick 递减后要读回来。
 	if _recovery_left > 0.0:
-		_recovery_left = maxf(0.0, _recovery_left - delta * REAL_SECONDS_TO_GAME_SECONDS)
-		# 等维修同样消耗订单时限——维修贵的不只是钱
-		_order_elapsed_h += delta * REAL_SECONDS_TO_GAME_SECONDS / 3600.0
+		_state.lines[0].recovery_left = _recovery_left
+		_state.lines[0].job = _job
+		_state.lines[0].tier = _tier
+		_state.lines[0].tick(delta * REAL_SECONDS_TO_GAME_SECONDS)
+		_recovery_left = _state.lines[0].recovery_left
+		_order_elapsed_h = _state.lines[0].elapsed_h
 		if _recovery_left <= 0.0:
 			_last_outcome_text = ""
 		# 主产线在维修时，后台产线照常干活——它们不受这台机影响
@@ -1251,12 +1266,13 @@ func _process(delta: float) -> void:
 		_push_view_state()
 		return
 	if _job.is_active() and not _watching:
-		_job.advance(delta * REAL_SECONDS_TO_GAME_SECONDS, _tier)
-		# 订单计时只认钟表。档位的收益已经由 advance() 兑现（每层更快），
-		# 这里再乘 speed_multiplier 会让"过载反而更容易超时"——见 elapsed_hours 注释。
-		_order_elapsed_h += OrderSettlement.elapsed_hours(delta, REAL_SECONDS_TO_GAME_SECONDS)
+		# 交时钟给 ProductionLine，主产线不再是特例。
+		_state.lines[0].job = _job
+		_state.lines[0].tier = _tier
+		var finished := _state.lines[0].tick(delta * REAL_SECONDS_TO_GAME_SECONDS)
+		_order_elapsed_h = _state.lines[0].elapsed_h
 		# 完成统计：状态刚变成 DONE 时记一次，并立即结算
-		if _job.state == PrintJob.State.DONE:
+		if finished:
 			_state.record_completed()
 			_settle_order()
 	# 额外产线每帧都要推进，不能只在主产线停摆时才推进。
@@ -1434,8 +1450,77 @@ func _verify_clock() -> void:
 			% (d_extra / maxf(d_primary, 1e-9)))
 		ok = false
 
+	# ③-b：第三条推进路径 `_advance_extra_lines_by`（收游戏秒）也要过一遍。
+	# 它曾经是唯一还留着旧公式的那份实现——因为验收模拟器只用标准档
+	# （speed_multiplier=1.0），乘不乘都一样，所以从来没被抓住。
+	# 这里强制把它切到过载档再跑，与标准档的结果比对。
+	var h_by_std := _clock_via_advance_by(PrintSpeedTier.by_id(&"standard"))
+	var h_by_ovd := _clock_via_advance_by(PrintSpeedTier.by_id(&"overdrive"))
+	print("[clock] _advance_extra_lines_by 走 0.5 游戏小时：标准 +%.5f h / 过载 +%.5f h"
+		% [h_by_std, h_by_ovd])
+	if not is_equal_approx(h_by_std, h_by_ovd):
+		print("[clock] 失败：第三条推进路径的计时随档位变化（%.2f 倍）"
+			% (h_by_ovd / maxf(h_by_std, 1e-9)))
+		ok = false
+	if not is_equal_approx(h_by_std, 0.5):
+		print("[clock] 失败：_advance_extra_lines_by 0.5 游戏小时应记 +0.5h，实得 %.5f" % h_by_std)
+		ok = false
+
 	print("[clock] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
+
+
+## --verify-filament-e2e：让**主产线真的打完一单**，确认耗材从 N 变成 N-1。
+##
+## == 为什么必须端到端 ==
+## bug A（主产线交付不扣耗材）藏了很久，因为：
+##   · 单测只测 `Shop.consume_filament` 本身 → 它当然是对的
+##   · 源码字符串断言 → 抓不住（注释掉的代码里字符串还在）
+## 唯一可靠的办法是把真实交付路径跑一遍。这里用极小的模型（2 层 × 1 秒）
+## 让它几帧内打完，不必真的等 3 小时游戏时间。
+func _verify_filament_e2e() -> void:
+	await get_tree().process_frame
+	var line := _state.lines[0]
+	var rolls_before := _state.filament_rolls
+	var money_before := _state.money
+	# 把主产线的任务换成 2 层 × 1 秒：打完立刻走 _settle_order
+	_job = PrintJob.new(2, 1.0, 0.0)
+	_job.set_rng(_rng)
+	_job.start()
+	line.job = _job
+	_order_elapsed_h = 0.0
+	line.elapsed_h = 0.0
+	print("[filament] 交付前：耗材 %d 卷，余额 %d" % [rolls_before, money_before])
+	# 推进足够的游戏秒让这单打完（2 层 × 1 秒，留足余量）
+	for i in 40:
+		await get_tree().process_frame
+	var rolls_after := _state.filament_rolls
+	var ok := true
+	print("[filament] 交付后：耗材 %d 卷，余额 %d" % [rolls_after, _state.money])
+	if rolls_after != rolls_before - 1:
+		print("[filament] 失败：主产线交付后耗材应从 %d 减到 %d，实得 %d"
+			% [rolls_before, rolls_before - 1, rolls_after])
+		ok = false
+	if _state.money <= money_before:
+		print("[filament] 失败：交付应该有收入（余额 %d -> %d）" % [money_before, _state.money])
+		ok = false
+	print("[filament] 结论：%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 用真实的 `_advance_extra_lines_by` 推进 0.5 游戏小时，返回 elapsed_h 增量。
+##
+## 失败率设为 0（不可能炒面），只观察时钟本身；档位由调用方指定。
+func _clock_via_advance_by(tier: PrintSpeedTier) -> float:
+	var probe := ProductionLine.new(7, 0.0, tier)
+	probe.order = OrderDef.presets()[0]
+	probe.job = PrintJob.new(100000, 60.0, 0.0)  # 层数拉满，避免 0.5h 内打完触发结算
+	probe.job.set_rng(_rng)
+	probe.job.start()
+	var before := probe.elapsed_h
+	# 直接调策略函数：它会调用 ProductionLine.tick（唯一时钟）
+	_advance_extra_lines_by(probe, 1800.0)  # 1800 游戏秒 = 0.5 小时
+	return probe.elapsed_h - before
 
 
 ## --verify-tier=N：确认按档位键改的是**选中那台**的档位，不是永远改主产线。

@@ -80,6 +80,8 @@ func _run_all() -> void:
 	_test_line_selection_rules()
 	_test_line_tiers_are_independent()
 	_test_order_clock_ignores_tier()
+	_test_line_tick_is_the_only_clock()
+	_test_delivery_consumes_filament_everywhere()
 
 
 
@@ -954,6 +956,91 @@ func _test_line_tiers_are_independent() -> void:
 		"过载档 5 游戏秒应比标准档走得快（%d vs %d）——档位必须真的作用于各自的任务"
 		% [fast.current_layer(), slow.current_layer()])
 
+
+
+## `ProductionLine.tick()` 必须是唯一的时间累加入口，且**与档位无关**。
+##
+## 这条测试盯的是"同一类 bug 的第三次复发"：曾经有三份推进实现各自累加
+## `elapsed_h`，修 bug 时只改到其中两份，第三份留着旧公式。只要还有第二份
+## 实现，就还会再错一次。现在时钟住在 ProductionLine 里，这里把它的语义钉死。
+func _test_line_tick_is_the_only_clock() -> void:
+	var game_sec := 600.0  # 10 分钟游戏时间
+
+	# ① 标准档与过载档：同一段游戏秒，elapsed_h 增量必须**逐位相等**。
+	var std_line := ProductionLine.new(1, 0.06, PrintSpeedTier.by_id(&"standard"))
+	std_line.job = PrintJob.new(180, 60.0, 0.0)
+	std_line.job.set_rng(_make_rng())
+	std_line.job.start()
+	std_line.tick(game_sec)
+
+	var ovd_line := ProductionLine.new(1, 0.06, PrintSpeedTier.by_id(&"overdrive"))
+	ovd_line.job = PrintJob.new(180, 60.0, 0.0)
+	ovd_line.job.set_rng(_make_rng())
+	ovd_line.job.start()
+	ovd_line.tick(game_sec)
+
+	_check(is_equal_approx(std_line.elapsed_h, ovd_line.elapsed_h),
+		"同一段游戏秒下，标准档与过载档的 elapsed_h 必须相等（%.5f vs %.5f）——钟表不认档位"
+		% [std_line.elapsed_h, ovd_line.elapsed_h])
+	_check(is_equal_approx(std_line.elapsed_h, game_sec / 3600.0),
+		"tick(%.0f) 后 elapsed_h 应为 %.5f，实得 %.5f"
+		% [game_sec, game_sec / 3600.0, std_line.elapsed_h])
+
+	# ② 但打印进度必须不同：过载走得更远。档位收益只能落在打印侧。
+	_check(ovd_line.job.current_layer() > std_line.job.current_layer(),
+		"过载档打印进度应领先（%d vs %d 层）——档位收益要落在打印侧"
+		% [ovd_line.job.current_layer(), std_line.job.current_layer()])
+
+	# ③ 维修空窗期：模型停着，但订单照常流逝。
+	var rec_line := ProductionLine.new(1, 0.06, PrintSpeedTier.by_id(&"standard"))
+	rec_line.job = PrintJob.new(180, 60.0, 0.0)
+	rec_line.job.set_rng(_make_rng())
+	rec_line.job.start()
+	rec_line.recovery_left = 300.0
+	var layer_before := rec_line.job.current_layer()
+	rec_line.tick(120.0)
+	_check(is_equal_approx(rec_line.recovery_left, 180.0),
+		"维修倒计时应从 300 减到 180，实得 %.1f" % rec_line.recovery_left)
+	_check(rec_line.job.current_layer() == layer_before,
+		"维修期间不应打印（层号 %d -> %d）" % [layer_before, rec_line.job.current_layer()])
+	_check(rec_line.elapsed_h > 0.0, "维修期间订单计时必须继续走")
+
+	# ④ 空闲产线（job 为 null）不推进时间，避免"没开工也在扣时限"
+	var idle_line := ProductionLine.new(2, 0.06, PrintSpeedTier.by_id(&"standard"))
+	idle_line.tick(game_sec)
+	_check(is_equal_approx(idle_line.elapsed_h, 0.0),
+		"空闲产线 tick 后 elapsed_h 应仍为 0，实得 %.5f" % idle_line.elapsed_h)
+
+
+## 每完成一单都要消耗一卷耗材——**主产线和后台产线都一样**。
+##
+## 这个 bug 曾经真实存在：`Shop.consume_filament` 只写在后台产线那条路径里，
+## 主产线交付时没扣。后果是只玩一台机的人耗材永远不减，"补料 ¥120"成了死商品，
+## 整条耗材经济学在单人玩法里根本不存在——而所有测试当时都是绿的。
+##
+## 注意：这里**不用源码字符串匹配**来断言（试过一次，变异验证发现它抓不住——
+## 只要你把代码注释成 `# Shop.consume_filament(...)`，字符串还在）。
+## 改为对 `Shop.consume_filament` 本身的行为断言 + 在 `--verify-filament-e2e`
+## 里跑真实交付流程。
+func _test_delivery_consumes_filament_everywhere() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st.filament_rolls = 5
+
+	var before := st.filament_rolls
+	Shop.consume_filament(st)
+	_check(st.filament_rolls == before - 1,
+		"交付一单应消耗 1 卷耗材（%d -> %d）" % [before, st.filament_rolls])
+
+	var mid := st.filament_rolls
+	Shop.consume_filament(st)
+	_check(st.filament_rolls == mid - 1,
+		"连续交付应持续消耗（%d -> %d）" % [mid, st.filament_rolls])
+
+	# 关键不变量：耗材只减不增（除非买料），且不能变负
+	st.filament_rolls = 0
+	Shop.consume_filament(st)
+	_check(st.filament_rolls >= 0, "耗材不应被扣成负数（实得 %d）" % st.filament_rolls)
 
 
 func _report() -> void:
