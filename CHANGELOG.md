@@ -5,6 +5,74 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 平衡数值单一真源（G1）+ 机型数据接线（G3）
+
+**G1：`0.06` / `180` / `60.0` 从此只有一个出处。**
+
+动手前存在**四个副本**，都在生效中：
+
+| 量 | 副本位置 |
+|-|-|
+| 基础失败率 | `p1_demo._base_fail_rate`、`Model.fail_rate_per_hour`、`ProductionLine` 默认值、`add_line()` 默认值 |
+| 层数 | `_start_job_on` 的字面量 180、`Model.layers`、`model_p1.tres` |
+| 每层游戏秒 | 同上三处 |
+
+它们数值相同**只是因为有人手动抄对了**。最危险的不是游戏跑歪——是
+Python 模拟器（CI 里判"GDD §10.1 是否 PASS"的那一方）对着旧副本喊 PASS，
+而**没有人会去看**。
+
+现在：`data/balance/balance_p1.json` 是唯一真源，游戏（`src/core/balance.gd`）
+与模拟器（`load_balance()`）读同一份。两侧容错**刻意相反**：
+游戏缺文件退回内置值（要能启动），模拟器缺文件直接 SystemExit（门禁不许有兜底）。
+
+模拟器重构后输出与重构前**逐位一致**：标准 83.6% / 过载 70.4% / 产出比 1.470 / 静默 0.842。
+
+**G3：`printer_p1.tres` 从"没插电的说明书"变成真正在用。**
+
+此前 `load(".../printer_p1.tres")` 全仓库 0 处，`PrinterDef` 是死类。
+现在 `_ready()` 真加载，`display_name` 真的显示在状态栏（`打印机1（入门机 · 一号）`）。
+只接这一项，因为 `slot_count` / `price` 属于切片期的机型系统——
+现在强行接进玩法会变成"为接线而接线"，那比没接更糟。
+
+`base_fail_rate` 的处理是关键取舍：它既是机型字段又是平衡数值。
+两份可编辑来源放在同一个数字上必然一改一漏，且从 `.tres` 看不出谁在生效。
+故真源留在 JSON，`PrinterDef.base_fail_rate` 改为**属性投影**，
+`.tres` 里那行**已删除**。**"改了不生效"是最坏的一种没坏。**
+
+**门禁 `--verify-balance-parity`（三层）**
+
+| 层 | 查什么 |
+|-|-|
+| ① | 真源文件 vs 当前读出的值 |
+| ①b | 扫源码 + `.tres`，禁用字面量清单在 `tools/docs_check/balance_literals.txt` |
+| ② | 各读取方（Balance / FarmRunState / PrinterDef / `add_line()` 新机 / 本局 1 号线快照） |
+| ③ | 模拟器源码无档位字面量且引用同一 JSON |
+
+**这条门禁被实际验证过会报红**（三种篡改：JSON 改值 / 代码写回字面量 / 模拟器加回 TIERS），
+且修掉了它自己的两个 bug：
+
+1. **拿快照比快照**——第一版比 `_tiers`（`_ready` 快照）vs 文件，
+   篡改 JSON 后两边同时抵消，照样报 OK。改为比**当前读盘结果**。
+2. **探针扫到自己**——禁用清单原本写在 `p1_demo.gd` 内，而门禁要扫 `p1_demo.gd`，
+   每次命中探针自身。清单移入独立文件解决。
+   顺带把注释也排除掉（"你以前写的是 `var layers := 180`"这种说明文字曾造成误报）。
+   **误报比漏报更坏**，它会让人把门禁加进忽略名单。
+
+**替换掉的旧测试**：`_test_sim_matches_impl()` 去 Python 源码里 find `Tier("standard"`、
+按逗号切数值。那是**文本比对**：写成 `1.80` 就报"缺少档位"，加行注释就误报，
+而且它只证明"两份副本长得一样"，不证明"只有一份副本"。
+换为 `_test_balance_single_source()` + `_test_sim_reads_same_source()`。
+测试数 523 → **538**，全通过。
+
+**`check_numbers.py` 改读 JSON**：不再从 `.gd` / `.tres` 抠字面量，
+于是它验的是"文档 ↔ 单一真源"，23 项仍全过。
+
+**验收结果**：538/538 单测；`--verify-balance-parity` OK；
+既有 9 条门禁（repair-no-filament / filament-e2e / lines-run / nozzle-isolation /
+clock / orders / shop / select / tier）全部通过；模拟器 PASS；
+`check_numbers` 23/23、`check_structure` 通过。
+
+
 
 ### 文档：存档口径定案为 C，并补齐实现规格（2026-12-05）
 

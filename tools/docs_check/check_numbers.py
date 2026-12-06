@@ -8,6 +8,7 @@ GDD 里写的每个玩法数字，都必须在源码里有出处且完全相同�
 
 SPDX-License-Identifier: GPL-3.0-or-later
 """
+import json
 import pathlib
 import re
 import sys
@@ -16,10 +17,15 @@ import sys
 root = pathlib.Path(__file__).resolve().parents[2]
 gdd = (root / "docs" / "GDD.md").read_text(encoding="utf-8")
 order = (root / "src/core/order_def.gd").read_text(encoding="utf-8")
-tier = (root / "src/core/print_speed_tier.gd").read_text(encoding="utf-8")
 action = (root / "src/core/print_failure_action.gd").read_text(encoding="utf-8")
 settle = (root / "src/core/order_settlement.gd").read_text(encoding="utf-8")
-printer = (root / "data/prototype/printer_p1.tres").read_text(encoding="utf-8")
+
+# 平衡数值的真源（GDD §13.2）。档位与基础失败率**不再**从 .gd / .tres 里抄，
+# 因为它们已经不在那里了——继续从源码读，这脚本会永远报 FAIL，
+# 然后有人会去"修"源码，把副本又写回去。文档检查必须跟着真源走。
+balance = json.loads((root / "data/balance/balance_p1.json").read_text(encoding="utf-8"))
+tiers_by_id = {t["id"]: t for t in balance["speed_tiers"]}
+base_fail_rate = balance["printer"]["base_fail_rate"]
 
 checks = []
 
@@ -58,17 +64,22 @@ checks.append(("展会报酬 520", "expo.reward_base = 520" in order and "| 520 
 checks.append(("展会违约金 260", "expo.penalty = 260" in order and "| 260 |" in gdd, ""))
 checks.append(("展会早鸟 20%", "expo.early_bonus_per_hour = 0.20" in order and "20%/h" in gdd, ""))
 
-# --- 三档速度 ---
-checks.append(("过载 1.8x/3.5x",
-               'PrintSpeedTier.new(&"overdrive", "过载", 1.8, 3.5, 1.6)' in tier
-               and "| 过载 | 1.8× | ×3.5" in gdd, ""))
-checks.append(("静默 0.8x/0.6x",
-               'PrintSpeedTier.new(&"silent", "静默", 0.8, 0.6, 0.5)' in tier
-               and "| 静默 | 0.8×（但降低磨损） | ×0.6" in gdd, ""))
+# --- 三档速度（读单一真源，GDD §13.2）---
+def check_tier(tier_id: str, speed: float, failure: float, gdd_frag: str, label: str) -> None:
+    t = tiers_by_id.get(tier_id, {})
+    ok_src = abs(float(t.get("speed", -1)) - speed) < 1e-9 \
+        and abs(float(t.get("failure", -1)) - failure) < 1e-9
+    checks.append((label, ok_src and gdd_frag in gdd,
+                   f"真源 {t.get('speed')}/{t.get('failure')} GDD含该行为={gdd_frag in gdd}"))
 
-# --- 基础失败率 ---
+
+check_tier("overdrive", 1.8, 3.5, "| 过载 | 1.8× | ×3.5", "过载 1.8x/3.5x")
+check_tier("silent", 0.8, 0.6, "| 静默 | 0.8×（但降低磨损） | ×0.6", "静默 0.8x/0.6x")
+
+# --- 基础失败率（读单一真源）---
 checks.append(("基础失败率 0.06",
-               "base_fail_rate = 0.06" in printer and "0.06/h" in gdd, ""))
+               abs(float(base_fail_rate) - 0.06) < 1e-9 and "0.06/h" in gdd,
+               f"真源 {base_fail_rate}"))
 
 # --- 四选一参数 ---
 for label, const, gdd_frag in [

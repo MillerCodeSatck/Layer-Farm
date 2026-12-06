@@ -31,7 +31,7 @@ func _init(
 	wear_multiplier = p_wear
 
 
-## 三档预设：标准 / 过载 / 静默。
+## 三档预设：标准 / 过载 / 静默。**数值来自 `data/balance/balance_p1.json`**。
 ##
 ## == 判据的唯一权威在 tools/balance_sim/p1_tier_sim.py 的模块 docstring ==
 ##   标准档单次成功率 = e^(-基础失败率 × 整单时长) = e^(-0.06 × 3.0) = 83.5%
@@ -49,15 +49,32 @@ func _init(
 ##   ① 标准档成功率 = 83.5% ± 0.5%
 ##   ② 过载成功率 ≥ 68%（低于此玩家不愿按）
 ##   ③ 过载产出比 ∈ [1.08, 1.60]（上限从 1.20 放宽）
-## 据此取 1.8× 速度 / 3.5× 失败 → 过载成功率 70.4%，产出比 1.474。
+## 据此取 1.8× 速度 / 3.5× 失败 → 过载成功率 70.4%，产出比 1.470。
 ##
-## 改任何数值都必须同步 tools/balance_sim/p1_tier_sim.py 的 TIERS 并跑：
-##   python tools/balance_sim/p1_tier_sim.py
+## == 这组数字住在哪（GDD §13.2）==
+## 早先这里和 tools/balance_sim/p1_tier_sim.py 的 TIERS 各写一份，
+## 靠"两边都改"的自觉 + 一条字符串扫描单测维持一致。那是**约定**，不是**机制**：
+## 单测只看源码文本，改错数值格式（如 1.8 → 1.80）它就抓不到。
+## 现在两边都读 data/balance/balance_p1.json，改一处即全局生效。
+## 文件读不到时**回落到下面的硬编码默认值**——宁可让游戏能跑，
+## 也不要因为一个数据文件缺失而起不来（`--verify-balance-parity` 会报出这种漂移）。
+## 注意两者的键名不同（这里 `name` / JSON 里 `display_name`）：默认值只在文件缺失时用，
+## 让它与 JSON 长得一样只会诱导别人去"顺手同步"第 4 份副本。
+const _DEFAULT_TIERS := [
+	{ "id": &"standard", "name": "标准", "speed": 1.0, "failure": 1.0, "wear": 1.0 },
+	{ "id": &"overdrive", "name": "过载", "speed": 1.8, "failure": 3.5, "wear": 1.6 },
+	{ "id": &"silent", "name": "静默", "speed": 0.8, "failure": 0.6, "wear": 0.5 },
+]
+
 static func presets() -> Array[PrintSpeedTier]:
 	var tiers: Array[PrintSpeedTier] = []
-	tiers.append(PrintSpeedTier.new(&"standard", "标准", 1.0, 1.0, 1.0))
-	tiers.append(PrintSpeedTier.new(&"overdrive", "过载", 1.8, 3.5, 1.6))
-	tiers.append(PrintSpeedTier.new(&"silent", "静默", 0.8, 0.6, 0.5))
+	for row in Balance.speed_tiers():
+		tiers.append(PrintSpeedTier.new(
+				StringName(row.get("id", "standard")),
+				String(row.get("display_name", "")),
+				float(row.get("speed", 1.0)),
+				float(row.get("failure", 1.0)),
+				float(row.get("wear", 1.0))))
 	return tiers
 
 

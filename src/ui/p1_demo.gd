@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 ## 原型 P1 主控：驱动 PrintJob 推进、把状态喂给 LayerStackView、处理三档切换与失败处置。
 ##
 ## 验收目标（docs/ROADMAP.md P1 / GDD 风险 4）：
@@ -45,8 +45,21 @@ var _watching: bool = false          ## 失败后是否处于"处置选择"状�
 var _fail_layer: int = -1
 
 var _state := FarmRunState.new()
-## 机型基础失败率（.tres 里的原值）；实际生效值 = 它 × _state.fail_rate_multiplier
-var _base_fail_rate: float = 0.06
+## G3：机型定义。此前 `data/prototype/printer_p1.tres` 虽然写得很完整却**从未被加载**过
+## （PrinterDef 是个死类），于是"这台机叫什么、多少钱一台、几个槽位"这些字段
+## 只存在于文件里，游戏读的是另一套散落的常量。
+##
+## ⚠ 这里只加"读了并且真的用上了"的那部分（display_name / id），
+## 不去把 slot_count / nozzle_life_h 强行接进玩法——那些属于切片期的机型系统。
+## 加载了却不影响任何行为的字段仍是隐性债，所以宁可选几个**看得见**的先用。
+var _printer: PrinterDef = null
+## 机型基础失败率（/小时）。**不在这里写数**：读 data/balance/balance_p1.json，
+## 与 Python 模拟器同源（GDD §13.2）。
+## 曾经这里写死 0.06，模拟器里写死 0.06，ProductionLine 构造参数默认值又是 0.06——
+## 三份副本，靠"改的时候记得都改"来维持一致。
+var _base_fail_rate: float:
+	get:
+		return Balance.printer_base_fail_rate()
 ## 调试用失败率倍率（`--fail-rate-mult=N`）。**只影响本次运行，不动平衡数值。**
 ##
 ## 为什么需要它：正式数值下标准档整单炒面率只有 16.5%，平均 6.1 单才炒一次，
@@ -144,6 +157,12 @@ func _ready() -> void:
 
 	_tiers = PrintSpeedTier.presets()
 
+	# G3：机型数据真的要读。以前这个 .tres 存在但 0 个加载点——
+	# 文件写得很完整，游戏却用另一套散落的常量，改 .tres 毫无效果。
+	_printer = load("res://data/prototype/printer_p1.tres") as PrinterDef
+	if _printer == null:
+		push_error("p1_demo: 无法加载 data/prototype/printer_p1.tres，机型展示名将缺失")
+
 	# 主产线必须进 _state.lines，否则它是"账外"的一条线：
 	# 面板读不到它、失效率改造同步不回 _state、买机器时编号还会从 1 重来。
 	# 之前只在这里漏了这一步，4 列面板第一版因此把它们全显示成"未购买"。
@@ -212,6 +231,9 @@ func _ready() -> void:
 	# 验收辅助：--verify-nozzle-isolation 确认失效率按产线隔离，且状态栏说的是选中那台
 	if OS.get_cmdline_user_args().has("--verify-nozzle-isolation"):
 		_verify_nozzle_isolation.call_deferred()
+	# 验收辅助：--verify-balance-parity 游戏/模拟器/文档三方读到的数值必须相等（G1）
+	if OS.get_cmdline_user_args().has("--verify-balance-parity"):
+		_verify_balance_parity.call_deferred()
 	# 验收辅助：--verify-repair-no-filament 没耗材时维修必须照样能修好
 	if OS.get_cmdline_user_args().has("--verify-repair-no-filament"):
 		_verify_repair_no_filament.call_deferred()
@@ -428,12 +450,14 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 		line.job = null
 		return
 
-	var layers := 180
-	var sec_per_layer := 60.0
+	# G1：层数与每层秒数**不再在这里写数**。原来是硬编码的层数字面量 +
+	# 硬编码的每层秒数字面量，再由下面 load 到的 .tres 覆盖——
+	# 于是"改 .tres 就算改了玩法"，而 .tres 有两份字段时谁赢没人说得清
+	# （.tres 里那两行仍是 180 / 60，改它现在也不会生效，由 --verify-balance-parity 报出）。
+	# 现在唯一出处是 data/balance/balance_p1.json，模拟器读同一份。
+	var layers := Balance.model_layers()
+	var sec_per_layer := Balance.model_seconds_per_layer()
 	var model := load("res://data/prototype/model_p1.tres")
-	if model != null:
-		layers = int(model.layers)
-		sec_per_layer = float(model.seconds_per_layer)
 
 	if line.order == null:
 		var all := OrderDef.presets()
@@ -712,7 +736,14 @@ func _selected_line_fail_mult() -> float:
 ## Detail 与 Status 两处都用它，避免一个写"打印机2"、另一个写"2号"——
 ## 同一个玩家概念应该是同一个词。
 func _line_prefix(line: ProductionLine) -> String:
-	return "" if line == null else "打印机%d   " % line.index
+	if line == null:
+		return ""
+	# G3：1 号机带上机型名（来自 printer_p1.tres 的 display_name）。
+	# 这样"机型数据被读进来了"在界面上**看得见**，也顺带回答了玩家
+	# "我这台是什么机器"。后台机也买同一型号，按型号区分没有意义，只标 1 号。
+	if line.index == 1 and _printer != null and not _printer.display_name.is_empty():
+		return "打印机1（%s）   " % _printer.display_name
+	return "打印机%d   " % line.index
 
 
 ## 刷新界面文字。分两层：
@@ -1993,3 +2024,217 @@ func _verify_select(which: int) -> void:
 
 	print("[select] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
+
+
+
+## 去掉注释后的源码（用于"有没有硬编码数值"这类扫描）。
+##
+## GDScript 用 `#`，.tres 用 `;`——所以按扩展名决定注释符，而不是两个都认。
+## 两个都认的话，`;` 会误伤 `PackedStringArray("fdm", "benchtop")` 之类的行吗？不会，
+## 但会让"为什么这行被截断了"变成一个需要查的事。原则：工具越简单越好排查。
+##
+## 不处理字符串内部的注释符——本项目的平衡数值不可能出现在字符串里，
+## 为它写词法器不值当；真出现了会以**误报**的形式暴露，不会静默漏过。
+static func _strip_comments(text: String, marker: String = "#") -> String:
+	var out := PackedStringArray()
+	for line in text.split("\n"):
+		var at := line.find(marker)
+		out.append(line if at < 0 else line.substr(0, at))
+	return "\n".join(out)
+
+
+## --verify-balance-parity：数值必须只有一个来源（G1 门禁）。
+##
+## 三层检查，缺一不可：
+##   ① 文件 vs 本局启动时实际加载的值（`_tiers` / 本局 1 号线快照）
+##      —— 抓"文件改了但代码没读"或"代码还写着旧副本"
+##   ② 各读取方（Balance / FarmRunState / PrinterDef / add_line）与文件一致
+##      —— 抓"有人绕过 Balance 自己抄了一份"
+##   ③ 模拟器源码里没有任何数值字面量，且显式读同一个文件
+##      —— 抓"Python 那份副本又长回来了"（这才是历史上真正出问题的地方）
+##
+## == 这条门禁自己也要被验过 ==
+## 它不是"跑起来绿了就行"：把 JSON 里过载档改成 2.2/4.0 后，
+## ①② 必须报红；把模拟器改回手抄 TIERS 后，③ 必须报红。
+## 两种篡改都实测过（见 CHANGELOG）。只会报 OK 的门禁比没有门禁更危险。
+func _verify_balance_parity() -> void:
+	var bad := 0
+	print("[parity] 真源 = res://data/balance/balance_p1.json")
+
+	Balance.reload()
+	# 必须在这里重新取一次。`_tiers` 是 _ready() 时的快照，
+	# 而"文件被改了"正是本门禁要抓的情况之一——用快照比快照会互相抵消。
+	var tiers := PrintSpeedTier.presets()
+	if not Balance.is_loaded_from_file():
+		bad += 1
+		print("[parity] ✗ Balance 未从文件读取（正在用内置兜底）")
+	else:
+		print("[parity] ✓ Balance 已从文件读取")
+
+	var raw: Variant = JSON.parse_string(
+			FileAccess.get_file_as_string(Balance.PATH))
+	if not (raw is Dictionary):
+		print("[parity] ✗ balance_p1.json 不是合法 JSON 对象")
+		get_tree().quit()
+		return
+	var bal: Dictionary = raw
+
+	# ① 三档：真源文件 vs 游戏**现在**读出来的值
+	#
+	# 比的是"当前读盘结果"，不是 `_tiers`（_ready 时的快照）。
+	# 用快照会让"文件被改了"这件事被两边同时抵消掉——
+	# 第一版就是这么写的，篡改 JSON 后照样报 OK。
+	var json_tiers: Array = bal.get("speed_tiers", [])
+	if tiers.size() != json_tiers.size():
+		bad += 1
+		print("[parity] ✗ 档位数量：文件 %d vs 读得 %d" % [json_tiers.size(), tiers.size()])
+	for i in mini(tiers.size(), json_tiers.size()):
+		var jt: Dictionary = json_tiers[i]
+		var tier_ok := String(tiers[i].id) == String(jt.get("id", "")) \
+				and is_equal_approx(tiers[i].speed_multiplier, float(jt.get("speed", -1.0))) \
+				and is_equal_approx(tiers[i].failure_multiplier, float(jt.get("failure", -1.0))) \
+				and is_equal_approx(tiers[i].wear_multiplier, float(jt.get("wear", -1.0)))
+		if tier_ok:
+			print("[parity] ✓ 档位 %-9s speed=%.2f failure=%.2f wear=%.2f（与本局一致）"
+					% [tiers[i].id, tiers[i].speed_multiplier,
+					   tiers[i].failure_multiplier, tiers[i].wear_multiplier])
+		else:
+			bad += 1
+			print("[parity] ✗ 档位 %s 不一致：文件(%.2f/%.2f/%.2f) vs 本局(%.2f/%.2f/%.2f)" % [
+				tiers[i].id,
+				float(jt.get("speed", -1)), float(jt.get("failure", -1)), float(jt.get("wear", -1)),
+				tiers[i].speed_multiplier, tiers[i].failure_multiplier, tiers[i].wear_multiplier])
+
+	# ①b 游戏源码里不许再有平衡数值的副本。
+	#
+	# 这一条才是 G1 真正要防的东西。①② 比的是"文件 vs 读得"，
+	# 只要两边都走同一个读取函数，它们**永远相等**——哪怕代码里
+	# 还躺着 `= 0.06`、`180`、`60.0` 这些副本，也照样报 OK。
+	#
+	# 清单在 tools/docs_check/balance_literals.txt，**不在本文件里**：
+	# 放在本文件里会自指（扫到自己写的探针），每跑一次都报假红。
+	var list_path := "res://tools/docs_check/balance_literals.txt"
+	if not FileAccess.file_exists(list_path):
+		bad += 1
+		print("[parity] ✗ 找不到字面量清单 %s" % list_path)
+	else:
+		var entries := 0
+		var offenders := 0
+		for line in FileAccess.get_file_as_string(list_path).split("\n"):
+			var row := line.strip_edges()
+			if row.is_empty() or row.begins_with("#"):
+				continue
+			var parts := row.split("\t")
+			if parts.size() < 2:
+				bad += 1
+				print("[parity] ✗ 清单行格式错误（需要 路径<TAB>片段）：%s" % row)
+				continue
+			var rel := parts[0].strip_edges()
+			var needle := parts[1].strip_edges()
+			var full := "res://" + rel
+			if not FileAccess.file_exists(full):
+				bad += 1
+				print("[parity] ✗ 清单指向的文件不存在：%s" % rel)
+				continue
+			entries += 1
+			var raw_src := FileAccess.get_file_as_string(full)
+			var code := _strip_comments(raw_src, ";" if full.ends_with(".tres") else "#")
+			if code.contains(needle):
+				offenders += 1
+				bad += 1
+				print("[parity] ✗ %s 里仍有数值副本：%s" % [rel, needle])
+		if offenders == 0:
+			print("[parity] ✓ 已扫 %d 条禁用字面量，全部干净" % entries)
+
+	# ② 机型基础失败率：文件 → 各读取方
+	#
+	# 注意这些读取方都是**调用时才取值**（属性投影 / static func），
+	# 所以它们拿到的是 reload 之后的新值。而 1 号线是在 _ready 里建的，
+	# 它的 base_fail_rate 是**启动时**的快照——两者必须都比，缺一不可。
+	var j_rate := float((bal.get("printer", {}) as Dictionary).get("base_fail_rate", -1.0))
+	var printer := load("res://data/prototype/printer_p1.tres") as PrinterDef
+	var consumers := {
+		"Balance": Balance.printer_base_fail_rate(),
+		"FarmRunState.base_fail_rate": FarmRunState.base_fail_rate(),
+		"p1_demo._base_fail_rate": _base_fail_rate,
+	}
+	if printer != null:
+		consumers["PrinterDef.base_fail_rate"] = printer.base_fail_rate
+	# 本局 1 号线（启动时的快照，不是 reload 后的）
+	if not _state.lines.is_empty():
+		consumers["本局 1 号线（启动时快照）"] = _state.lines[0].base_fail_rate
+	# 真建一条线，走 add_line() 的默认参数路径——那才是"买机器时新机拿到多少失败率"。
+	# 若这里直接传值进 ProductionLine.new()，等于自己证明自己，什么都没验证。
+	var fresh := FarmRunState.new()
+	fresh.init_first_line(Balance.printer_base_fail_rate(), PrintSpeedTier.by_id(&"standard"))
+	var bought := fresh.add_line(PrintSpeedTier.by_id(&"standard"))
+	consumers["add_line() 新机"] = bought.base_fail_rate
+	for label in consumers:
+		var v := float(consumers[label])
+		if is_equal_approx(v, j_rate):
+			print("[parity] ✓ %s = %.4f" % [label, v])
+		else:
+			bad += 1
+			print("[parity] ✗ %s = %.4f，真源 %.4f" % [label, v, j_rate])
+
+	# ③ 打印物：层数与每层秒数
+	var j_layers := int((bal.get("model", {}) as Dictionary).get("layers", -1))
+	var j_spl := float((bal.get("model", {}) as Dictionary).get("seconds_per_layer", -1.0))
+	var model := load("res://data/prototype/model_p1.tres") as ModelDef
+	if Balance.model_layers() == j_layers and is_equal_approx(Balance.model_seconds_per_layer(), j_spl):
+		print("[parity] ✓ 打印物 %d 层 × %.1f 秒 = 整单 %.2f 小时"
+				% [j_layers, j_spl, Balance.standard_job_hours()])
+	else:
+		bad += 1
+		print("[parity] ✗ 打印物不一致：JSON %d×%.1f vs Balance %d×%.1f" % [
+			j_layers, j_spl, Balance.model_layers(), Balance.model_seconds_per_layer()])
+
+	# ④ .tres 里的演出字段允许存在，但如果它俩跟真源不一样，
+	# 说明有人改了 .tres 以为能改玩法——现在不会生效，必须报出来。
+	if model != null:
+		if model.layers == j_layers and is_equal_approx(model.seconds_per_layer, j_spl):
+			print("[parity] ✓ model_p1.tres 与真源一致（注意：玩法只读真源，不读这里）")
+		else:
+			bad += 1
+			print("[parity] ✗ model_p1.tres(%d层/%.1fs) 与真源(%d层/%.1fs) 不一致——"
+					% [model.layers, model.seconds_per_layer, j_layers, j_spl]
+					+ "改 .tres 已不生效，请改 balance_p1.json")
+
+	# ⑤ 判据阈值也要在真源里，不能只活在模拟器
+	var tg: Dictionary = bal.get("targets", {})
+	for key in ["standard_completion", "min_overdrive_completion",
+			"overdrive_ratio_min", "overdrive_ratio_max"]:
+		if tg.has(key):
+			print("[parity] ✓ 判据 %-26s = %s" % [key, tg[key]])
+		else:
+			bad += 1
+			print("[parity] ✗ 判据 %s 缺失" % key)
+
+	# ③ 模拟器源码里不许再有数值副本，且必须显式读同一个文件
+	#
+	# 这一条才是历史上的痛点：模拟器有自己的 TIERS / Model 字面量，
+	# 它是 CI 里判"GDD §10.1 是否 PASS"的那一方。
+	# 它抄错了旧数字，门禁会对着旧平衡喊 PASS——比游戏跑歪更危险，因为**没人会去看**。
+	var sim_path := "res://tools/balance_sim/p1_tier_sim.py"
+	if not FileAccess.file_exists(sim_path):
+		bad += 1
+		print("[parity] ✗ 找不到模拟器 %s" % sim_path)
+	else:
+		var sim := FileAccess.get_file_as_string(sim_path)
+		if not sim.contains("balance_p1.json"):
+			bad += 1
+			print("[parity] ✗ 模拟器没有引用 balance_p1.json（可能又自带了一份副本）")
+		else:
+			print("[parity] ✓ 模拟器读同一个真源文件")
+		# 旧形态：Tier("overdrive", "过载", 1.8, 3.5, 1.6)
+		for t in tiers:
+			var literal := "Tier(\"%s\", \"%s\", " % [t.id, t.display_name]
+			if sim.contains(literal):
+				bad += 1
+				print("[parity] ✗ 模拟器里又出现了档位 %s 的数值字面量" % t.id)
+			else:
+				print("[parity] ✓ 模拟器无档位 %s 字面量" % t.id)
+
+	print("[parity] 结论 = %s（不一致 %d 处）" % ["OK" if bad == 0 else "FAIL", bad])
+	get_tree().quit(0 if bad == 0 else 1)
+

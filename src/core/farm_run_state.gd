@@ -15,6 +15,12 @@ const STARTING_MONEY := 500
 ## 开局送几卷耗材，够打几单但不至于让人忘记补料
 const STARTING_FILAMENT := 3
 
+## 机型基础失败率。**已不再硬编码**：唯一出处是 data/balance/balance_p1.json
+## （GDD §13.2）。曾经 ui/p1_demo.gd 里写一份 0.06、这里参数默认值再写一份 0.06，
+## 改平衡时不可能同时改对——而漏改的那一处会静默地让"83.5% 判据"失真。
+static func base_fail_rate() -> float:
+	return Balance.printer_base_fail_rate()
+
 var money: int = STARTING_MONEY
 ## P6：耗材库存（卷）。每完成一单消耗 1 卷。
 var filament_rolls: int = STARTING_FILAMENT
@@ -90,8 +96,12 @@ func init_first_line(base_fail: float, tier: PrintSpeedTier) -> void:
 
 
 ## P6：增加一条产线（买机器时调用）
-func add_line(tier: PrintSpeedTier, base_fail: float = 0.06) -> ProductionLine:
-	var line := ProductionLine.new(lines.size() + 1, base_fail, tier)
+##
+## `base_fail` 默认取单一真源，而不是再写一个 0.06 字面量。
+## 显式传参仍然保留：测试要造"两台机失效率不同"的场景。
+func add_line(tier: PrintSpeedTier, base_fail: float = -1.0) -> ProductionLine:
+	var line := ProductionLine.new(lines.size() + 1,
+			base_fail_rate() if base_fail < 0.0 else base_fail, tier)
 	lines.append(line)
 	return line
 

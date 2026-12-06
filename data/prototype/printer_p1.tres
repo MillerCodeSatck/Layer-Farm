@@ -7,7 +7,6 @@ script = ExtResource("1_printer")
 id = &"p1_benchtop"
 display_name = "入门机 · 一号"
 base_speed = 1.0
-base_fail_rate = 0.06
 nozzle_cost = 40
 nozzle_life_h = 320.0
 slot_count = 2

@@ -50,7 +50,8 @@ func _run_all() -> void:
 	_test_tier_fallback()
 	_test_tier_identity_trap()
 	_test_data_resources()
-	_test_sim_matches_impl()
+	_test_balance_single_source()
+	_test_sim_reads_same_source()
 	_test_success_rate_definition()
 	_test_throughput_definition()
 	print("[test] 进入逐帧回归测试 ...")
@@ -206,6 +207,18 @@ func _test_data_resources() -> void:
 	if printer != null:
 		_check(printer.base_fail_rate > 0.0, "机型基础失败率应 > 0")
 		_eq(printer.slot_count, 2, "机型槽位应为 2")
+		# G3：base_fail_rate 已改为属性投影，必须来自单一真源。
+		# 若有人在 .tres 里又写回 base_fail_rate = 0.xxx，这里不会报错
+		# （属性没有自己的存储，写了也不生效）——所以下面还要查文本。
+		_check(is_equal_approx(printer.base_fail_rate, Balance.printer_base_fail_rate()),
+			"PrinterDef.base_fail_rate 必须等于单一真源的值")
+		_check(not printer.display_name.is_empty(), "机型必须有展示名（G3 要求它真的被用上）")
+
+	# .tres 里不许再出现 base_fail_rate 字面量：它已不可编辑，
+	# 留着只会让改它的人以为改到了东西（改了不生效，是最坏的一种"没坏"）。
+	var tres := FileAccess.get_file_as_string("res://data/prototype/printer_p1.tres")
+	_check(not tres.contains("base_fail_rate"),
+		"printer_p1.tres 不应再写 base_fail_rate（真源在 balance_p1.json）")
 
 	var model: ModelDef = load("res://data/prototype/model_p1.tres")
 	_check(model != null, "model_p1.tres 应能加载")
@@ -221,35 +234,91 @@ func _test_data_resources() -> void:
 		_check(monotonic, "轮廓曲线必须单调不增（避免中间状态像球）")
 
 
-## 防止 Python 模拟器与游戏实现脱节：
-## 模拟器 tools/balance_sim/p1_tier_sim.py 里有一份档位数值副本，
-## 它决定了 CI 中"GDD §10.1 判据"的结论。这里校验两边一致。
-func _test_sim_matches_impl() -> void:
+## 平衡数值只能有一个来源（GDD §13.2）。
+##
+## == 这条测试取代了什么 ==
+## 原来有一条 `_test_sim_matches_impl()`：它去 Python 源码里 find `Tier("standard"`，
+## 再按逗号切开比数值。那测试是**文本比对**，不是数值比对：
+##   · 把 1.8 写成 1.80 就找不到了（报"缺少档位"而不是"数值不一致"）
+##   · 加一行注释、改个引号风格，也会误报
+##   · 最要命的是：它只证明"两份副本长得一样"，不证明"只有一份副本"
+## 现在两边都读 data/balance/balance_p1.json，所以真正该断言的是：
+##   **JSON 里确实有这些数值，且代码读出来的与 JSON 逐位相等。**
+func _test_balance_single_source() -> void:
+	var path := "res://data/balance/balance_p1.json"
+	if not FileAccess.file_exists(path):
+		_check(false, "找不到平衡数值单一真源 %s" % path)
+		return
+	var raw: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
+	_check(raw is Dictionary, "balance_p1.json 应是合法 JSON 对象")
+	if not (raw is Dictionary):
+		return
+	var bal: Dictionary = raw
+	_check(bal.has("speed_tiers"), "balance_p1.json 应含 speed_tiers")
+	_check(bal.has("printer") and (bal["printer"] as Dictionary).has("base_fail_rate"),
+		"balance_p1.json 应含 printer.base_fail_rate")
+	_check(bal.has("model") and (bal["model"] as Dictionary).has("layers"),
+		"balance_p1.json 应含 model.layers")
+
+	# Balance 必须真的读到了文件，而不是退回兜底值。
+	# 否则下面"读出来 == JSON"会变成"兜底 == JSON"的巧合通过。
+	Balance.reload()
+	_check(Balance.is_loaded_from_file(), "Balance 应成功从文件读取（而非内置兜底）")
+
+	# 游戏侧读出来的三档，必须与 JSON 里写的一字不差
+	var json_tiers: Array = bal.get("speed_tiers", [])
+	var tiers := PrintSpeedTier.presets()
+	_eq(tiers.size(), json_tiers.size(), "档位数量应与 JSON 一致")
+	for i in mini(tiers.size(), json_tiers.size()):
+		var jt: Dictionary = json_tiers[i]
+		_eq(String(tiers[i].id), String(jt.get("id", "")), "第 %d 档 id 应一致" % i)
+		_check(is_equal_approx(tiers[i].speed_multiplier, float(jt.get("speed", -1.0))),
+			"档位 %s 速度应与 JSON 一致（JSON %s，读得 %s）"
+			% [tiers[i].id, jt.get("speed"), tiers[i].speed_multiplier])
+		_check(is_equal_approx(tiers[i].failure_multiplier, float(jt.get("failure", -1.0))),
+			"档位 %s 失败倍率应与 JSON 一致" % tiers[i].id)
+
+	# 机型 / 打印物的关键数值同源
+	_check(is_equal_approx(FarmRunState.base_fail_rate(),
+			float((bal["printer"] as Dictionary)["base_fail_rate"])),
+		"机型基础失败率应读自 JSON")
+	_eq(Balance.model_layers(), int((bal["model"] as Dictionary)["layers"]),
+		"打印物层数应读自 JSON")
+	_check(is_equal_approx(Balance.model_seconds_per_layer(),
+			float((bal["model"] as Dictionary)["seconds_per_layer"])),
+		"每层游戏秒数应读自 JSON")
+
+
+## 模拟器必须与游戏读同一份数值。
+##
+## == 为什么在 GDScript 里比"模拟器" ==
+## 引擎里跑不了 Python，所以这里验证的是**可验证的那一半**：
+## 模拟器源码里不再有任何档位数值字面量，且明确指向同一个 JSON 文件。
+## 另一半（Python 真的按 JSON 算）由 `python tools/balance_sim/p1_tier_sim.py`
+## 自己保证——它缺文件直接 SystemExit，没有兜底可退。
+##
+## 这条替代了旧的 `_test_sim_matches_impl()`（扫描 `Tier("standard"` 文本）。
+func _test_sim_reads_same_source() -> void:
 	var path := "res://tools/balance_sim/p1_tier_sim.py"
 	if not FileAccess.file_exists(path):
 		_check(false, "找不到平衡模拟器 %s" % path)
 		return
 	var text := FileAccess.get_file_as_string(path)
-	var tiers := PrintSpeedTier.presets()
-	for t in tiers:
-		# 在模拟器源码中查找 "Tier(\"<id>\", \"<名>\", speed, fail, wear)"
-		var needle := "Tier(\"%s\"" % String(t.id)
-		var idx := text.find(needle)
-		_check(idx >= 0, "模拟器缺少档位 %s" % t.id)
-		if idx < 0:
-			continue
-		var line_end := text.find(")", idx)
-		var line := text.substr(idx, line_end - idx)
-		var nums := line.split(",")
-		_check(nums.size() >= 5, "模拟器档位 %s 字段不足" % t.id)
-		if nums.size() < 5:
-			continue
-		var sim_speed := float(nums[2].strip_edges())
-		var sim_fail := float(nums[3].strip_edges())
-		_check(is_equal_approx(sim_speed, t.speed_multiplier),
-				"档位 %s 速度不一致：模拟器 %s vs 实现 %s" % [t.id, sim_speed, t.speed_multiplier])
-		_check(is_equal_approx(sim_fail, t.failure_multiplier),
-				"档位 %s 失败倍率不一致：模拟器 %s vs 实现 %s" % [t.id, sim_fail, t.failure_multiplier])
+
+	_check(text.contains("balance_p1.json"),
+		"模拟器必须显式读取 data/balance/balance_p1.json")
+	_check(text.contains("load_balance"),
+		"模拟器应通过 load_balance() 读数值，而不是自带副本")
+
+	# 档位数值字面量一个都不许留在模拟器源码里。
+	# 检查的是"Tier(" 后面紧跟数字字面量的写法（旧版的形态）。
+	for t in PrintSpeedTier.presets():
+		_check(not text.contains("Tier(\"%s\", \"%s\", " % [t.id, t.display_name]),
+			"模拟器里不应再有档位 %s 的数值字面量（应读 JSON）" % t.id)
+
+	# 机型 / 打印物的数值也同样不许写死在模拟器里
+	_check(not text.contains("fail_rate_per_hour: float = 0.06"),
+		"模拟器的 Model 不应把基础失败率写成默认字面量")
 
 
 ## 钉住"单次成功率"的定义：标准档必须是 83.5%（GDD 采纳的均衡值）。

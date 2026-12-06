@@ -30,6 +30,12 @@
     python tools/balance_sim/p1_tier_sim.py
     python tools/balance_sim/p1_tier_sim.py --runs 50000 --json
 
+== 数值从哪来（GDD §13.2）==
+    档位 / 机型失败率 / 层数与每层秒数 / 三条判据阈值，
+    全部来自 data/balance/balance_p1.json——与游戏侧同源。
+    本文件里不再保留任何数值字面量；改平衡只改那个 JSON，
+    然后跑一次本脚本确认判据仍 PASS。
+
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 from __future__ import annotations
@@ -37,9 +43,31 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import pathlib
 import random
 import statistics
 from dataclasses import dataclass, asdict
+
+# 仓库根（本文件在 tools/balance_sim/ 下）
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BALANCE_PATH = ROOT / "data" / "balance" / "balance_p1.json"
+
+
+def load_balance(path: pathlib.Path = BALANCE_PATH) -> dict:
+    """读平衡数值的单一真源。**缺文件直接失败，不提供兜底。**
+
+    与游戏侧（src/core/balance.gd）的策略刻意相反：
+    游戏宁可退回旧数值也要能启动，模拟器则是门禁——它如果悄悄用上兜底值，
+    CI 会对着一个没人维护的数字喊 PASS，那比报错危险得多。
+    """
+    if not path.exists():
+        raise SystemExit(
+            f"[balance] 找不到 {path}\n"
+            f"          平衡数值必须来自单一真源（GDD §13.2），模拟器不允许自带一份。")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+_BALANCE = load_balance()
 
 
 @dataclass(frozen=True)
@@ -51,31 +79,38 @@ class Tier:
     wear: float           # 磨损倍率（P1 不参与计算，留作 P3 经济层）
 
 
-# 必须与 src/core/print_speed_tier.gd 的 presets() 保持一致（有单测钉住）。
+# 数值来自 data/balance/balance_p1.json（游戏侧 src/core/print_speed_tier.gd 读同一份）。
+# 这里**不再保留任何字面量**：曾经是一份手抄副本 + 一条扫描源码文本的单测，
+# 那是约定不是机制（改数值格式就能绕过）。现在两边同源。
 TIERS = [
-    Tier("standard", "标准", 1.0, 1.0, 1.0),
-    # 过载：提速换风险。原 7.5× 是把"产出比凑进 1.08—1.20"硬解出来的，
-    # 代价是完成率只剩 46.9%（一半以上炒面），实机试玩判定不可接受。
-    # 现按"完成率 >= 70%"重新取：1.8× 速度 / 3.5× 失败 -> 完成率 70.4%。
-    Tier("overdrive", "过载", 1.8, 3.5, 1.6),
-    Tier("silent", "静默", 0.8, 0.6, 0.5),
+    Tier(t["id"], t["display_name"], float(t["speed"]), float(t["failure"]), float(t["wear"]))
+    for t in _BALANCE["speed_tiers"]
 ]
 
 
 @dataclass(frozen=True)
 class Model:
-    layers: int = 180
-    seconds_per_layer: float = 60.0      # 标准档每层游戏秒（整单 3 小时量级）
-    fail_rate_per_hour: float = 0.06     # 机型每小时基础失败率（= 标准档 83.5%）
-    recovery_seconds: float = 900.0      # 失败后的恢复空窗（维修 + 重新装料）
+    layers: int
+    seconds_per_layer: float             # 标准档每层游戏秒（整单 3 小时量级）
+    fail_rate_per_hour: float            # 机型每小时基础失败率（= 标准档 83.5%）
+    recovery_seconds: float              # 失败后的恢复空窗（维修 + 重新装料）
+
+    @staticmethod
+    def from_balance(d: dict) -> "Model":
+        return Model(
+            layers=int(d["model"]["layers"]),
+            seconds_per_layer=float(d["model"]["seconds_per_layer"]),
+            fail_rate_per_hour=float(d["printer"]["base_fail_rate"]),
+            recovery_seconds=float(d["recovery_seconds"]),
+        )
 
 
-# GDD §10.1 判据。产出比上限从 1.20 放宽到 1.60：
+# GDD §10.1 判据，同样来自 JSON。产出比上限从 1.20 放宽到 1.60：
 # 旧的 1.08—1.20 在数学上要求过载"基本必败"，与"玩家愿意按"直接冲突。
-TARGET_STD_COMPLETE = 0.835
-MIN_OVERDRIVE_COMPLETE = 0.68
-OVERDRIVE_RATIO_MIN = 1.08
-OVERDRIVE_RATIO_MAX = 1.60
+TARGET_STD_COMPLETE = float(_BALANCE["targets"]["standard_completion"])
+MIN_OVERDRIVE_COMPLETE = float(_BALANCE["targets"]["min_overdrive_completion"])
+OVERDRIVE_RATIO_MIN = float(_BALANCE["targets"]["overdrive_ratio_min"])
+OVERDRIVE_RATIO_MAX = float(_BALANCE["targets"]["overdrive_ratio_max"])
 
 
 def simulate_once(model: Model, tier: Tier, rng: random.Random) -> dict:
@@ -138,12 +173,13 @@ def solve_base_fail_rate(target_complete: float, hours: float) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prototype P1: compare speed tiers")
+    defaults = Model.from_balance(_BALANCE)
     ap.add_argument("--runs", type=int, default=20000)
-    ap.add_argument("--layers", type=int, default=Model.layers)
-    ap.add_argument("--spl", type=float, default=Model.seconds_per_layer,
+    ap.add_argument("--layers", type=int, default=defaults.layers)
+    ap.add_argument("--spl", type=float, default=defaults.seconds_per_layer,
                     help="每层游戏秒数；60 表示整单 3 小时量级")
-    ap.add_argument("--fail-rate", type=float, default=Model.fail_rate_per_hour)
-    ap.add_argument("--recovery", type=float, default=Model.recovery_seconds,
+    ap.add_argument("--fail-rate", type=float, default=defaults.fail_rate_per_hour)
+    ap.add_argument("--recovery", type=float, default=defaults.recovery_seconds,
                     help="失败后的恢复空窗（秒）")
     ap.add_argument("--json", action="store_true", help="output raw JSON")
     args = ap.parse_args()

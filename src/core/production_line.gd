@@ -16,7 +16,11 @@ extends RefCounted
 ## 产线序号（从 1 开始，用于展示）
 var index: int = 1
 ## 这台机的基础失效率（来自机型数据，/小时）
-var base_fail_rate: float = 0.06
+##
+## 默认值曾经是字面量 0.06，而"真实生效值"由 `FarmRunState.init_first_line()`
+## 传入——两者默默各自成立，改一处忘一处不会有任何东西报错。
+## 现在默认值也取单一真源（GDD §13.2），只剩一个数字需要维护。
+var base_fail_rate: float = Balance.printer_base_fail_rate()
 ## 这台机累积的失效率修正（换喷嘴 / 硬化喷嘴会改）
 var fail_rate_multiplier: float = 1.0
 ## 当前正在打的订单；null 表示空闲

@@ -1,0 +1,22 @@
+# 平衡数值"不许出现"的字面量清单（G1 门禁 --verify-balance-parity 读取）
+#
+# 格式：  <相对仓库根的路径>\t<禁止出现的代码片段>
+# 以 # 开头的行是注释。匹配前会先剥掉源码里的注释，所以这里写的是"代码形态"。
+#
+# == 为什么单独放一个文件 ==
+# 这些片段如果写在 p1_demo.gd 里，门禁扫 p1_demo.gd 时就会扫到自己（自指），
+# 每跑一次都报假红。放进数据文件后，探针与目标彻底分离。
+#
+# == 加新条目之前先想清楚 ==
+# 每加一条，就多一处"改了它游戏却不会变"的地方。只登记真正属于**平衡**的数值；
+# 演出参数（如 REAL_SECONDS_TO_GAME_SECONDS）不属于平衡，不要登记。
+
+src/ui/p1_demo.gd	_base_fail_rate: float = 0.06
+src/ui/p1_demo.gd	var layers := 180
+src/ui/p1_demo.gd	var sec_per_layer := 60.0
+src/core/production_line.gd	base_fail_rate: float = 0.06
+src/core/farm_run_state.gd	base_fail: float = 0.06
+src/core/printer_def.gd	@export var base_fail_rate
+src/core/print_speed_tier.gd	PrintSpeedTier.new(&"overdrive", "过载", 1.8
+src/core/print_speed_tier.gd	PrintSpeedTier.new(&"silent", "静默", 0.8
+data/prototype/printer_p1.tres	base_fail_rate =
