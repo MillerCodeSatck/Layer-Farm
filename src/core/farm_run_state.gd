@@ -239,3 +239,87 @@ func reset() -> void:
 	orders_late = 0
 	orders_breached = 0
 	action_counts.clear()
+
+
+# --- 存档（G2，GDD §13.3）-----------------------------------------------------
+#
+# 这里只负责"把一局的状态摊平成 Dictionary 再收回来"，**不碰文件、不碰路径**。
+# 落盘在 SaveGame 里。分开的理由和 Balance/模拟器一样：数据形状要能被单测
+# 逐字段断言，而文件操作要能被门禁注入坏数据。
+#
+# ⚠ 只存 `layer_progress` 与 `elapsed_game_seconds`，**不存 RNG 内部状态**。
+# 这是口径 C 下的刻意选择（GDD §13.3.2），不是漏了：
+# RNG 只影响"重进之后"的失败判定，不影响任何已发生的进度。
+# 存 RNG 是为了让"重放"逐位一致，原型不需要重放。
+# 如果哪天有人为了"重现 bug"想加它，请先读 GDD §13.3.1 第 1 条。
+
+## 存档格式版本。**改动字段语义时必须 +1**（不是加字段就必须 +1：
+## 加字段且给了默认值属于兼容改动；改语义、改单位、改含义必须升版本）。
+const SAVE_VERSION := 1
+
+## 全局字段 + 统计字段。产线列表由 `lines_to_array` 单独处理。
+func to_dict() -> Dictionary:
+	return {
+		"money": money,
+		"filament_rolls": filament_rolls,
+		"jobs_completed": jobs_completed,
+		"jobs_failed": jobs_failed,
+		"total_spent": total_spent,
+		"total_earned": total_earned,
+		"orders_delivered": orders_delivered,
+		"orders_on_time": orders_on_time,
+		"orders_late": orders_late,
+		"orders_breached": orders_breached,
+		# Dictionary 必须转成可序列化的普通类型：StringName 键在 JSON 里会变成
+		# 字符串，回读时用 `int()` 转回枚举值，这里统一存成 "3" 这样的字符串键。
+		"purchase_counts": _counts_to_dict(purchase_counts),
+		"action_counts": _counts_to_dict(action_counts),
+	}
+
+
+## 从存档恢复。**缺字段用默认值，绝不整体失败**（GDD §13.3.2 的写入门禁）。
+##
+## == 为什么每条都包一层 int()/float() ==
+## JSON 里所有数字都会变成 float。money 读回来是 500.0，直接赋给 int 字段
+## 在 GDScript 里会**静默截断**（500.0 → 500 看起来没事），
+## 但 `st.money == 500` 这种字面量比较在 float 下可能因为 499.99999 而失败。
+## 显式转换把"JSON 没有整型"这件事收在一个地方。
+func from_dict(d: Dictionary) -> void:
+	money = int(d.get("money", STARTING_MONEY))
+	filament_rolls = int(d.get("filament_rolls", STARTING_FILAMENT))
+	jobs_completed = int(d.get("jobs_completed", 0))
+	jobs_failed = int(d.get("jobs_failed", 0))
+	total_spent = int(d.get("total_spent", 0))
+	total_earned = int(d.get("total_earned", 0))
+	orders_delivered = int(d.get("orders_delivered", 0))
+	orders_on_time = int(d.get("orders_on_time", 0))
+	orders_late = int(d.get("orders_late", 0))
+	orders_breached = int(d.get("orders_breached", 0))
+	purchase_counts = _counts_from_dict(d.get("purchase_counts", {}))
+	action_counts = _counts_from_dict(d.get("action_counts", {}))
+	# lines 由调用方（SaveGame）恢复后再 append 进来；这里清空避免叠加。
+	lines.clear()
+
+
+## 统计字典的键可能是 StringName / int，统一转成字符串再存。
+static func _counts_to_dict(src: Dictionary) -> Dictionary:
+	var out: Dictionary = {}
+	for k in src:
+		out[str(k)] = int(src[k])
+	return out
+
+
+## 读回时恢复成"整数键"——action_counts 的键是枚举值。
+## 判断依据：字符串能不能解析成整数。解析不了就保留字符串（如商品 id）。
+static func _counts_from_dict(src: Variant) -> Dictionary:
+	var out: Dictionary = {}
+	if not (src is Dictionary):
+		return out
+	var d: Dictionary = src
+	for k in d:
+		var key: Variant = k
+		var s := str(k)
+		if s.is_valid_int():
+			key = s.to_int()
+		out[key] = int(d[k])
+	return out

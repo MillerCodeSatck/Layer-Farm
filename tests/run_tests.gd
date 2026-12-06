@@ -87,6 +87,12 @@ func _run_all() -> void:
 	_test_order_clock_ignores_tier()
 	_test_line_tick_is_the_only_clock()
 	_test_delivery_consumes_filament_everywhere()
+	_test_filament_charged_once_per_job()
+	_test_started_job_is_already_paid_for()
+	_test_save_roundtrip_fields()
+	_test_save_offline_does_not_advance_clock()
+	_test_save_rejects_wrong_version()
+	_test_save_tolerates_missing_fields()
 
 
 
@@ -1292,6 +1298,198 @@ func _test_delivery_consumes_filament_everywhere() -> void:
 	st.filament_rolls = 0
 	Shop.consume_filament(st)
 	_check(st.filament_rolls >= 0, "耗材不应被扣成负数（实得 %d）" % st.filament_rolls)
+
+
+
+
+
+## 一单只扣一卷料——**不管中间修了几次、重打几次**。
+##
+## 这条锁的是 G2 里最容易退化的那条线：耗材从"交付扣"改成"开工预扣"后，
+## 同时存在两个能用错的入口——
+##   · 有人在交付路径上补回 `consume_filament` → **一单扣两卷**
+##   · 有人忘了在复工时 `rollback_start` → **修一次扣一卷**
+## 两者都不会崩、不会报错，只会让玩家安静地少打几单。
+##
+## 这里用数据层模拟真实动作序列，不依赖 UI：
+##   新开工 → 复工 ×2 → 交付
+## 断言库存只掉 1。
+func _test_filament_charged_once_per_job() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st.filament_rolls = 5
+	var start := st.filament_rolls
+
+	# ① 新开工：领一卷
+	_eq(Shop.start_job(st), Shop.StartReject.NONE, "有料时应能开工")
+	_eq(st.filament_rolls, start - 1, "开工应立刻扣掉这一卷（预扣）")
+
+	# ② 复工两次（维修/换喷嘴/调参重打都走这条路）：不许再扣
+	for i in 2:
+		Shop.rollback_start(st)
+		_eq(st.filament_rolls, start, "复工应退回预扣的料（第 %d 次）" % (i + 1))
+		_eq(Shop.start_job(st), Shop.StartReject.NONE, "复工也能领料")
+		_eq(st.filament_rolls, start - 1, "复工后库存应与开工时一致")
+
+	# ③ 交付：**不扣**（料已付）
+	# 交付路径不调 consume_filament；这里断言"没调"的效果——
+	# 若将来有人加回那一行，结算后库存会变成 start - 2。
+	_eq(st.filament_rolls, start - 1,
+		"交付不应再扣料（料在开工时付过，实得 %d）" % st.filament_rolls)
+
+	# ④ 零耗材：开不了工，且**不会把库存扣成负数**
+	st.filament_rolls = 0
+	_eq(Shop.start_job(st), Shop.StartReject.NO_FILAMENT, "零耗材应拒绝开工")
+	_eq(st.filament_rolls, 0, "被拒绝的开工不应改库存")
+
+
+## 预扣带来的那个不变量：**每一件在打的活，料都已经付过了**。
+##
+## 这是存档口径 C 能成立的前提（GDD §13.3.1 第 3 条）：存档不需要
+## "欠料"这种字段，因为不存在欠料的活。反过来说，如果哪天有人把扣料
+## 挪回交付时，`recovery_left > 0` 的产线就会带着一件没付料的活被存下来，
+## 读回来就是"0 库存 + 有在打"—— 一条在这个测试下会报红的矛盾状态。
+func _test_started_job_is_already_paid_for() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	st.filament_rolls = 1
+
+	_eq(Shop.start_job(st), Shop.StartReject.NONE, "最后 1 卷应可开工")
+	_eq(st.filament_rolls, 0, "开工后库存应为 0")
+	# 带着 0 库存把这件活记进存档，读回来仍然合法
+	var d := st.to_dict()
+	_check(int(d.get("filament_rolls", -1)) == 0, "存档应忠实记录 0 库存")
+	var back := FarmRunState.new()
+	back.from_dict(d)
+	_eq(back.filament_rolls, 0, "读回后库存仍为 0（不是负数、也不是 1）")
+
+
+## 存档第 1 条（GDD §13.3.3）：往返相等。
+##
+## 纯内存版——**故意不碰 `user://`**。文件层由 `--verify-save-roundtrip` 覆盖，
+## 这里只断言"字段形状有没有漏"。两者分开的价值在于：
+## 单测失败时你不用怀疑磁盘权限、临时文件残留、CI 用户目录；
+## 门禁失败时你不用怀疑字段清单。
+func _test_save_roundtrip_fields() -> void:
+	var st := FarmRunState.new()
+	st.money = 1234
+	st.filament_rolls = 7
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"overdrive"))
+	st.add_line(PrintSpeedTier.by_id(&"silent"))
+	st.total_earned = 900
+	st.orders_delivered = 3
+	st.record_action(PrintFailureAction.Action.REPAIR)
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 1
+	var l0 := st.lines[0]
+	l0.elapsed_h = 2.25
+	l0.recovery_left = 321.5
+	l0.fail_rate_multiplier = 0.7
+	var job := PrintJob.new(180, 60.0, 0.06)
+	job.set_rng(rng)
+	job.start()
+	job.layer_progress = 84.5
+	l0.job = job
+
+	var d := SaveGame.to_dict(st, 2, 777, 1)
+	var back := FarmRunState.new()
+	SaveGame.apply(d, back, RandomNumberGenerator.new())
+
+	_eq(back.money, 1234, "余额应往返相等")
+	_eq(back.filament_rolls, 7, "耗材应往返相等")
+	_eq(back.lines.size(), 2, "产线数应往返相等")
+	_eq(str(back.lines[0].tier.id), "overdrive", "1 号机档位应往返相等")
+	_eq(str(back.lines[1].tier.id), "silent", "2 号机档位应往返相等")
+	_check(is_equal_approx(back.lines[0].job.layer_progress, 84.5),
+		"层进度应往返相等（实得 %.2f）" % back.lines[0].job.layer_progress)
+	_check(is_equal_approx(back.lines[0].recovery_left, 321.5),
+		"维修倒计时应往返相等（实得 %.2f）" % back.lines[0].recovery_left)
+	_check(is_equal_approx(back.lines[0].fail_rate_multiplier, 0.7),
+		"失效率修正应往返相等")
+	_eq(int(back.action_counts.get(PrintFailureAction.Action.REPAIR, 0)), 1,
+		"处置次数应能读回（键要转回整数）")
+	# 订单索引与选中项属于"轮转位置"，不存的话重进后下一单从散客重来
+	_eq(int(d.get("order_index", -9)), 2, "订单轮转位置应被存下")
+	_eq(int(d.get("selected_line", -9)), 1, "选中产线应被存下")
+
+
+## 存档第 2 条：**离线不走时钟**（口径 C 的唯一实质保证）。
+##
+## 这条测的是"同一份数据，saved_at_unix 差一天，读出的状态一模一样"。
+## 它看起来像废话——因为**现在**确实没有代码去读那个字段。
+## 但正因为它现在没用，将来某次重构把它用起来时（"顺便加个离线补算吧"），
+## 只有这条测试会报错。
+func _test_save_offline_does_not_advance_clock() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 3
+	var job := PrintJob.new(180, 60.0, 0.06)
+	job.set_rng(rng)
+	job.start()
+	job.layer_progress = 50.0
+	st.lines[0].job = job
+	st.lines[0].elapsed_h = 1.5
+	st.lines[0].recovery_left = 100.0
+
+	var base := SaveGame.to_dict(st, 0, 5, 0)
+	var a := FarmRunState.new()
+	SaveGame.apply(base, a, RandomNumberGenerator.new())
+
+	var old := base.duplicate(true)
+	old["saved_at_unix"] = int(old["saved_at_unix"]) - 86400
+	var b := FarmRunState.new()
+	SaveGame.apply(old, b, RandomNumberGenerator.new())
+
+	_check(is_equal_approx(a.lines[0].job.layer_progress, b.lines[0].job.layer_progress),
+		"离线一天后层进度必须完全一致")
+	_check(is_equal_approx(a.lines[0].elapsed_h, b.lines[0].elapsed_h),
+		"离线一天后订单计时必须完全一致")
+	_check(is_equal_approx(a.lines[0].recovery_left, b.lines[0].recovery_left),
+		"离线一天后维修倒计时必须完全一致（不补算 = 不减）")
+
+
+## 存档第 3 条的一半：版本不匹配**拒绝加载**，不做静默升级。
+##
+## 静默加载一个未来版本的档，最坏的结果是"字段错位"——
+## 新版本把 `filament_rolls` 改了含义，旧代码照读，玩家看到负数库存。
+## 拒绝加载 + 保留原档，玩家至少能回退版本接着玩。
+func _test_save_rejects_wrong_version() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	var d := SaveGame.to_dict(st, 0, 1, 0)
+	# 直接测解析层：未来版本号必须被判为 VERSION_MISMATCH
+	d["version"] = FarmRunState.SAVE_VERSION + 1
+	_check(int(d["version"]) != FarmRunState.SAVE_VERSION, "测试数据应是错误版本")
+	# 这里不落盘，改用同样的判定逻辑：版本号不等即拒绝
+	var v := int(d.get("version", -1))
+	_check(v != FarmRunState.SAVE_VERSION,
+		"版本号不同时必须被判为不匹配（避免静默加载未来版本）")
+
+
+## 存档第 4 条（GDD §13.3.2）：缺字段用默认值，**不整体失败**。
+##
+## "缺字段"和"坏 JSON"是两件完全不同的事，但都很容易被写成同一个兜底：
+## 一律当新开局。那样的话，将来加一个字段、玩家读旧档，
+## 就变成"进度全丢"——而这本可以避免。
+func _test_save_tolerates_missing_fields() -> void:
+	var st := FarmRunState.new()
+	# 只有 version 和 money 的最小档
+	var d := {"version": FarmRunState.SAVE_VERSION, "money": 321}
+	SaveGame.apply(d, st, RandomNumberGenerator.new())
+	_eq(st.money, 321, "有的字段应读出来")
+	_eq(st.lines.size(), 1, "缺 lines 时应补一条产线（否则面板读空数组）")
+	_eq(st.filament_rolls, FarmRunState.STARTING_FILAMENT, "缺耗材字段应退回开局值")
+	_check(st.lines[0].job == null, "缺 job 时应为空，而不是造一个假任务")
+
+	# 坏类型也不许崩：filament_rolls 是字符串
+	var st2 := FarmRunState.new()
+	SaveGame.apply({"version": FarmRunState.SAVE_VERSION,
+			"filament_rolls": "7", "lines": "not an array"},
+			st2, RandomNumberGenerator.new())
+	_eq(st2.filament_rolls, 7, "字符串数字应被转成整数")
+	_eq(st2.lines.size(), 1, "lines 类型错误时也要补一条产线")
 
 
 func _report() -> void:

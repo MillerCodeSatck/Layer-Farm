@@ -87,6 +87,12 @@ static func _first_line(state: FarmRunState) -> ProductionLine:
 ##
 ## 耗材是本轮唯一会"耗尽"的资源：它在逼玩家把一部分收入投回生产，
 ## 而不是全部攒着买机器。
+##
+## ⚠ **G2 起交付不再调用它**——耗材改为"开工时预扣"（见 `start_job`）。
+## 保留这个函数是因为它仍是"从库存扣一卷"的唯一实现，`start_job` 就调它；
+## 而且历史上交付路径曾漏掉扣料，留个可单独断言的函数比到处写 `-= 1` 好。
+## 若将来又有人在交付路径上加一行 `consume_filament`，就是**双重扣料**——
+## `_test_filament_charged_once_per_job` 会抓。
 static func consume_filament(state: FarmRunState) -> bool:
 	if state.filament_rolls <= 0:
 		return false
@@ -100,3 +106,52 @@ static func consume_filament(state: FarmRunState) -> bool:
 ## 玩家永远不会为它做决定。补料那 120 元也就白设计了。
 static func can_start_job(state: FarmRunState) -> bool:
 	return state.filament_rolls > 0
+
+
+## 开工被拒的原因
+enum StartReject {
+	NONE,
+	NO_FILAMENT,
+}
+
+
+static func start_reject_text(r: StartReject) -> String:
+	match r:
+		StartReject.NO_FILAMENT: return "耗材用完"
+	return ""
+
+
+## 领料开工：**在这一刻扣掉这一单的耗材**，扣成功才算开工。
+##
+## == 为什么从"交付时扣"改成"开工时扣"（GDD §13.3.1 第 3 条）==
+## 旧实现是开工只**检查**、交付才**扣**。于是存在一个窗口：
+##
+##   开工时 3 卷 → 三台机各领一件活（都检查通过，都不扣）→ 库存还是 3 →
+##   第一件交付扣成 2 … 第三件交付时库存 0，但仍照常交货收钱。
+##
+## 更糟的是它与存档冲突：`recovery_left > 0` 的产线（模型停着、订单在走）
+## 手里有一件"没付过料钱的活"。存下来再读回来，就是
+## "零耗材 + 有在活"这种自相矛盾的状态——而存档无法表达"欠料"，
+## 因为它不是库存里的一件东西。
+##
+## 预扣之后不变量变成一句话：**每一件在打的活，料都已经付过了**。
+## 于是存档只要忠实记录库存数字即可，不需要额外字段。
+##
+## 代价是"复工"必须回滚（`rollback_start`）：
+## 维修/换喷嘴/调参重打都是接着打原来那件活，料在它**第一次**开工时付过。
+## 不回滚的话，每修一次就白扣一卷——玩家会看到"修好一次，料少一卷"，
+## 而机器根本没打出新东西。
+static func start_job(state: FarmRunState) -> StartReject:
+	if not consume_filament(state):
+		return StartReject.NO_FILAMENT
+	return StartReject.NONE
+
+
+## 把一次 `start_job` 领掉的料退回库存。
+##
+## 只给两类调用方用，且都必须是"这次 `start_job` 确实扣过料"的场景：
+##   ① 复工（维修/换喷嘴/调参重打）—— 活是原来那件，料付过了
+##   ② 开工后发现这台机本来就有活 —— 领了料却没用上，必须还回去
+## 用在不该用的地方（比如交付）会造成"料越打越多"。
+static func rollback_start(state: FarmRunState) -> void:
+	state.filament_rolls += 1

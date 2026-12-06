@@ -119,3 +119,92 @@ func tick(game_sec: float) -> bool:
 	job.advance(game_sec, tier)
 	elapsed_h += game_sec / 3600.0
 	return job.state == PrintJob.State.DONE
+
+
+# --- 存档（G2，GDD §13.3.2）---------------------------------------------------
+#
+# 序列化放在字段拥有者身上，和 tick 是同一个道理：`elapsed_h`、
+# `recovery_left` 住在这里，它们的"存什么、怎么恢复"就该和它们住在一起。
+# 放进 FarmRunState 或 SaveGame 会让那两处不得不去读别人的私有状态。
+#
+# 档位只存 id（"standard" / "overdrive" / "silent"），**不存倍率**：
+# 倍率来自单一真源 balance_p1.json，存进档案就变成了"第 N 份副本"，
+# 而且旧档会把玩家永久钉在当时的平衡数值上。
+
+func to_dict() -> Dictionary:
+	return {
+		"index": index,
+		"tier": str(tier.id) if tier != null else "standard",
+		"base_fail_rate": base_fail_rate,
+		"fail_rate_multiplier": fail_rate_multiplier,
+		"order_id": str(order.id) if order != null else "",
+		"elapsed_h": elapsed_h,
+		"recovery_left": recovery_left,
+		"job": _job_to_dict(),
+	}
+
+
+func _job_to_dict() -> Dictionary:
+	if job == null:
+		return {}
+	return {
+		"total_layers": job.total_layers,
+		"seconds_per_layer": job.seconds_per_layer,
+		"base_fail_rate_per_hour": job.base_fail_rate_per_hour,
+		"state": _state_to_str(job.state),
+		"layer_progress": job.layer_progress,
+		"elapsed_game_seconds": job.elapsed_game_seconds,
+		"failure_layer": job.failure_layer,
+	}
+
+
+static func _state_to_str(s: PrintJob.State) -> String:
+	match s:
+		PrintJob.State.PRINTING: return "printing"
+		PrintJob.State.DONE: return "done"
+		PrintJob.State.FAILED: return "failed"
+	return "idle"
+
+
+static func _state_from_str(s: String) -> PrintJob.State:
+	match s:
+		"printing": return PrintJob.State.PRINTING
+		"done": return PrintJob.State.DONE
+		"failed": return PrintJob.State.FAILED
+	return PrintJob.State.IDLE
+
+
+## 从存档恢复这条产线。**每条字段都容忍缺失**，缺了就用一个合理的默认，
+## 绝不整体失败——坏档的最后一道防线是"能玩，只是差一点"，
+## 而不是"弹窗报错然后什么都没有"（GDD §13.3.2）。
+##
+## `rng` 必须由调用方注入：`PrintJob.advance` 在没有随机源时会拒绝推进，
+## 不注入的话重进后这条产线会**静默卡住**——面板显示"打印中"但永不前进。
+func from_dict(d: Dictionary, rng: RandomNumberGenerator) -> void:
+	index = int(d.get("index", index))
+	tier = PrintSpeedTier.by_id(StringName(str(d.get("tier", "standard"))))
+	# base_fail_rate 回读后要 clamp：坏档里出现 0 会让这台机永不出错，
+	# 出现负数会让 maxf 兜住但语义已经错了。用单一真源做上界。
+	base_fail_rate = maxf(0.0, float(d.get("base_fail_rate", Balance.printer_base_fail_rate())))
+	fail_rate_multiplier = maxf(0.01, float(d.get("fail_rate_multiplier", 1.0)))
+	var oid := str(d.get("order_id", ""))
+	order = OrderDef.by_id(StringName(oid)) if not oid.is_empty() else null
+	elapsed_h = maxf(0.0, float(d.get("elapsed_h", 0.0)))
+	recovery_left = maxf(0.0, float(d.get("recovery_left", 0.0)))
+
+	var jd: Variant = d.get("job", {})
+	if not (jd is Dictionary) or (jd as Dictionary).is_empty():
+		job = null
+		return
+	var j: Dictionary = jd
+	var pj := PrintJob.new(
+			int(j.get("total_layers", Balance.model_layers())),
+			float(j.get("seconds_per_layer", Balance.model_seconds_per_layer())),
+			float(j.get("base_fail_rate_per_hour", Balance.printer_base_fail_rate())))
+	pj.set_rng(rng)
+	pj.state = _state_from_str(str(j.get("state", "idle")))
+	pj.layer_progress = clampf(float(j.get("layer_progress", 0.0)),
+			0.0, float(pj.total_layers))
+	pj.elapsed_game_seconds = maxf(0.0, float(j.get("elapsed_game_seconds", 0.0)))
+	pj.failure_layer = int(j.get("failure_layer", -1))
+	job = pj

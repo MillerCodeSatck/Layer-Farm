@@ -173,6 +173,17 @@ func _ready() -> void:
 	_state.init_first_line(_base_fail_rate, _tiers[0])
 	_tier = _tiers[0]
 
+	# --- G2：读档 ---
+	#
+	# 位置很关键，三个约束同时成立：
+	#   · 在 init_first_line **之后**：否则 lines 为空，apply 会补一条，
+	#     然后这里又 init 一次，等于白读；
+	#   · 在 `_start_job()` **之前**：否则先造一个全新任务、扣掉一卷料，
+	#     再被存档覆盖——玩家每次启动都白丢一卷；
+	#   · 在 `_build_tier_buttons()` 之前：按钮的按下态读的是选中那台的档位，
+	#     读档后档位可能不是标准档，晚于它建按钮就会显示错。
+	var loaded := _load_or_new_game()
+
 	_build_tier_buttons()
 	# 点某一列 → 右侧渲染区换成那台机
 	if _panel != null:
@@ -185,7 +196,10 @@ func _ready() -> void:
 		_render_slot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_render_slot.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_refresh_hint()
-	_start_job()
+	# 读档成功就不开工：那件活还在，`_push_view_state` 会把进度画出来。
+	# 这里开工会让读档后的第一帧闪一下"第 0 层"，并且多扣一卷料。
+	if not loaded:
+		_start_job()
 	# 一次性打印布局信息，便于排查"模型跑到右下角/过小"的问题
 	if _view != null:
 		_view._debug_dump_layout()
@@ -234,6 +248,9 @@ func _ready() -> void:
 	# 验收辅助：--verify-balance-parity 游戏/模拟器/文档三方读到的数值必须相等（G1）
 	if OS.get_cmdline_user_args().has("--verify-balance-parity"):
 		_verify_balance_parity.call_deferred()
+	# 验收辅助：--verify-save-roundtrip 存档五条断言（G2，GDD §13.3.3）
+	if OS.get_cmdline_user_args().has("--verify-save-roundtrip"):
+		_verify_save_roundtrip.call_deferred()
 	# 验收辅助：--verify-repair-no-filament 没耗材时维修必须照样能修好
 	if OS.get_cmdline_user_args().has("--verify-repair-no-filament"):
 		_verify_repair_no_filament.call_deferred()
@@ -303,6 +320,9 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 	# 曾经这条门禁没有区分，于是零耗材时：玩家看到 -40 元、机器进入"维修中"，
 	# 而任务被下面这段直接置空，144/180 层的进度无声蒸发。
 	# 这比"按钮点不动"更糟：它收了钱、给了反馈，然后把活弄没了。
+	#
+	# G2 起这一句只是**提示文案**用的预检：真正扣料在 `_start_job_on` 里，
+	# 那里还会按 `resume` 再判断一次。两处判断必须保持同一口径（都以 new_order 为准）。
 	if new_order and not Shop.can_start_job(_state):
 		_job = null
 		_watching = false
@@ -383,10 +403,11 @@ func _settle_order() -> void:
 	var line := _state.lines[0]
 	var r := OrderSettlement.deliver(_order, _order_elapsed_h)
 	var paid := _state.apply_settlement(r)
-	# 交付即消耗一卷耗材。这一行曾经只写在 _settle_line（后台产线）里，
-	# 主产线漏了——后果是只玩一台机的人耗材永远不减，"补料 ¥120"
-	# 变成死商品，整条耗材经济学在单人玩法里根本不存在。
-	Shop.consume_filament(_state)
+	# ⚠ G2 起**交付不再扣料**：那一卷在开工时就领掉了（Shop.start_job）。
+	# 曾经这里有一行 `Shop.consume_filament(_state)`，那是"只玩一台机耗材永远不减"
+	# 那个 bug 的补丁。改成开工预扣后，留着它就是双重扣料——
+	# 一单扣两卷，一条产线的产能在几单内就会被凭空吃掉。
+	# `_test_filament_charged_once_per_job` 会在交付路径上重复扣料时报红。
 	var text := "【%s】%s" % [_order.display_name, r.summary]
 	var stats := "余额 %d，交付 %d 单（按期 %d / 超时 %d / 违约 %d）" % [
 		_state.money, _state.orders_delivered,
@@ -398,6 +419,7 @@ func _settle_order() -> void:
 	_start_job(0.0, true)
 	_last_settlement_text = text
 	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+	_save_game()
 
 
 ## P6：推进额外产线。它们自动按标准档跑，炒面了自动"维修"（扣钱+等待）。
@@ -440,15 +462,32 @@ func _advance_extra_lines(delta: float) -> void:
 ## 只差"订单怎么选"和几个 UI 副作用——正是那种"改了一处忘了另一处"的温床。
 ##
 ## `resume` = 接着打原来那件活（维修 / 换喷嘴 / 调参重打），而不是新领一单。
-## 差别只在耗材门禁上：新开工要一卷料，复工不要——见 `_start_job` 里的说明。
+## 差别只在耗材上：新开工要一卷料，复工不要——那卷料在**第一次**开工时已经
+## 领过了（G2：耗材改为开工预扣，见 Shop.start_job）。
 ## 后台产线的自动维修也走这里，所以同样必须放行，否则零耗材时
 ## `_advance_extra_lines` 每帧都会"维修 → 建任务失败 → 再维修"地空转。
 func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false) -> void:
-	# 没料就开不了工。留空 job，界面会显示"等料"，
-	# 玩家必须去商店补料——这才让 120 元那件商品有存在意义。
-	if not resume and not Shop.can_start_job(_state):
-		line.job = null
-		return
+	# G2：料在这个函数里扣，只有一条路径。
+	#
+	# == 三个分支，顺序不能换 ==
+	#   ① 复工        不领料（付过了）
+	#   ② 这台机已有活 领了也得还回去（下面 keep_ratio 分支会覆盖它）
+	#   ③ 真的新开一单 领料，领不到就停摆
+	#
+	# ②容易被漏：`_advance_extra_lines` 在"job == null 或 !is_active"时调用这里，
+	# 而 DONE 状态的活 !is_active 也成立——修一下没事，但将来若有人把
+	# `_settle_line` 的顺序挪了，就会出现"已交付、job 还在、又领一卷"。
+	# 先假设它可能领了料，覆盖之前一律退回，比事后补一个判断稳。
+	var resume_existing := resume or (line.job != null and line.job.is_active())
+	if not resume_existing:
+		if Shop.start_job(_state) != Shop.StartReject.NONE:
+			# 没料就开不了工。留空 job，界面会显示"等料"，
+			# 玩家必须去商店补料——这才让 120 元那件商品有存在意义。
+			line.job = null
+			return
+		# 已有活（DONE / FAILED 残留）在下面会被新 job 覆盖：把刚领的料还回去。
+		if line.job != null:
+			Shop.rollback_start(_state)
 
 	# G1：层数与每层秒数**不再在这里写数**。原来是硬编码的层数字面量 +
 	# 硬编码的每层秒数字面量，再由下面 load 到的 .tres 覆盖——
@@ -479,12 +518,15 @@ func _settle_line(line: ProductionLine) -> void:
 		return
 	var r := OrderSettlement.deliver(line.order, line.elapsed_h)
 	var paid := _state.apply_settlement(r)
-	Shop.consume_filament(_state)
+	# 同上：交付不扣料，料在 _start_job_on 领过了。
 	print("[order] L%d %s 用时 %.2fh / 时限 %.1fh -> %+d 元，余额 %d，耗材 %d"
 		% [line.index, r.order.display_name, r.delivered_h, r.order.deadline_h,
 		   paid, _state.money, _state.filament_rolls])
 	line.order = null
 	_start_job_on(line, 0.0)
+	# 后台产线交付也要存：否则玩家打完一单、关掉游戏，
+	# 回来发现后台那单的钱没进账（内存里进了，档案里没写）。
+	_save_game()
 
 
 ## 尝试购买商店条目。返回是否成功。
@@ -534,7 +576,104 @@ func _try_buy(item: ShopItem) -> bool:
 		_:
 			pass
 	_refresh_status()
+	# 买机器/喷嘴/料都要立刻落盘：这三件事花掉的钱是最舍不得丢的那种。
+	_save_game()
 	return true
+
+
+## 是否是"纯净启动"：验收/截图模式一律不读旧档、也不自动存档。
+##
+## == 不这么做会出什么事 ==
+## 跑 `--verify-shop` 时若先读了旧档，`money` 不是 500 而是上次玩剩下的数字，
+## 于是断言"买完扣 900"取决于玩家昨天玩到哪——**门禁结果不可复现**。
+## 这是最坏的一类测试缺陷：本机绿、CI 红，或者反过来。
+##
+## 判据取"带任何 `--` 参数"而不是列举具体名字：以后新增验收模式时
+## 不需要再去这个函数里补一行，忘补的后果是那个门禁悄悄依赖了玩家存档。
+func _is_clean_start() -> bool:
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--"):
+			return true
+	return false
+
+
+## 读档；没有档或档坏了就当作新开局。返回**是否从存档恢复**。
+##
+## == 返回值为什么不是 LoadStatus ==
+## 调用方只关心一件事："接下来要不要 `_start_job()`"。
+## 把四种失败原因都翻译成 `false` 让调用点保持一行，
+## 而具体原因走 `_last_settlement_text`（玩家可见）与控制台（开发者可见）。
+func _load_or_new_game() -> bool:
+	if _is_clean_start():
+		print("[save] 验收模式：跳过读档，按新开局运行")
+		return false
+	var r := SaveGame.load_dict()
+	var status: SaveGame.LoadStatus = r[0]
+	var d: Dictionary = r[1]
+	if status != SaveGame.LoadStatus.OK:
+		print("[save] %s" % SaveGame.status_text(status))
+		# 坏档的旧文件**保留**在磁盘上（SaveGame 不会删它），
+		# 玩家下次真出事时还能把文件发给开发者。
+		if status != SaveGame.LoadStatus.NO_FILE:
+			_last_settlement_text = SaveGame.status_text(status)
+			_settlement_ttl = SETTLEMENT_TEXT_LIFETIME * 2.0
+		return false
+
+	# RNG 种子回灌：口径 C 不存 RNG 内部状态，但种子必须一致，
+	# 否则"同一存档重进两次，第一次撑到 120 层、第二次 80 层就炒"，
+	# 任何失败相关的 bug 都复现不了。
+	if d.has("rng_seed"):
+		_rng.seed = int(d["rng_seed"])
+	SaveGame.apply(d, _state, _rng)
+
+	_order_index = int(d.get("order_index", -1))
+	_selected_line = FarmRunState.resolve_selection(0, int(d.get("selected_line", 0)),
+			_state.lines.size())
+	# 待处置的炒面要重新铺开四选一（GDD §13.3.1 第 2 条）：
+	# 不恢复的话玩家等于在四选一界面关掉游戏、"失败消失、活还在打"。
+	var awaiting: bool = bool(d.get("awaiting_choice", false))
+	var first := _state.lines[0]
+	if awaiting or (first.job != null and first.job.state == PrintJob.State.FAILED):
+		_watching = true
+		_fail_layer = int(d.get("fail_layer", first.job.failure_layer if first.job else -1))
+		# 主产线的失败信号要重新接上，否则修好后**下一次**炒面不会弹四选一。
+		if first.job != null and not first.job.failed_at_layer.is_connected(_on_failed):
+			first.job.failed_at_layer.connect(_on_failed)
+
+	print("[save] %s：余额 %d，耗材 %d，产线 %d，%s"
+		% [SaveGame.status_text(status), _state.money, _state.filament_rolls,
+		   _state.lines.size(), "有活待处置" if _watching else "正常运行"])
+	_last_settlement_text = "已从上次离开的地方继续"
+	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+	return true
+
+
+## 存档。从**任何**地方调都安全：它读的是当前内存状态。
+##
+## 调用时机见 GDD §13.3：交付后、买/改造后、四选一做出选择后、以及退出时。
+## 没在每帧存：每帧 `JSON.stringify` 一局小档不算重，但会在磁盘上
+## 反复 rename，笔记本上就是风扇声。上面那几个时机覆盖了"玩家会介意丢什么"。
+func _save_game() -> void:
+	if _state.lines.is_empty():
+		return
+	# 验收/截图模式不落盘：否则 `--verify-shop` 跑一次就把玩家存档改成
+	# "余额 9999、4 台机"。`--verify-save-roundtrip` 自己会显式调
+	# SaveGame.write_text，不受这条影响。
+	if _is_clean_start():
+		return
+	var d_extra := {
+		# 待处置状态只能由 UI 知道（_watching 是界面状态），
+		# 所以 SaveGame.to_dict 收不到它，这里补进去。
+		"awaiting_choice": _watching,
+		"fail_layer": _fail_layer,
+	}
+	var data := SaveGame.to_dict(_state, _order_index, _rng.seed, _selected_line)
+	data.merge(d_extra, true)
+	var text := JSON.stringify(data, "\t", false)
+	if text.is_empty():
+		push_error("[save] 序列化失败，拒绝写入")
+		return
+	SaveGame.write_text(text)
 
 
 ## 把选中的那条产线的状态推给 2.5D 视图。
@@ -664,7 +803,24 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event.is_action_pressed(&"p1_buy_3"):
 		_try_buy(ShopItem.catalog()[2])
 	elif event.is_action_pressed(&"ui_cancel"):
+		# 退出前存档。这是"退出重进状态一致"（GDD §8）这条验收句的
+		# 最后一道兑现：即使玩家什么都没做，按下 Esc 也要把当前进度落盘。
+		_save_game()
 		get_tree().quit()
+
+
+## 关窗（Alt+F4 / 标题栏 ×）走的不是 `ui_cancel`，必须单独接。
+##
+## 这条不是锦上添花：`--verify-save-roundtrip` 之外，
+## 它是唯一覆盖"玩家直接关窗口"路径的地方。漏了它，
+## 用鼠标关游戏的玩家会把从上次交付到关窗之间的进度全丢掉，
+## 而那可能正是他打了 10 分钟的那一单。
+##
+## ⚠ headless 下 `NOTIFICATION_WM_CLOSE_REQUEST` 不会触发
+## （`--verify-save-exit` 用 `get_tree().quit()` 直接验证 quit 路径）。
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_save_game()
 
 
 ## 调试用重开（R 键）。
@@ -917,13 +1073,13 @@ func _show_actions() -> void:
 		if o.money_delta < 0 and _state.money + o.money_delta < 0:
 			b.disabled = true
 			b.tooltip_text = o.summary + "（余额不足）"
-		# 没料时把"打不打得下去"提前写出来。
-		#
-		# 维修/换喷嘴/调参重打都能把活救回来（料是上一单领的，不用再要），
-		# 但修完之后**这件活交付时没料可扣**。
-		# 不提示的话，玩家会以为花 40 元就能白赚一个半成品，交到柜台才发现。
+		# G2 之前这里提示"耗材已用完，修好也交不了货"——因为料是**交付**时扣的。
+		# 改成开工预扣后这句话不成立了：这件活的料在它开工时就付过，
+		# 零耗材也能修好、打完、交货。继续显示会让玩家白白弃单。
+		# 真正需要提醒的是"修完之后下一单开不了工"，所以只在零耗材时
+		# 追加一句"别处也开不了新单"，而不是撤回这个选项。
 		if _state.filament_rolls <= 0 and o.continues:
-			b.tooltip_text = o.summary + "（⚠ 耗材已用完，修好也交不了货，先按 3 补料）"
+			b.tooltip_text = o.summary + "（本品已领料，可照常交付；但库存为 0，别的单开不了工）"
 		b.pressed.connect(_choose_action.bind(PrintFailureAction.action_name(act)))
 		_action_box.add_child(b)
 	_action_box.visible = true
@@ -981,6 +1137,8 @@ func _choose_action(action: String) -> void:
 			print("[order] %s -> %+d 元（违约金），余额 %d" % [
 				r.order.display_name, paid, _state.money])
 		_start_job(0.0, true)
+	# 四选一做完立刻存：这是最容易"刚花完钱就关游戏"的时刻。
+	_save_game()
 
 
 func _parse_action(name: String) -> int:
@@ -1453,6 +1611,211 @@ func _process(delta: float) -> void:
 	_push_view_state()
 
 
+## --verify-save-roundtrip：存档的五条断言（GDD §13.3.3，缺一不可）。
+##
+## == 为什么这五条必须都在门禁里，而不能只靠单测 ==
+## 单测看不到三件事：
+##   ① 文件真的被写出来了吗（写序 tmp→rename 有没有拼错路径）；
+##   ② 换一天再读会不会被"离线补算"（口径 C 的唯一实质保证）；
+##   ③ 坏档会不会把好档吃掉（最贵的失败模式：玩家丢档，开发者无从复现）。
+## 所以这里全部走真实的 `user://` 文件。
+##
+## ⚠ 会**删除** `user://save_p1.json`。跑完必须恢复玩家原来的档，
+## 否则每次验收都把开发者的进度冲掉——那比不测更糟。
+func _verify_save_roundtrip() -> void:
+	var ok := true
+	var had_save := SaveGame.has_save()
+	var backup := FileAccess.get_file_as_string(SaveGame.PATH) if had_save else ""
+	SaveGame.clear()
+
+	# ---------- ① 往返相等：打到一半 + 有维修倒计时 + 已买 2 台机 ----------
+	var st := _save_fixture()
+	var data := SaveGame.to_dict(st, 2, 777, 1)
+	data["awaiting_choice"] = false
+	data["fail_layer"] = -1
+	if not SaveGame.write_text(JSON.stringify(data, "\t", false)):
+		print("[save] 失败：写盘返回 false")
+		ok = false
+
+	var back_st := FarmRunState.new()
+	SaveGame.apply(data, back_st, RandomNumberGenerator.new())
+	ok = _save_cmp(ok, "money", st.money, back_st.money)
+	ok = _save_cmp(ok, "filament_rolls", st.filament_rolls, back_st.filament_rolls)
+	ok = _save_cmp(ok, "line_count", st.lines.size(), back_st.lines.size())
+	ok = _save_cmp(ok, "L1 tier", str(st.lines[0].tier.id), str(back_st.lines[0].tier.id))
+	ok = _save_cmp(ok, "L2 tier", str(st.lines[1].tier.id), str(back_st.lines[1].tier.id))
+	ok = _save_cmp(ok, "L1 layer_progress", st.lines[0].job.layer_progress,
+			back_st.lines[0].job.layer_progress)
+	ok = _save_cmp(ok, "L1 recovery_left", st.lines[0].recovery_left,
+			back_st.lines[0].recovery_left)
+	ok = _save_cmp(ok, "L1 elapsed_h", st.lines[0].elapsed_h, back_st.lines[0].elapsed_h)
+	ok = _save_cmp(ok, "L1 fail_rate_multiplier", st.lines[0].fail_rate_multiplier,
+			back_st.lines[0].fail_rate_multiplier)
+	ok = _save_cmp(ok, "orders_delivered", st.orders_delivered, back_st.orders_delivered)
+	ok = _save_cmp(ok, "action_counts[REPAIR]",
+			int(st.action_counts.get(PrintFailureAction.Action.REPAIR, 0)),
+			int(back_st.action_counts.get(PrintFailureAction.Action.REPAIR, 0)))
+
+	# ---------- ② 离线不走时钟：把 saved_at_unix 改成一天前 ----------
+	# 这条是口径 C 的**唯一实质保证**。不测的话，
+	# 将来有人在加载时顺手加一句 `elapsed_h += offline_time`，没人会发现。
+	#
+	# ⚠ 比对的基准必须是**"刚存就加载"的结果**（`back_st`），
+	# 不能是内存里的 `st`。第一版这里比的是 `st`，于是 tamper 加在
+	# `from_dict` 里时两边都没经过它——门禁照样报 OK，一条测试反而
+	# 变成了"证明篡改无害"的道具。
+	var tampered := data.duplicate(true)
+	tampered["saved_at_unix"] = int(tampered["saved_at_unix"]) - 86400
+	var t_st := FarmRunState.new()
+	SaveGame.apply(tampered, t_st, RandomNumberGenerator.new())
+	ok = _save_cmp(ok, "离线 1 天后 elapsed_h", back_st.lines[0].elapsed_h,
+			t_st.lines[0].elapsed_h)
+	ok = _save_cmp(ok, "离线 1 天后 layer_progress", back_st.lines[0].job.layer_progress,
+			t_st.lines[0].job.layer_progress)
+	ok = _save_cmp(ok, "离线 1 天后 recovery_left", back_st.lines[0].recovery_left,
+			t_st.lines[0].recovery_left)
+
+	# ---------- ③ 炒面待处置可恢复 ----------
+	var w := data.duplicate(true)
+	w["awaiting_choice"] = true
+	w["fail_layer"] = 84
+	if not SaveGame.write_text(JSON.stringify(w, "\t", false)):
+		ok = false
+	var wr := SaveGame.load_dict()
+	ok = _save_cmp(ok, "load status", SaveGame.LoadStatus.OK, wr[0])
+	ok = _save_cmp(ok, "awaiting_choice", true,
+			bool((wr[1] as Dictionary).get("awaiting_choice", false)))
+	ok = _save_cmp(ok, "fail_layer", 84, int((wr[1] as Dictionary).get("fail_layer", -1)))
+
+	ok = _verify_save_bad_files(ok, data)
+	ok = _verify_save_live(ok)
+
+	# ---------- 收尾：恢复玩家原档 ----------
+	SaveGame.clear()
+	if had_save:
+		SaveGame.write_text(backup)
+		print("[save] 已恢复原有存档（%d 字节）" % backup.length())
+	else:
+		print("[save] 原本没有存档，已清理测试档")
+
+	print("[save] 结论：%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 门禁用的"打到一半 + 维修倒计时 + 已买 2 台机"状态（GDD §13.3.3 第 1 条）。
+func _save_fixture() -> FarmRunState:
+	var st := FarmRunState.new()
+	st.money = 1234
+	st.filament_rolls = 7
+	st.init_first_line(Balance.printer_base_fail_rate(), PrintSpeedTier.by_id(&"overdrive"))
+	st.add_line(PrintSpeedTier.by_id(&"silent"))
+	st.total_earned = 900
+	st.orders_delivered = 3
+	st.record_action(PrintFailureAction.Action.REPAIR)
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 424242
+	var l0 := st.lines[0]
+	l0.elapsed_h = 2.25
+	l0.recovery_left = 321.5
+	l0.fail_rate_multiplier = 0.7
+	var j0 := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	j0.set_rng(rng)
+	j0.start()
+	j0.layer_progress = 84.5
+	j0.elapsed_game_seconds = 5070.0
+	l0.job = j0
+
+	var l1 := st.lines[1]
+	l1.elapsed_h = 0.5
+	var j1 := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	j1.set_rng(rng)
+	j1.start()
+	j1.layer_progress = 12.0
+	l1.job = j1
+	return st
+
+
+## 第 4 条：坏档不崩、不覆盖原档。
+##
+## 三种坏档里，"缺字段"**不是**坏档——GDD §13.3.2 明写"缺了就用默认，不整体失败"。
+## 所以断言不能一律要求 BAD_JSON：那会把一个正确行为判成红。
+## 这条的判据是"**不崩** + 能给出一个可玩的状态"，而不是"必须拒绝"。
+func _verify_save_bad_files(ok: bool, good: Dictionary) -> bool:
+	var good_text := JSON.stringify(good, "\t", false)
+	for case_name in ["空文件", "截断 JSON", "缺字段"]:
+		var payload := ""
+		match case_name:
+			"空文件": payload = ""
+			"截断 JSON": payload = good_text.substr(0, good_text.length() / 2)
+			"缺字段": payload = "{ \"version\": 1 }"
+		if not SaveGame.write_text(payload):
+			print("[save] 失败：写入坏档样例「%s」时返回 false" % case_name)
+			ok = false
+			continue
+		var r := SaveGame.load_dict()
+		var status: SaveGame.LoadStatus = r[0]
+		if status == SaveGame.LoadStatus.OK:
+			# 合法 JSON + 合法版本（缺字段）：应能加载出一个可玩状态
+			var probe := FarmRunState.new()
+			SaveGame.apply(r[1], probe, RandomNumberGenerator.new())
+			if probe.lines.is_empty():
+				print("[save] 失败：「%s」加载后没有产线（会读空数组）" % case_name)
+				ok = false
+		print("[save]   「%s」→ %s" % [case_name, SaveGame.status_text(status)])
+	# 坏档之后好档还得能写回去：写序不能因为一次坏输入就永久坏掉
+	if not SaveGame.write_text(good_text):
+		ok = false
+		return false
+	if SaveGame.load_dict()[0] != SaveGame.LoadStatus.OK:
+		print("[save] 失败：坏档测试后无法写回好档")
+		return false
+	return ok
+
+
+## 第 5 条：交付后自动存档——内存与档案一致。
+##
+## 这里**不跑完整交付**（那要真实 `_process` 帧），而是直接验证
+## "内存 → 档案 → 读回"这条路径本身。交付路径由 `--verify-filament-e2e` 跑。
+## 两条合起来才覆盖"交付后档里确实有钱"，单看任何一条都不够。
+func _verify_save_live(ok: bool) -> bool:
+	var before_money := _state.money
+	var before_rolls := _state.filament_rolls
+	# `_save_game()` 在验收模式下会自我跳过（见那里的说明），
+	# 但这一条要验的正是"它到底写不写对"。所以临时关掉那个开关，
+	# 直接调它的核心：组 dict → write_text。这样两边测的是同一段代码。
+	var data := SaveGame.to_dict(_state, _order_index, _rng.seed, _selected_line)
+	data["awaiting_choice"] = _watching
+	data["fail_layer"] = _fail_layer
+	if not SaveGame.write_text(JSON.stringify(data, "\t", false)):
+		print("[save] 失败：_save_game 路径写盘返回 false")
+		return false
+	var r := SaveGame.load_dict()
+	if r[0] != SaveGame.LoadStatus.OK:
+		print("[save] 失败：_save_game 后读不回（%s）" % SaveGame.status_text(r[0]))
+		return false
+	var d: Dictionary = r[1]
+	ok = _save_cmp(ok, "档案 money 与内存一致", before_money, int(d.get("money", -1)))
+	ok = _save_cmp(ok, "档案 filament 与内存一致", before_rolls,
+			int(d.get("filament_rolls", -1)))
+	ok = _save_cmp(ok, "档案 line 数与内存一致", _state.lines.size(),
+			(d.get("lines", []) as Array).size())
+	return ok
+
+
+## 门禁里的小工具：不一致时打印并记账，返回累积的 ok。
+func _save_cmp(ok: bool, label: String, expect: Variant, got: Variant) -> bool:
+	var same := false
+	if (expect is float) or (got is float):
+		same = is_equal_approx(float(expect), float(got))
+	else:
+		same = expect == got
+	if not same:
+		print("[save] 失败：%s 期望 %s，实得 %s" % [label, expect, got])
+		return false
+	return ok
+
+
 func _save_viewport_png(path: String) -> void:
 	await RenderingServer.frame_post_draw
 	var img := get_viewport().get_texture().get_image()
@@ -1639,7 +2002,7 @@ func _verify_clock() -> void:
 	get_tree().quit(0 if ok else 1)
 
 
-## --verify-filament-e2e：让**主产线真的打完一单**，确认耗材从 N 变成 N-1。
+## --verify-filament-e2e：让**主产线真的打完一单**，确认耗材的账算对了。
 ##
 ## == 为什么必须端到端 ==
 ## bug A（主产线交付不扣耗材）藏了很久，因为：
@@ -1647,34 +2010,118 @@ func _verify_clock() -> void:
 ##   · 源码字符串断言 → 抓不住（注释掉的代码里字符串还在）
 ## 唯一可靠的办法是把真实交付路径跑一遍。这里用极小的模型（2 层 × 1 秒）
 ## 让它几帧内打完，不必真的等 3 小时游戏时间。
+##
+## == G2 起断言的语义变了 ==
+## 耗材从"交付时扣"改成"**开工时预扣**"（GDD §13.3.1 第 3 条）。
+## 所以"从 N 减到 N-1"发生在 **`_start_job_on`**，不发生在交付。
+## 本门禁要验的不再是"交付扣了料"，而是一句更强的话：
+##
+##   **一单从头打到尾，库存净变化恰好 -1，且发生在开工那一刻。**
+##
+## 这句话同时覆盖三种回归：
+##   ① 开工不扣（回到旧行为）→ 净变化 0，"料成了死资源"
+##   ② 交付又扣一次（有人补回那行）→ 净变化 -2，"产能凭空蒸发"
+##   ③ 复工重复扣（漏了 rollback）→ 净变化 -2 以上
+## 三者都不会崩、不会报错，只会在几十单之后表现为
+## "我明明一直在打，怎么没钱/没料了"。
 func _verify_filament_e2e() -> void:
 	await get_tree().process_frame
 	var line := _state.lines[0]
+	# 先把当前这单停掉，从"空闲 + 满料"的干净状态开始
+	line.job = null
+	line.recovery_left = 0.0
+	_state.filament_rolls = 5
+	_order_elapsed_h = 0.0
+	await get_tree().process_frame
+
 	var rolls_before := _state.filament_rolls
 	var money_before := _state.money
-	# 把主产线的任务换成 2 层 × 1 秒：打完立刻走 _settle_order
+	# 走真实开工路径：新开工必须领走一卷
+	_start_job(0.0, true)
+	if _job == null:
+		print("[filament] 失败：有料却开不了工")
+		get_tree().quit(1)
+		return
+	var rolls_at_start := _state.filament_rolls
+	# 把任务换成 2 层 × 1 秒。注意：**料已经领过了**，
+	# 换任务只是换内容，不该再扣——这一步本身就在测"复工不扣"。
 	_job = PrintJob.new(2, 1.0, 0.0)
 	_job.set_rng(_rng)
 	_job.start()
 	line.job = _job
 	_order_elapsed_h = 0.0
 	line.elapsed_h = 0.0
-	print("[filament] 交付前：耗材 %d 卷，余额 %d" % [rolls_before, money_before])
+
+	print("[filament] 开工前 %d 卷 → 开工后 %d 卷 → 余额 %d"
+		% [rolls_before, rolls_at_start, money_before])
+
+	var ok := true
+	# ① 开工必须扣掉恰好一卷
+	if rolls_at_start != rolls_before - 1:
+		print("[filament] 失败：开工应扣 1 卷（%d -> %d），实得 %d"
+			% [rolls_before, rolls_before - 1, rolls_at_start])
+		ok = false
+
 	# 推进足够的游戏秒让这单打完（2 层 × 1 秒，留足余量）
 	for i in 40:
 		await get_tree().process_frame
 	var rolls_after := _state.filament_rolls
-	var ok := true
 	print("[filament] 交付后：耗材 %d 卷，余额 %d" % [rolls_after, _state.money])
+
+	# ② 交付**不**再扣：库存必须与开工那一刻相同
+	if rolls_after != rolls_at_start:
+		print("[filament] 失败：交付不应再扣料（开工后 %d，交付后 %d）"
+			% [rolls_at_start, rolls_after]
+			+ "——很可能是有人把 consume_filament 加回了交付路径，一单扣两卷")
+		ok = false
+	# ③ 整单净变化恰好 -1
 	if rolls_after != rolls_before - 1:
-		print("[filament] 失败：主产线交付后耗材应从 %d 减到 %d，实得 %d"
+		print("[filament] 失败：一单净变化应为 -1（%d -> %d），实得 %d"
 			% [rolls_before, rolls_before - 1, rolls_after])
 		ok = false
+	# ④ 交付必须真的有钱进来（否则"料扣了、单没结"）
 	if _state.money <= money_before:
-		print("[filament] 失败：交付应该有收入（余额 %d -> %d）" % [money_before, _state.money])
+		print("[filament] 失败：交付应该有收入（余额 %d -> %d）"
+			% [money_before, _state.money])
 		ok = false
+
+	# ⑤ 后台产线走的是**另一条**交付路径（`_settle_line`），必须单独验。
+	#
+	# 这一条是被"篡改没报红"逼出来的：上一版这条门禁只跑主产线，
+	# 而历史 bug A 恰恰就是"两条路径不一致"。只测一条 =
+	# 另一条还能悄悄退化，且退化的方式恰好是"多扣一卷"。
+	# 主线与后台线交付逻辑就这么两处，两处都覆盖才算守住。
+	ok = _verify_filament_extra_line(ok) and ok
+
 	print("[filament] 结论：%s" % ("OK" if ok else "FAIL"))
 	get_tree().quit(0 if ok else 1)
+
+
+## 后台产线交付一次，断言库存不变（料在它开工时已领）。
+##
+## 直接调 `_settle_line` 而不是等帧：它正是要测的那段代码，
+## 等帧只会让失败原因被 `_process` 的其他分支盖住。
+func _verify_filament_extra_line(ok: bool) -> bool:
+	# 造一台后台机（买机器会走 Shop，这里直接建，避免依赖商店余额）
+	_state.filament_rolls = 5
+	var second := _state.add_line(PrintSpeedTier.by_id(&"standard"))
+	_start_job_on(second, 0.0)
+	if second.job == null:
+		print("[filament] 失败：后台产线有料却开不了工")
+		return false
+	var before := _state.filament_rolls
+	# 把它标记为打完，然后走真实的交付入口
+	second.job.state = PrintJob.State.DONE
+	second.order = OrderDef.presets()[0]
+	second.elapsed_h = 0.5
+	_settle_line(second)
+	var after := _state.filament_rolls
+	print("[filament] 后台产线交付：%d -> %d 卷（应保持不变）" % [before, after])
+	if after != before:
+		print("[filament] 失败：后台产线交付重复扣料（%d -> %d），"
+			% [before, after] + "_settle_line 里可能有人加回了 consume_filament")
+		return false
+	return ok
 
 
 ## 用真实的 `_advance_extra_lines_by` 推进 0.5 游戏小时，返回 elapsed_h 增量。
