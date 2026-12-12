@@ -11,8 +11,8 @@
 
 发版卡在"没有导出预设"上。现在补上，两个预设都指向 `build/`（`build/` 已在
 `.gitignore` 里，产物不会误提交）。渲染器沿用 `project.godot` 的
-`gl_compatibility`；版本号 0.1.0 与 `config/version` 一致；许可证元数据为
-GPL-3.0-or-later。
+`gl_compatibility`；版本号 0.1.0 与 `project.godot` 的 `config/version` 一致；
+许可证元数据为 GPL-3.0-or-later。
 
 **它被 `.gitignore` 忽略着——这条必须先改掉**
 
@@ -64,6 +64,66 @@ godot --headless --path . -- --verify-nonsense
 所以本轮仍**出不了包**——差的就是模板文件（Windows/Linux 各一份）。
 装上之后 `godot --headless --export-release "Windows Desktop" ...` 即可。
 CI 目前只验证、不出包。
+（→ 下一节：模板已装，两个平台都已实际导出并验证可运行。）
+
+
+### 第一份可运行构建：Win + Linux 导出实测 + `pack_release.py`
+
+导出模板装上后，这一轮把"能出包"从计划变成事实，并补上打包这一步。
+
+**产物**
+
+| 平台 | 二进制 | 启动校验 |
+|-|-|-|
+| Windows | `LayerFarm.exe` 109.3 MB | `--headless --quit-after 60` → rc=0，stderr 空 |
+| Linux | `LayerFarm.x86_64` 73.6 MB | 头 4 字节 `7F 45 4C 46`（ELF） |
+
+单文件（embed_pck 生效）。启动校验不是"文件生成了就算"：日志里能看到
+`[save] 已读取存档：余额 4907…` 和 `[layout] viewport_rect=…`，
+说明真的加载了存档、跑了布局，不是空壳。
+
+**`exclude_filter` 实测生效**
+
+扫二进制字符串：`res://tools/run_gates.py`、`res://tests/`、`res://docs/`
+均为 0 次，而对照组 `res://src/ui/p1_verify.gd` 出现 3 次、
+`res://project.godot` 1 次。
+
+这里差点自己骗自己：第一次用 `[Text.Encoding]::Latin1` 解码，该属性在本机
+PowerShell 不存在，返回 null → **所有项都显示 0**，看着像"排除生效"。
+换成 `GetEncoding(28591)` 并核对 `len` 等于文件大小、加上对照组，才算数。
+**一个永远返回 0 的检查，和一个证明"确实是 0"的检查，输出一模一样。**
+
+**一个传参坑（不是项目问题）**
+
+`Start-Process -ArgumentList 'Windows Desktop'` 把带空格的预设名拆成
+`Windows` + `Desktop`，Godot 报 `Invalid export preset name: Windows`。
+值得记一笔的是它**同一次输出里列出了正确预设名**——错的是调用方，不是配置。
+
+**`tools/pack_release.py`：为什么需要，以及为什么最后是调 `tar`**
+
+`LayerFarm.exe` 109 MB，超过 GitHub Release 单文件 100 MB 上限，必须压 zip。
+结果压缩这一步连续踩了两个坑，都是**静默**的：
+
+1. `Compress-Archive` 压 73 MB 的 Linux 可执行文件会写出**截断的 zip**：
+   文件头合法（`PK\x03\x04`），全文件找不到 EOCD（`PK\x05\x06`），
+   `Expand-Archive` 报"找不到中央目录结尾记录"。而它退出码 0、文件也在。
+2. 换标准库 `zipfile`：本机 python 是 MinGW/UCRT 构建（3.14.8），
+   `ZipFile.write()` 处理 109 MB 输入时**进程直接消失**——不抛异常、
+   不落输出、`finally` 都不执行。二分到单条 `z.write()` 复现。
+
+最终方案：`tar`（bsdtar 3.8.9，C 实现）打包，Python 只做**读**的校验——
+尾部反查 EOCD 并要求它恰好落在 `size-22`（ZIP 规范位置），再让 tar
+回列出条目。写路径全程不经过 Python。
+
+**验证**：两个包 `eocd = size-22`、`tar -t` 正常列出；解压后与源文件比对
+SHA256 **完全一致**（Win `d25f52aa…`、Linux `14c2def6…`）。
+体积：Windows 104.2 → 36.3 MB，Linux 70.2 → 27.2 MB，均在 100 MB 内。
+
+**发布前要确认的一件事**
+
+打包版启动时读到了开发机上的真实存档（余额 4907）。测试时同机所以正常，
+但**发布前需确认存档落在 `user://` 而非项目目录**，否则玩家之间会互相覆盖进度。
+这一点尚未验证，已记在这里。
 
 
 ### CI：20 项验收门禁接进 GitHub Actions

@@ -11,7 +11,7 @@
 | 设计文档（GDD v3.0） | ✅ 完成 |
 | 仓库与许可（GPL-3.0） | ✅ 完成，已公开推送 |
 | GitHub 工程配置（CI / Issue 模板） | ✅ 完成（`push` / PR 自动触发；3 个 job：平衡模拟 / Godot 单测 / **20 项验收门禁**） |
-| 导出预设（`export_presets.cfg`） | ✅ **已入库**（Windows Desktop + Linux，`gl_compatibility`）；⏳ 导出模板未装，暂出不了包 |
+| 导出预设（`export_presets.cfg`） | ✅ **已入库并实测出包**（Windows Desktop + Linux，`gl_compatibility`；两个平台已导出且验证可运行） |
 | Godot 4 工程骨架 | ✅ 完成 |
 | 原型 P1（层积演出 + 三档 + 炒面） | ✅ **真机验证通过（Godot 4.7.2）** |
 | 单元测试（无第三方依赖） | ✅ **575 项断言全通过**（含逐帧炒面率回归、平衡单一真源校验、存档往返/离线不补算） |
@@ -330,7 +330,9 @@ PrinterDef 被实例化                            → 0 处
 ✅ 3. G6        验收代码搬出 p1_demo.gd   ← 已完成 2026-12-12（2695 → 1207 行）
 ✅ 4. 门禁进 CI  20 项一条命令接进 GitHub Actions   ← 已完成 2026-12-12
 ⏳ 5. 原型发版   打 tag v0.1.0 + 第一份可运行构建
-              ↳ 导出预设已入库（`export_presets.cfg`，Win + Linux），**只差导出模板**
+              ↳ **两个平台的构建都已导出并验证可运行**（Win 109 MB / Linux 74 MB，
+                单文件 embed_pck），zip 包用 `tools/pack_release.py` 打并校验
+                SHA256；**只剩打 tag + 发 Release 这一步**
 6. 垂直切片   S1 机型 → S5 模型+需求 → S4 后处理（最大风险项，尽早验证）→ S3 技能树
               S2 模组 / S6 AI 助手 / S7 美术 并行
 ```
@@ -349,17 +351,26 @@ PrinterDef 被实例化                            → 0 处
 **单测全绿、CI 全绿、画面全错**——现在这个洞堵上了。
 
 
-**第 5 步（发版）当前只卡在导出模板**
+**第 5 步（发版）：构建已就绪，只剩打 tag**
 
-导出预设（`export_presets.cfg`）已经写好并入库了，Windows Desktop 和 Linux
-两个。用 `godot --headless --export-release <preset>` 实测，Godot **认得这两个
-预设**，唯一报错是"在预期路径处未找到导出模板"——也就是说打包链路上除了
-模板文件本身，其余全部就位。
+导出模板装上后，两个平台都已实际导出：
 
-所以这一步不再需要写代码，只需要装模板：编辑器里 `编辑器 → 管理导出模板`
-一键下载，或手动解压到 `%APPDATA%\Godot\export_templates\4.7.2.stable\`。
-（这个项目的 `.gitignore` 原本忽略 `export_presets.cfg`，已改：预设必须入库，
-否则本地能出包、CI 报"找不到预设"，而两边看的是同一个 commit。）
+| 平台 | 二进制 | 启动校验 |
+|-|-|-|
+| Windows | `LayerFarm.exe` 109.3 MB | `--headless --quit-after 60` → rc=0 |
+| Linux | `LayerFarm.x86_64` 73.6 MB | 头 4 字节 `7F 45 4C 46`（ELF） |
+
+单文件（embed_pck）；`exclude_filter` 实测生效（`tools/` `tests/` `docs/` 在
+包内 0 次，`src/` 有）。zip 用 `python -X utf8 tools/pack_release.py` 打，
+脚本会校验 EOCD 位置并回列条目（**不要用 `Compress-Archive`：实测会写出
+截断的 zip 且退出码 0**）。
+
+剩下三件事：
+
+1. `git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`
+2. GitHub Release 上传 `build/dist/` 下两个 zip（36.3 MB / 27.2 MB，均 <100 MB）
+3. **发布前确认存档路径是 `user://` 而非项目目录**——实测打包版读到了开发机
+   的真实存档，若路径不对，玩家之间会互相覆盖进度。此项尚未验证。
 
 
 **为什么 G2 里"耗材改预扣"必须和存档同一批**：存档要写 `filament_rolls`，
