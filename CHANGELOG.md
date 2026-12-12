@@ -5,6 +5,67 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 发版准备：导出预设入库 + `run_gates.py` 与源码对账
+
+**`export_presets.cfg`（Windows Desktop + Linux）**
+
+发版卡在"没有导出预设"上。现在补上，两个预设都指向 `build/`（`build/` 已在
+`.gitignore` 里，产物不会误提交）。渲染器沿用 `project.godot` 的
+`gl_compatibility`；版本号 0.1.0 与 `config/version` 一致；许可证元数据为
+GPL-3.0-or-later。
+
+**它被 `.gitignore` 忽略着——这条必须先改掉**
+
+第 5 行原本是 `export_presets.cfg`（Godot 默认模板就写这一条）。留着它的后果
+很具体：本地能出包、CI 报"找不到预设"，而两边看的是**同一个 commit**。
+预设里没有密钥、模板路径留空（用系统默认），提交无副作用，所以删掉该行并
+写明理由。`export.cfg` 仍然忽略——那是编辑器写出的临时导出状态。
+
+**验证方式：让 Godot 自己去读它**
+
+不是"文件存在就算数"。实测 `--headless --export-release <preset>`：
+
+| 预设 | 结果 |
+|-|-|
+| `Windows Desktop` | 认出来了，唯一错误是 `windows_release_x86_64.exe` 模板缺失 |
+| `Linux` | 认出来了，唯一错误是 `linux_release.x86_64` 模板缺失 |
+
+报的是"**在预期路径处未找到导出模板**"，而不是"预设不存在"或"配置项非法"——
+这证明预设名、平台标识、输出路径、架构、`exclude_filter` 全部被正确解析，
+**只差模板文件本身**。
+
+**`run_gates.py --audit`：清单与源码对账**
+
+清单手写在 `run_gates.py`，分发写在 `p1_verify.gd` 的 `dispatch()`，两处没有
+编译期约束。实测过真实后果：
+
+```text
+godot --headless --path . -- --verify-nonsense
+```
+
+游戏**照常启动、不退出、不报错**——只是没匹配上任何分支，然后像正常游戏一样跑。
+于是参数拼错一个字，或新加门禁时 `dispatch` 漏写一行，症状都是"卡到 120 秒
+超时"，报出来叫"超时"，人往"门禁卡死了"方向查。
+
+现在每轮启动先对账：清单里每个参数名必须在 `dispatch()` 里真的被
+`args.has("...")` 或 `begins_with("...=")` 接住，对不上直接退出码 2 并指出
+是哪一条。超时诊断也分开了：输出里毫无门禁痕迹 → 报"参数可能没被 dispatch 接住"。
+
+**一个自己踩的坑**：第一版扫**整个文件**，结果 `"--verify-clock"` 在源码里
+出现 3 次，头两次在文件开头的注释示例里。注释里写一句
+`# 旧的 --verify-foo 已删除` 就会让对账认为它还被人接——恰恰是最该报的情况。
+改成只截 `dispatch()` 函数体并剔注释行。
+
+**验证**：基线 `--audit` rc=0（18 条参数）；把清单里 `clock` 改成
+`--verify-clockZZ` → rc=2 且指名该门禁；还原后 rc=0；在 `dispatch` 里插一行
+提到假参数的注释 → 仍判为未接住（注释不算数）。全量 20/20 通过（49.5s）。
+
+**遗留**：导出模板仍未安装（`%APPDATA%/Godot/export_templates` 目录为空），
+所以本轮仍**出不了包**——差的就是模板文件（Windows/Linux 各一份）。
+装上之后 `godot --headless --export-release "Windows Desktop" ...` 即可。
+CI 目前只验证、不出包。
+
+
 ### CI：20 项验收门禁接进 GitHub Actions
 
 `run_gates.py` 上一轮解决的是"能一条命令跑全"，没解决"**有人会跑**"。
@@ -42,8 +103,8 @@ Linux CI 上这正好是**一条错命令**，而该提示偏偏出现在"找不
 环境下不会假红（`_is_clean_start()` 保证带 `--` 参数时跳过读档）。
 
 **遗留**：本机没装 Godot 导出模板（`%APPDATA%/Godot/export_templates` 为空），
-所以"第一份可运行构建"这一步本轮**做不到**——需要先装模板并写
-`export_presets.cfg`。CI 目前也只验证、不出包。
+所以"第一份可运行构建"这一步本轮**做不到**。CI 目前也只验证、不出包。
+导出预设见上一条（已补）。
 
 
 ### G6：验收代码搬出 `p1_demo.gd`

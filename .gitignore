@@ -1,8 +1,13 @@
 # Godot 4
 .godot/
 .godot/**/*
+
+# ⚠ `export_presets.cfg` 原先是忽略的（Godot 默认模板就这么写）。
+# 现在它必须入库：导出预设 = "怎么打包"的唯一定义，CI 的导出 job 直接读它。
+# 忽略它的后果是本地能出包、CI 报"找不到预设"，而两边看到的是同一个 commit。
+# 预设里没有密钥/路径依赖（模板路径留空 = 用系统默认），提交没有副作用。
+# export.cfg 仍然忽略：那是编辑器写出的临时导出状态。
 export.cfg
-export_presets.cfg
 *.translation
 .mono/
 data_*/

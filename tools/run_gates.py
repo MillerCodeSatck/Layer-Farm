@@ -29,6 +29,27 @@ G6 要把 1358 行验收代码搬出 `p1_demo.gd`，那是一次性改动 17 条
     python -X utf8 tools/run_gates.py              # 跑全部
     python -X utf8 tools/run_gates.py save clock   # 只跑名字含这些词的
     python -X utf8 tools/run_gates.py --list       # 只列清单
+    python -X utf8 tools/run_gates.py --audit      # 只做清单↔源码对账
+
+== 为什么还要和源码对账 ==
+
+清单是本文件手写的，分发在 `src/ui/p1_verify.gd` 的 `dispatch()` 里，两处
+**没有编译期约束**。真实后果在实测里见过一次：给游戏传一个不存在的参数
+
+    godot --headless --path . -- --verify-nonsense
+
+游戏照常启动、**不退出、不报错**——它只是没匹配上任何分支，然后开始像
+正常游戏一样跑。于是：
+
+  · 参数拼错一个字（`--verify-line-vs-non`）→ 卡到 120 秒超时才 FAIL，
+    报出来的是"超时"，人往"门禁卡死了"方向查；
+  · 新加门禁时清单写了、`dispatch` 漏写一行 → 同上，而且是**静默的**，
+    它长得跟"门禁跑得慢"一模一样。
+
+所以启动时先对账：清单里每个 `gate` 参数的参数名，必须在
+`p1_verify.gd` 里真的有一个 `args.has("...")` 或 `begins_with("...=")`
+接住它。对不上就直接退出码 2 并指出是哪一条。这比"跑到超时再猜"便宜得多，
+也正是这个仓库一贯的做法：把静默失败变成响亮失败。
 """
 
 from __future__ import annotations
@@ -74,6 +95,20 @@ RE_FAIL_LINE = re.compile(
     r"|(失败明细)"
 )
 
+# "门禁痕迹"：用来在超时后区分"门禁卡住"和"参数压根没被接住"。
+#
+# 只看 `[tag]` 形状不够——正常启动也会打 `[save] 验收模式：跳过读档`、
+# `[layout] viewport_rect=...`，那两个正是"游戏在正常跑"的证据，恰好是
+# 我们要排除的情况。所以只认确定属于门禁的行：失败字样、逐项 ✓/✗、
+# 以及各门禁自己打的结论词（通过 / OK / PASS）。
+RE_GATE_TRACE = re.compile(
+    RE_FAIL_LINE.pattern
+    + r"|(✓)"
+    + r"|(结论)"
+    + r"|(\[OK)"          # 部分门禁的逐项前缀
+    + r"|(\bPASS\b)"
+)
+
 
 def decode(b: bytes) -> str:
     """Godot 的 stdout 是 UTF-8，但 Windows 上管道会按码页转一道。
@@ -116,6 +151,88 @@ def find_godot() -> str:
     sys.stderr.write("找不到 Godot。请设置环境变量 GODOT 指向可执行文件，例如：\n%s\n" % hint)
     sys.exit(2)
 
+
+
+# --- 清单 ↔ 源码对账 ---------------------------------------------------------
+#
+# 分发点在 `src/ui/p1_verify.gd` 的 `dispatch()`，两种写法：
+#     if args.has("--verify-clock"):              # 无值参数
+#     if a.begins_with("--verify-tier="):         # 带 =N 的参数
+# 这里不是要"解析 GDScript"，只是把源码里所有被引号包起来的 `--verify-*` /
+# `--print-*` 参数名抓出来当集合用。抓多了不要紧（比如注释里提到的名字也会
+# 被抓到），抓少了才会误报——所以用宽松正则，宁可放过不可错杀。
+VERIFY_SRC = os.path.join("src", "ui", "p1_verify.gd")
+
+# 认定参数名的两种写法，都限定在字符串字面量里：
+#     "args.has(\"--verify-clock\")"       → 无值参数
+#     "\"--verify-tier=\""                → 带值参数（begins_with）
+RE_ARG_LITERAL = re.compile(r'"(--[a-z0-9][a-z0-9-]*)(=?)"')
+
+# ⚠ 必须只扫 `dispatch()` 的函数体，且剔掉注释行。
+#
+# 踩过：第一版扫整个文件，结果源码里 `"--verify-clock"` 出现 3 次，
+# 头两次在文件开头的注释示例里。注释里写一句
+#     # 旧的 --verify-foo 已删除
+# 就会让对账认为 `--verify-foo` 还有人接——恰恰是最该报出来的情况。
+RE_DISPATCH = re.compile(r"^func\s+dispatch\s*\(", re.M)
+
+
+def _dispatch_body(src: str) -> str:
+    """截出 `dispatch()` 的函数体。找不到返回空串（由调用方报错）。"""
+    m = RE_DISPATCH.search(src)
+    if not m:
+        return ""
+    rest = src[m.end():]
+    # 下一个顶格 `func` 或文件结束就是边界。GDScript 缩进是 tab，
+    # 顶格的 `func` 只可能是新的顶层函数。
+    nxt = re.search(r"^func\s", rest, re.M)
+    body = rest[: nxt.start()] if nxt else rest
+    # 剔注释：`dispatch` 里不该有行尾注释藏参数名，但防一手。
+    lines = [ln for ln in body.splitlines() if not ln.lstrip().startswith("#")]
+    return "\n".join(lines)
+
+
+def audit_cli_args() -> list:
+    """返回对不上的 (门禁名, 参数) 列表。空列表 = 对账通过。"""
+    path = os.path.join(ROOT, VERIFY_SRC)
+    try:
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+    except OSError as e:
+        sys.stderr.write("读不到 %s：%s\n" % (VERIFY_SRC, e))
+        return [("<源码不可读>", str(e))]
+
+    body = _dispatch_body(src)
+    if not body:
+        return [("<找不到 dispatch()>", VERIFY_SRC)]
+
+    # 源码里认领的参数名集合：无值形态与带值形态分别记。
+    taken = set()
+    taken_prefixed = set()
+    for name, eq in RE_ARG_LITERAL.findall(body):
+        if eq:
+            taken_prefixed.add(name)      # begins_with("--xxx=")
+        else:
+            taken.add(name)               # args.has("--xxx")
+
+
+    missing = []
+    for gate_name, kind, args in GATES:
+        if kind not in ("gate", "script"):
+            continue
+        for a in args:
+            if not a.startswith("--"):
+                continue
+            # 清单里 `--verify-tier=2` 要被源码的 begins_with("--verify-tier=")
+            # 接住；清单里 `--verify-clock` 要被 args.has("--verify-clock") 接住。
+            if "=" in a:
+                base = a.split("=", 1)[0]
+                if base not in taken_prefixed and base not in taken:
+                    missing.append((gate_name, a))
+            else:
+                if a not in taken and a not in taken_prefixed:
+                    missing.append((gate_name, a))
+    return missing
 
 
 # --- 清单 -------------------------------------------------------------------
@@ -164,7 +281,16 @@ def run_one(godot: str, kind: str, args: list) -> tuple:
         out = decode(p.stdout) + decode(p.stderr)
         return p.returncode, out
     except subprocess.TimeoutExpired as e:
-        return -1, decode(e.stdout or b"") + "\n[run_gates] 超时（%ds），已终止" % TIMEOUT_S
+        # 超时的两种成因要分开报，否则诊断会把人带偏：
+        #   (a) 参数根本没被 dispatch 接住 → 游戏一直跑，永远不退出
+        #   (b) 门禁自己卡住了（await 等不到）→ 已经打了开头但没打结论
+        # 区分办法：看这段输出里有没有**任何**门禁痕迹（结论行 / 逐项 ✓✗）。
+        # 一点痕迹都没有，说明那条命令压根没进业务代码。
+        raw = decode(e.stdout or b"") + decode(e.stderr or b"")
+        if not RE_GATE_TRACE.search(raw):
+            return -1, raw + "\n[run_gates] 超时（%ds）且**无任何门禁输出**：" \
+                              "参数可能没被 dispatch 接住（见 --audit），而非门禁卡死" % TIMEOUT_S
+        return -1, raw + "\n[run_gates] 超时（%ds），已终止" % TIMEOUT_S
 
 
 def judge(rc: int, out: str) -> tuple:
@@ -191,6 +317,23 @@ def main(argv: list) -> int:
     if "--list" in argv:
         for name, kind, args in GATES:
             print("%-20s %-7s %s" % (name, kind, " ".join(args)))
+        return 0
+
+    # 清单 ↔ 源码对账。默认每轮都做（20 项也才一次读文件），
+    # 因为"漏跑一条门禁"恰恰是没人会主动去查的那种失败。
+    missing = audit_cli_args()
+    if missing:
+        sys.stderr.write("\n门禁清单与 %s 对不上——下列参数没有任何分支接住：\n" % VERIFY_SRC)
+        for gate_name, a in missing:
+            sys.stderr.write("  · %-20s %s\n" % (gate_name, a))
+        sys.stderr.write(
+            "\n在 %s 的 dispatch() 里补上对应分支，或把该门禁从 run_gates.py 的 GATES 里删掉。\n"
+            % VERIFY_SRC)
+        return 2
+
+    if "--audit" in argv:
+        n = sum(1 for g in GATES if g[1] in ("gate", "script"))
+        print("对账通过：%d 条门禁参数全部能在 %s 里找到分发分支。" % (n, VERIFY_SRC))
         return 0
 
     selected = [g for g in GATES if not filters or any(f in g[0] for f in filters)]
