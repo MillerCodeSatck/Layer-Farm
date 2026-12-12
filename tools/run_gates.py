@@ -96,6 +96,10 @@ def find_godot() -> str:
     for c in GODOT_CANDIDATES:
         if not c:
             continue
+        # 含路径分隔符（或 Windows 的 .exe）就按路径用 isfile 校验；
+        # 否则当作命令名交给 PATH 找。两边都对：
+        #   Linux 上 GODOT=/home/runner/godot/Godot_v4.7.2-stable_linux.x86_64
+        #   Windows 上 GODOT=D:\godot\Godot_v4.7.2-stable_win64.exe
         if os.path.sep in c or c.endswith(".exe"):
             if os.path.isfile(c):
                 return c
@@ -103,10 +107,13 @@ def find_godot() -> str:
         found = shutil.which(c)
         if found:
             return found
-    sys.stderr.write(
-        "找不到 Godot。请设置环境变量 GODOT 指向可执行文件，例如：\n"
-        '  set GODOT=D:\\godot\\Godot_v4.7.2-stable_win64.exe\n'
-    )
+    # 提示要按平台分开：写死 `set GODOT=...` 在 Linux 上是一条错命令，
+    # 而这里正是"找不到东西"的场合——再给一条不能用的命令最糟。
+    if os.name == "nt":
+        hint = "  set GODOT=D:\\godot\\Godot_v4.7.2-stable_win64.exe"
+    else:
+        hint = "  export GODOT=/path/to/Godot_v4.7.2-stable_linux.x86_64"
+    sys.stderr.write("找不到 Godot。请设置环境变量 GODOT 指向可执行文件，例如：\n%s\n" % hint)
     sys.exit(2)
 
 

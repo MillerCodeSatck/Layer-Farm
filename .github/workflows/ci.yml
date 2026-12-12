@@ -73,3 +73,70 @@ jobs:
       - name: Run unit tests
         run: |
           "$GODOT_BIN" --headless --path . -s tests/run_tests.gd
+
+  # ------------------------------------------------------------------
+  # 3. 验收门禁（20 项：17 条 --verify-* + 单测 + 2 文档校验）
+  # ------------------------------------------------------------------
+  # == 为什么这条必须存在 ==
+  #
+  # 上面两个 job 加起来只覆盖了**一半**的验收面：
+  #   balance      → Python 平衡模拟 + 文档校验
+  #   godot-tests  → 575 条单测
+  # 而 17 条 `--verify-*` 门禁（存档往返、耗材预扣、时钟一致、失效率隔离、
+  # 喷嘴落点、档位落到哪台机…）**一条都没在 CI 里跑过**。
+  #
+  # 这些门禁抓的恰恰是单测抓不到的那一层：单测直接推任务、不经过 `_process`，
+  # 所以"后台产线冻结"、"档位按钮不亮"、"失效率串台"这类接线 bug
+  # 单测全绿、画面全错。历史上三次都是这么漏出去的。
+  #
+  # 更直接的理由：`run_gates.py` 这一轮的体检发现 4 条门禁**永远退 0**。
+  # 如果它们进了 CI，这个事实在第一次提交时就暴露了，不用等到人肉体检。
+  #
+  # == 为什么单独一个 job 而不是塞进 godot-tests ==
+  #
+  # 20 项里最慢的单条约 5 秒，全部约 35 秒。塞进 godot-tests 会让那个 job
+  # 从"30 秒内出结果"变成"1 分钟后"，而单测失败和门禁失败是**两类不同的问题**
+  # （前者是逻辑错，后者是接线错），分成两个 job 时 GitHub 的失败标记直接告诉
+  # 你该看哪边。
+  #
+  # == 为什么不用 --import 预热 ==
+  #
+  # `run_gates.py` 每条都是独立进程，Godot 会各自做一次隐式导入。
+  # 这里仍显式 import 一次：20 个进程并发/串行首次导入 `.godot/` 会互相竞争，
+  # 预热一次最省事，也让失败原因落在"导入"而不是"门禁"上。
+  gates:
+    name: Acceptance gates (20)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download Godot headless
+        run: |
+          mkdir -p "$HOME/godot"
+          URL="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl -fsSL --retry 3 "$URL" -o godot.zip
+          unzip -q godot.zip -d "$HOME/godot"
+          BIN=$(find "$HOME/godot" -maxdepth 1 -type f -name "Godot_v*_linux.x86_64" | head -n1)
+          chmod +x "$BIN"
+          echo "GODOT=$BIN" >> "$GITHUB_ENV"
+          echo "GODOT_BIN=$BIN" >> "$GITHUB_ENV"
+
+      - name: Import project
+        run: |
+          mkdir -p "$HOME/.local/share/godot"
+          "$GODOT_BIN" --headless --path . --import
+
+      # 门禁自己会给非零退出码，且会区分"退出码 0 但汇总行报 FAIL"。
+      # 所以这里不需要再包一层判断。
+      #
+      # ⚠ 不要加 `--filter`：新加门禁时必须默认进入 CI，
+      # 否则又是一个"加了但没人跑"。
+      #
+      # 失败时 run_gates.py 会自己把每条门禁的末尾 40 行打出来（它设计成
+      # "结论在最后，所以只打尾部"），不需要再包一层 summary 步骤。
+      - name: Run all gates
+        run: python -X utf8 tools/run_gates.py
