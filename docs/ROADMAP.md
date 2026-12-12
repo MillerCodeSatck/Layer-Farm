@@ -136,7 +136,7 @@ tools/balance_sim/p1_tier_sim.py:69   fail_rate_per_hour: float = 0.06
 | `src/core/save_game.gd` | 落盘层：`user://save_p1.json`，写序 tmp → rename，`LoadStatus` 五态 |
 | `FarmRunState.to_dict/from_dict` | 纯数据形状，不碰文件，能纯内存单测 |
 | `ProductionLine.to_dict/from_dict` | 序列化放在字段拥有者身上（和 `tick` 同一个理由） |
-| 档位只存 id，不存倍率 | 否则旧档会把玩家永久钉在当时的平衡数值上（第 N 份副本） |
+| 档位存 id、改装倍率存数值 | 前者改平衡对旧档立即生效（速度不影响已打出的层）；后者是这台机身上已经发生的事，不存就是改装凭空蒸发 |
 | 存 `rng_seed`，不存 RNG 内部状态 | 口径 C 不需要重放；但种子必须一致，否则 bug 无法复现 |
 | 在交付 / 购买 / 四选一 / Esc / 关窗时存档 | 覆盖"玩家会介意丢什么" |
 | 验收模式一律不读档也不存档 | 否则 `--verify-shop` 跑一次就把玩家档改成"余额 9999" |
