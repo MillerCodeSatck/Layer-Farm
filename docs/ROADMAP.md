@@ -22,7 +22,7 @@
 | P6 商店与产能 | ✅ 完成：买机器 / 硬化喷嘴 / 耗材 |
 | **P6 本地存档** | ✅ **已完成**：`user://save_p1.json`，口径 C（离线不走时钟），门禁 `--verify-save-roundtrip`（见 G2 / [GDD §13.3](GDD.md#133-存档口径已定案-c-已落地)） |
 | **P7 数值单一真源** | ✅ **已完成**：游戏与模拟器同读 `data/balance/balance_p1.json`，门禁 `--verify-balance-parity` 守住（见 G1 / [GDD §13.2](GDD.md#132-数值单一真源已落地)） |
-| 验收门禁（`--verify-*`） | ✅ 15 个 `_verify_*` 函数，其中 5 个做过变异验证 |
+| 验收门禁（`--verify-*`） | ✅ 17 个 `_verify_*` 入口（+4 个内部辅助），共 20 项**一条命令跑全**：`python -X utf8 tools/run_gates.py` |
 
 ### P1 实机验证结论（2026-12-02，Godot 4.7.2）
 
@@ -257,17 +257,40 @@ PrinterDef 被实例化                            → 0 处
 
 ### G6 · UI 单文件过大
 
-**证据**：`src/ui/p1_demo.gd` 共 **1995 行**，里面同时住着
+**证据（2026-12-07 实测，文档里此前的 1995 / 15 / 980 三个数字都已过时）**
+
+`src/ui/p1_demo.gd` 共 **2687 行 / 72 个 `func`**，里面同时住着
 
 - 主循环与策略（`_process` / `_advance_extra_lines`）
-- 全部验收函数（**15 个** `_verify_*`，从第 1019 行起排到文件末尾，约占 **980 行**）
+- 全部验收函数（**17 个** `_verify_*` 入口 + 4 个内部辅助，从第 1208 行起，约占 **1479 行 = 55%**）
 - 演出与布局
 
 **近期三次 bug 全在这个文件里**（档位按钮高亮、失效率串台、喷嘴落点），
 共同特征是"数据层对了、UI 接错线"。
 
-**建议**：切片前把 `_verify_*` 整体搬到 `src/ui/p1_verify.gd`（纯搬移，不改逻辑）。
-好处不只是变小：验收代码与游戏代码分离后，**改游戏不再需要重跑一遍半数文件长度的无关代码**。
+**⚠ 它不是"纯搬移"**——依赖分四档，估工时别按搬家类算：
+
+| 档 | 门禁 | 依赖 |
+|-|-|-|
+| 1 · 零依赖（5） | shop / hud / orders(+loop) / save-roundtrip(+3 辅助) / balance-parity(+`_strip_comments`) | 自建 `FarmRunState`，不碰节点、不 `await` |
+| 2 · 需主循环（5） | lines-run / clock / filament-e2e(+extra-line) / line-vs-none / shop-runtime | `await process_frame`，但不读 UI 文字 |
+| 3 · 读 UI（6） | tier / nozzle-isolation / select / settle-ttl / debug-restart / repair-no-filament | 要 `_view` / `_status.text` / `_try_buy` / `_on_line_selected` |
+| 0 · 留原地（2） | `_setup_capture` / `_save_viewport_png` | 与 `_process` 的 `_capture_*` 共用状态，搬走反而更绕 |
+
+**建议**：切片前把档 1~3 搬到 `src/ui/p1_verify.gd`（逻辑一字不改，`p1_demo` 持实例），
+档 0 留原地。`_ready` 里那 17 个 `if` 压成一次 `dispatch()`。
+
+**前提已就绪**：`tools/run_gates.py` 能一条命令跑完 20 项并给非零退出码，
+搬家前后各跑一次对比即可。在这之前，17 条门禁全靠人工敲——搬家时漏跑三条
+不会有任何东西报错。
+
+**已知陷阱**（搬家时会集中踩到）：
+
+- `_demo._view` 跨类访问时 GDScript 无 `private` 能过，但**类型推断会退成 `Variant`**，
+  必须显式 `as LayerStackView`，否则成员调用在运行期才炸。
+- 子节点 `_ready` 早于父节点 dispatch，必须由父节点 `add_child` 后**显式调用**，
+  不能让子节点在 `_ready` 里自发跑。
+- `_is_clean_start()`（带 `--` 就不读档）必须留在 `p1_demo`，它管的是读档不是验收。
 
 ---
 

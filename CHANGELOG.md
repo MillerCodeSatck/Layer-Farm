@@ -5,6 +5,84 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 门禁总表 `tools/run_gates.py`
+
+**起因：17 条门禁从来没人跑全过。**
+
+改一次 `_process` 只跑三条相关的，剩下十四条靠"应该没影响吧"。
+这不是懒——没有"一条命令跑全部并给非零退出码"的东西，跑全了也没人看
+结果。而 G6 要一次性改动全部 17 条门禁的所在位置，搬家时漏跑三条
+不会有任何东西报错。
+
+现在：
+
+```
+python -X utf8 tools/run_gates.py              # 20 项全跑
+python -X utf8 tools/run_gates.py save clock   # 只跑名字含这些词的
+python -X utf8 tools/run_gates.py --list
+```
+
+失败时非零退出码，并打印失败项的末尾 40 行输出。
+
+**做这个脚本时查出了 4 个真 bug——它们比脚本本身重要得多。**
+
+体检 `get_tree().quit()` 的全部 26 处调用，逐条对到所属函数后：
+
+| 门禁 | 原来是 | 后果 |
+|-|-|-|
+| `--verify-shop-runtime` | 算出 `FAIL` 但 `quit()` | 退 0，**永远绿** |
+| `--verify-settle-ttl` | 算出 `ok` 但只 `print FAIL`，`quit()` | 退 0，**永远绿** |
+| `--verify-debug-restart` | 同上 | 退 0，**永远绿** |
+| `--verify-balance-parity` | JSON 非法时 `quit()`，**连 `bad += 1` 都没做** | 退 0，**真源被写坏时报绿** |
+
+最后一条最严重：它是 G1 的核心门禁，而 §13.2 自己写着
+「**只会报 OK 的门禁比没有门禁更危险**」。`balance_p1.json` 被写成
+非法 JSON 时，它打印一行 ✗，然后**以成功退出**。
+
+我 G2 那轮的篡改验证之所以能抓到问题，是因为我**手工盯着输出里的
+"失败"二字**。换成 CI 只看退出码，这四条永远不会红。
+
+**先证明它会红，再收工**（G2 那轮抓出的教训）：
+
+| 篡改 | 结果 |
+|-|-|
+| `balance_p1.json` 改成 `[]` | `balance-parity` → 退出码 1，两条 ✗ 都打出来 |
+| 强制 `_verify_settle_ttl` 的 `ok = false` | `settle-ttl` → 退出码 1 |
+| 强制 `_verify_debug_restart` 的 `ok = false` | `debug-restart` → 退出码 1 |
+| 强制 `_verify_shop_runtime` 的 `produced = false` | `shop-runtime` → 退出码 1 |
+
+四条全部由「退 0」变成「退 1」。恢复源码后 20/20 全绿，`TAMPER` 痕迹已清零。
+
+**判定为什么是"双重"的**
+
+只看退出码，上面那四个 bug 一个都抓不到。所以脚本额外扫**汇总行**：
+
+```
+结论：FAIL / 结论=FAIL / 结论：失败 / 全部 XX 项不一致 / ✗ / 【冻结】
+```
+
+这里踩过一个坑值得记：第一版是**全文匹配「失败」**，结果
+`check_numbers` 全绿也判 FAIL——因为它的检查项名字叫「基础**失败**率 0.06」。
+误报一次，人就再也不信这张表了，比漏报更伤。改成只认汇总行。
+
+同理不收 `ERROR:`：单测里 `_test_rng_required` 会**故意**触发
+`PrintJob.advance(): rng 未注入` 的 push_error 来验证它真的会报错，
+stderr 上必然有 ERROR。把它当失败等于惩罚"测了该测的东西"。
+
+**文档修正**（三处数字全是凭印象写的，这次对着代码核过）
+
+- GDD §12.5：`--verify-save-roundtrip` 还标着 `⏳ 未实现`，G2 已落地
+- ROADMAP 概况表：「15 个 `_verify_*`」→ 17 个入口 + 4 个内部辅助
+- ROADMAP G6 段：1995 行 / 15 个 / 980 行 → **2687 行 / 17 个 / 1479 行（55%）**
+
+G6 段落同时重写成"依赖分四档"的表，并写明**它不是纯搬移**。
+原文档写「纯搬移，不改逻辑」，按这个估工会严重低估——
+其中 6 条要读 `_status.text` / `_view` / `_on_line_selected`，
+2 条（截图辅助）根本不该搬。
+
+**验收**：`run_gates.py` 20/20 通过；四条修复各做过"强制失败"验证。
+
+
 ### 本地存档（G2）+ 耗材改为开工预扣
 
 **G2：关掉窗口不再等于一局全丢。**

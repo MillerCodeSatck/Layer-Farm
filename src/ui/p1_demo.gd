@@ -1302,9 +1302,11 @@ func _verify_shop_runtime() -> void:
 	var ok := _try_buy(printer)
 	print("[runtime] 买机器=%s，产线 %d 条，_extra_lines %d 条，余额 %d"
 		% ["成功" if ok else "失败", _state.line_count(), _extra_lines.size(), _state.money])
+	# 断言不成立必须给非零退出码。曾经这里是裸 `quit()`（= 0），
+	# 于是流水线里"没有额外产线"这条永远绿——脚本只 print 了一行 FAIL。
 	if _extra_lines.is_empty():
 		print("[runtime] 结论=FAIL 没有额外产线")
-		get_tree().quit()
+		get_tree().quit(1)
 		return
 
 	var line := _extra_lines[0]
@@ -1321,10 +1323,12 @@ func _verify_shop_runtime() -> void:
 
 	print("[runtime] 推进 %.1f 游戏小时后：交付 %d -> %d 单，余额 %d -> %d"
 		% [float(step) * 0.1, before_delivered, _state.orders_delivered, before_money, _state.money])
+	# 注意别用 `ok`：它在函数开头已经被"买机器成功"占用了。
+	# 这里问的是另一个问题——产线买了之后到底产不产钱。
+	var produced := _state.orders_delivered > before_delivered
 	print("[runtime] 结论=%s"
-		% ("OK 额外产线能独立交付并产钱"
-		   if _state.orders_delivered > before_delivered else "FAIL 产线没产出"))
-	get_tree().quit()
+		% ("OK 额外产线能独立交付并产钱" if produced else "FAIL 产线没产出"))
+	get_tree().quit(0 if produced else 1)
 
 
 ## P6 验收：商店把"钱"换成"产能"。
@@ -1423,7 +1427,7 @@ func _verify_settle_ttl() -> void:
 
 	var ok := _last_settlement_text.is_empty()
 	print("[ttl] 结论=%s" % ("OK 结算文字已消失" if ok else "FAIL 仍在显示"))
-	get_tree().quit()
+	get_tree().quit(0 if ok else 1)
 
 
 ## 验证状态栏两行：模型剩余必须随档位变化，交付时间必须随耗时增长。
@@ -1529,7 +1533,7 @@ func _verify_debug_restart() -> void:
 		and _recovery_left == 0.0 \
 		and _last_outcome_text.is_empty()
 	print("[verify] 结论=%s" % ("OK" if ok else "FAIL"))
-	get_tree().quit()
+	get_tree().quit(0 if ok else 1)
 
 
 func _process(delta: float) -> void:
@@ -2521,8 +2525,12 @@ func _verify_balance_parity() -> void:
 	var raw: Variant = JSON.parse_string(
 			FileAccess.get_file_as_string(Balance.PATH))
 	if not (raw is Dictionary):
+		bad += 1
 		print("[parity] ✗ balance_p1.json 不是合法 JSON 对象")
-		get_tree().quit()
+		print("[parity] 结论 = FAIL（不一致 %d 处）" % bad)
+		# 这里曾经是裸 `quit()`：真源被写成非法 JSON 时，本门禁**报绿退出**。
+		# 而 §13.2 自己写着"只会报 OK 的门禁比没有门禁更危险"。
+		get_tree().quit(1)
 		return
 	var bal: Dictionary = raw
 
