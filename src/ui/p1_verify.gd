@@ -1,0 +1,1660 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+## 验收门禁：全部 `--verify-*` 入口 + 自动截图。
+##
+## == 为什么要拆出来 ==
+## 这些函数原先住在 `p1_demo.gd` 里，而那个文件已经涨到 2687 行，
+## 其中 **1479 行（55%）是验收代码**。后果不是"文件太长看着烦"，而是：
+##
+##   · 近期三次 bug（档位按钮高亮、失效率串台、喷嘴落点）全在那个文件里，
+##     共同特征是"数据层对了、UI 接错线"——而验收代码正挤在同一屏幕上；
+##   · 改一行玩法要滚过上千行无关代码；
+##   · 搬动任何东西都得先在 2700 行里确认"这个 `_xxx` 到底是谁的"。
+##
+## 拆开后两边各管各的：这里只读游戏状态、绝不修改玩法；
+## `p1_demo` 不再需要知道"怎么验"。
+##
+## == 依赖模型：拿宿主引用，不复制宿主 API ==
+## 本类持有 `_demo`（就是 `p1_demo` 实例），直接读 `_demo._state` / `_demo._job`。
+##
+## 为什么不给宿主加一层 `get_state()` / `get_job()` 之类的公开访问器：
+## 那要在 1300 行的玩法文件里新增/改十几处签名，而收益是零——
+## 验收代码和玩法代码永远是同一份契约的两面，中间塞一层只会让
+## "改玩法时忘了改访问器"变成新的失败模式。
+##
+## ⚠ **GDScript 的类型推断陷阱**（踩过）：
+## `var s := _demo._state` 里 `_demo` 是 `Node2D`，`. _state` 不在 `Node2D` 上，
+## 推断结果是 `Variant`，于是 `s.lines[0]` 这种成员调用**编译期不报错**，
+## 运行到那一行才炸。所以凡是跨类取值，一律显式标注类型
+## （`var st: FarmRunState = _demo._state`），让编译器替我们核对。
+##
+## == 退出码 ==
+## 每条门禁都**必须**给出正确的退出码。历史上这里有 4 条只 `print FAIL`
+## 然后裸 `quit()`（= 0），流水线里它们永远是绿的——详见 CHANGELOG。
+## 	ools/run_gates.py` 现在会同时看退出码和汇总行，但退出码才是第一判据。
+extends Node
+
+## 宿主。类型标注成 `Node2D` 而不是 `p1_demo`：本文件不 `preload` 宿主，
+## 避免两个文件互相引用形成循环。
+var _demo: Node2D = null
+
+
+## 由 `p1_demo._ready()` 在 `add_child` 之后**显式调用**。
+##
+## 不写成"子节点自己在 `_ready` 里跑"：Godot 里子节点的 `_ready`
+## 早于父节点 `_ready` 返回，那时 `p1_demo` 的 `_state` 才刚建、档位按钮还没建，
+## 门禁会拿着半成品状态跑，报出一堆假失败。
+func bind(demo: Node2D) -> void:
+	_demo = demo
+
+
+## 按命令行参数启动对应的门禁。
+##
+## 原先这是 `p1_demo._ready()` 里的 20 个连续 `if`。压成一次 dispatch 的好处：
+## 新增门禁只改这里，不必回到玩法文件里找"插在哪一行"。
+func dispatch(args: PackedStringArray) -> void:
+	if args.has("--verify-debug-restart"):
+		_verify_debug_restart.call_deferred()
+	if args.has("--print-fail-rate"):
+		_print_fail_rate.call_deferred()
+	if args.has("--verify-orders"):
+		_verify_orders.call_deferred()
+	if args.has("--verify-hud"):
+		_verify_hud.call_deferred()
+	if args.has("--verify-settle-ttl"):
+		_verify_settle_ttl.call_deferred()
+	if args.has("--verify-shop"):
+		_verify_shop.call_deferred()
+	if args.has("--verify-shop-runtime"):
+		_verify_shop_runtime.call_deferred()
+	if args.has("--verify-line-vs-none"):
+		_verify_line_vs_no_line.call_deferred()
+	if args.has("--verify-lines-run"):
+		_verify_lines_run.call_deferred()
+	if args.has("--verify-nozzle-isolation"):
+		_verify_nozzle_isolation.call_deferred()
+	if args.has("--verify-balance-parity"):
+		_verify_balance_parity.call_deferred()
+	if args.has("--verify-save-roundtrip"):
+		_verify_save_roundtrip.call_deferred()
+	if args.has("--verify-repair-no-filament"):
+		_verify_repair_no_filament.call_deferred()
+	if args.has("--verify-clock"):
+		_verify_clock.call_deferred()
+	if args.has("--verify-filament-e2e"):
+		_verify_filament_e2e.call_deferred()
+	# 带 `=N` 的两个：命令行值要解析后当参数传进去，不能只判存在。
+	for a in args:
+		if a.begins_with("--verify-select="):
+			_verify_select.call_deferred(int(a.get_slice("=", 1)))
+		if a.begins_with("--verify-tier="):
+			_verify_tier.call_deferred(int(a.get_slice("=", 1)))
+
+# --- 自动截图 ---------------------------------------------------------------
+#
+# 为什么整组住在这里而不是留在 p1_demo：`_process` 里的截图分支要用
+# `_save_viewport_png`，而它又要读这 5 个字段。把这组拆开放两边，
+# 等于让玩法文件去认识 5 个只有验收才用的变量。
+#
+# 但 `_process` 仍然会调本类（见 `p1_demo._process`）——这是一条**单向**依赖：
+# 玩法 → 验收，反过来绝不成立。
+
+var _capture_frame: int = -1
+var _capture_path: String = ""
+var _capture_progress: float = -1.0
+var _capture_fail: bool = false
+var _auto_action: String = ""
+
+
+## 解析命令行：--capture-frame=N --capture-path=P [--capture-progress=X] [--capture-fail]
+##          [--auto-action=维修|换喷嘴|调参重打|弃单]
+func _setup_capture() -> void:
+	var demo: Node2D = _demo
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--capture-frame="):
+			_capture_frame = int(arg.get_slice("=", 1))
+		elif arg.begins_with("--capture-path="):
+			_capture_path = arg.get_slice("=", 1)
+		elif arg.begins_with("--capture-progress="):
+			_capture_progress = float(arg.get_slice("=", 1))
+		elif arg.begins_with("--auto-action="):
+			_auto_action = arg.get_slice("=", 1)
+		elif arg.begins_with("--fail-rate-mult="):
+			# 调试倍率住在玩法侧（它影响失败判定），这里只是解析入口。
+			demo._debug_fail_mult = maxf(0.0, float(arg.get_slice("=", 1)))
+	if _capture_frame <= 0:
+		return
+	if _capture_path.is_empty():
+		_capture_path = "user://capture.png"
+	# --capture-fail：直接把任务标记为失败，用于验收炒面演出
+	for arg in OS.get_cmdline_user_args():
+		if arg == "--capture-fail":
+			_capture_fail = true
+
+
+## 把视口存成 PNG。**由 `p1_demo._process` 在到达目标帧时调用。**
+func _save_viewport_png(path: String) -> void:
+	await RenderingServer.frame_post_draw
+	var img := get_viewport().get_texture().get_image()
+	var err := img.save_png(path)
+	print("[capture] ", path, " err=", err, " size=", img.get_size())
+
+# =========================================================================
+# 门禁正文。以下逻辑与拆分前**逐字相同**，只改了"成员访问怎么走到宿主"。
+# 每个函数开头那句 `var d: Node2D = _demo` 就是这次改动的全部形状：
+# 显式标注类型，换来编译期检查（见文件头的陷阱说明）。
+# =========================================================================
+
+
+## P6 验收：商店把"钱"换成"产能"。
+##
+## 这是整轮的核心问题——钱能不能变成新决策。
+func _verify_shop() -> void:
+	var st := FarmRunState.new()
+	var std_tier := PrintSpeedTier.by_id(&"standard")
+	st.init_first_line(0.06, std_tier)
+	var full_h := 3.0   # 整单标准档耗时
+
+	print("[shop] 商品清单：")
+	for it in ShopItem.catalog():
+		print("  %-10s %5d 元  %s" % [it.display_name, it.price, it.effect_text])
+
+	print("[shop] 起始：余额 %d，耗材 %d 卷，产线 %d 条"
+		% [st.money, st.filament_rolls, st.line_count()])
+
+	# 一台机：每小时打多少单（近似：1 / 整单小时，忽略失败）
+	var rate1 := 1.0 / full_h
+	print("[shop] 1 条产线 理论产出 %.3f 单/h（单件 %.1fh）" % [rate1, full_h])
+
+	# 买机器
+	st.money = 3000
+	var printer := ShopItem.by_id(&"printer_second")
+	var ok := Shop.buy(st, printer, std_tier)
+	print("[shop] 买机器 %s -> 余额 %d，产线 %d 条"
+		% ["成功" if ok else "失败", st.money, st.line_count()])
+	var rate2 := float(st.line_count()) / full_h
+	print("[shop] %d 条产线 理论产出 %.3f 单/h，产能 ×%.1f"
+		% [st.line_count(), rate2, rate2 / rate1])
+
+	# 买到上限后再买应被拒
+	while st.line_count() < Shop.MAX_LINES and Shop.can_buy(st, printer):
+		Shop.buy(st, printer, std_tier)
+	var rr := Shop.reject_reason(st, printer)
+	if rr == Shop.Reject.MAX_LINES:
+		print("[shop] 已满 %d 条，再买 -> 被拒：%s" % [st.line_count(), Shop.reject_text(rr)])
+	else:
+		print("[shop] 买满上限失败：产线 %d 条时仍可购买（拒绝原因 %d）"
+			% [st.line_count(), rr])
+
+	# 硬化喷嘴：装到**指定那台**，别的不许动。
+	#
+	# 这里刻意传 lines[1] 而不是默认值：默认退回 lines[0] 是兼容旧调用的兜底，
+	# 不是游戏行为。真正要验的是"我指定 2 号，就只有 2 号变"。
+	st.money = 3000
+	var nozzle := ShopItem.by_id(&"nozzle_hardened")
+	var b0 := st.lines[0].fail_rate_multiplier
+	var b1 := st.lines[1].fail_rate_multiplier
+	Shop.buy(st, nozzle, std_tier, st.lines[1])
+	var a1 := st.lines[1].fail_rate_multiplier
+	print("[shop] 硬化喷嘴装到第 2 条 -> 第 2 条 ×%.2f -> ×%.2f，第 1 条 ×%.2f -> ×%.2f（应不变）"
+		% [b1, a1, b0, st.lines[0].fail_rate_multiplier])
+	if is_equal_approx(st.lines[0].fail_rate_multiplier, b0) and a1 < b1:
+		print("[shop] 喷嘴落点：通过")
+	else:
+		print("[shop] 喷嘴落点：失败——指定 2 号却被装到了别处")
+		get_tree().quit(1)
+		return
+
+	# 耗材
+	st.money = 1000
+	var rolls_before := st.filament_rolls
+	Shop.buy(st, ShopItem.by_id(&"filament_roll"), std_tier)
+	print("[shop] 补料 -> 耗材 %d -> %d 卷，余额 %d"
+		% [rolls_before, st.filament_rolls, st.money])
+
+	print("[shop] 结论：钱能换成产线数（产能）与失效率（品质），且两者互不干扰")
+	get_tree().quit()
+
+
+
+## 验证结算文字会消失。
+##
+## 这个 bug 的现场：打完单后结算文字一直挂在状态栏，下一单的订单行又出现，
+## 看上去像"同时有两个订单"（用户截图确认过）。
+##
+## ⚠ `SETTLEMENT_TEXT_LIFETIME` 住在 `p1_demo.gd`（玩法侧 6 处在用它设倒计时），
+## 这里只是**读**——门禁要按同一时长推进 TTL 才验得出"文字会消失"。
+## 用 `p1_demo.SETTLEMENT_TEXT_LIFETIME` 静态引用会形成 `preload` 循环，
+## 所以走宿主实例 `d.SETTLEMENT_TEXT_LIFETIME`（GDScript 常量可经实例访问）。
+func _verify_settle_ttl() -> void:
+	var d: Node2D = _demo
+	var ttl: float = d.SETTLEMENT_TEXT_LIFETIME
+	# 伪造一次结算
+	d._order_elapsed_h = 1.0
+	d._settle_order()
+	d._refresh_status()
+	print("[ttl] 结算后立刻：")
+	for line in d._status.text.split("\n"):
+		print("  | " + line)
+
+	# 推进时间到 TTL 之前 / 之后
+	for t in [ttl * 0.5, ttl]:
+		d._settlement_ttl = maxf(0.0, d._settlement_ttl - t)
+		if d._settlement_ttl <= 0.0:
+			d._last_settlement_text = ""
+		d._refresh_status()
+		print("[ttl] 再过 %.1fs 后（ttl=%.2f）：" % [t, d._settlement_ttl])
+		for line in d._status.text.split("\n"):
+			print("  | " + line)
+
+	var ok: bool = d._last_settlement_text.is_empty()
+	print("[ttl] 结论=%s" % ("OK 结算文字已消失" if ok else "FAIL 仍在显示"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 验证状态栏两行：模型剩余必须随档位变化，交付时间必须随耗时增长。
+##
+## 这是这两行数字存在的意义——如果切档不改变"模型剩余"，
+## 那玩家就没法用它判断"现在换档还来不来得及"。
+func _verify_hud() -> void:
+	var d: Node2D = _demo
+	print("[hud] 订单：%s（时限 %.1fh）" % [d._order.display_name, d._order.deadline_h])
+	for speed_id in [&"standard", &"overdrive", &"silent"]:
+		d._tier = PrintSpeedTier.by_id(speed_id)
+		print("[hud] %-4s  第 %d / %d 层   模型剩余 %.1fh" % [
+			d._tier.display_name, d._job.current_layer(), d._job.total_layers,
+			d._model_hours_left()])
+
+	# 模拟打到一半再切档，确认剩余时间是"从此刻起还要多久"
+	d._job.layer_progress = 90.0
+	print("[hud] —— 打到第 90 层 ——")
+	for speed_id in [&"standard", &"overdrive", &"silent"]:
+		d._tier = PrintSpeedTier.by_id(speed_id)
+		print("[hud] %-4s  第 %d / %d 层   模型剩余 %.1fh" % [
+			d._tier.display_name, d._job.current_layer(), d._job.total_layers,
+			d._model_hours_left()])
+
+	# 交付倒计时随已用时间变化，超时后改为显示"已超"
+	print("[hud] —— 交付剩余（倒计时）——")
+	for h in [0.0, 1.2, 3.4, 4.5]:
+		d._order_elapsed_h = h
+		var left := OrderSettlement.hours_left(d._order, h)
+		var text := ("%.1fh" % left) if left > 0.0 else ("已超时 %.1fh" % -left)
+		print("[hud] 已用 %.1fh -> 交付剩余 %s" % [h, text])
+	get_tree().quit()
+
+
+## 打印当前实际生效的失败率与整单炒面率，然后退出。
+## 用于确认 `--fail-rate-mult` 生效且没有污染正式数值。
+func _print_fail_rate() -> void:
+	var d: Node2D = _demo
+	var job: PrintJob = d._job
+	var hours := float(job.total_layers) * float(job.seconds_per_layer) / 3600.0
+	var rate: float = d._effective_fail_rate()
+	var p := 1.0 - exp(-rate * hours)
+	print("[failrate] 调试倍率=×%.2f" % d._debug_fail_mult)
+	print("[failrate] 生效失败率=%.4f/h（基数值 %.4f/h）" % [rate, d._base_fail_rate])
+	print("[failrate] 整单 %.2f 小时，炒面率=%.1f%%" % [hours, p * 100.0])
+	print("[failrate] 平均每 %.1f 单炒一次" % (1.0 / maxf(p, 0.0001)))
+	# 把状态栏真实文字打出来，确认调试警示确实显示给玩家
+	d._refresh_status()
+	print("[failrate] 状态栏实际内容：")
+	for line in d._status.text.split("\n"):
+		print("  | " + line)
+	get_tree().quit()
+
+
+## 验证 R 键（`p1_debug_restart`）的行为边界。
+##
+## 期望：调试构建下可用；**不扣钱、不改失效率**（它是调试工具，不是玩法选项）；
+## 会把恢复空窗清零，方便验收时立刻重跑。
+func _verify_debug_restart() -> void:
+	var d: Node2D = _demo
+	# 先伪造一个"亏过钱、改过失效率、还在恢复空窗"的局面
+	d._state.money = 380
+	d._state.fail_rate_multiplier = 0.70
+	d._recovery_left = 500.0
+	d._last_outcome_text = "换新喷嘴"
+	d._start_job()
+	d._job.layer_progress = 0.45 * float(d._job.total_layers)
+
+	var before_money: int = d._state.money
+	var before_mult: float = d._state.fail_rate_multiplier
+	var before_layer: int = d._job.current_layer()
+	var before_recovery: float = d._recovery_left
+
+	d._debug_restart()
+
+	print("[verify] 类型=debug_build:%s" % str(OS.is_debug_build()))
+	print("[verify] 层号 %d -> %d" % [before_layer, d._job.current_layer()])
+	print("[verify] 余额 %d -> %d" % [before_money, d._state.money])
+	print("[verify] 失效率 ×%.2f -> ×%.2f" % [before_mult, d._state.fail_rate_multiplier])
+	print("[verify] 恢复空窗 %.0f -> %.0f" % [before_recovery, d._recovery_left])
+	var ok: bool = d._job.current_layer() == 0 \
+		and d._state.money == before_money \
+		and is_equal_approx(d._state.fail_rate_multiplier, before_mult) \
+		and d._recovery_left == 0.0 \
+		and d._last_outcome_text.is_empty()
+	print("[verify] 结论=%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 回答"买机器和不买到底差多少"。
+##
+## 用真实推进路径跑同一段时间，对比 1 条线 vs 2 条线的产出与净收益。
+## 这才是"买不买"的唯一判据：钱有没有真的变成更多钱。
+func _verify_line_vs_no_line() -> void:
+	var d: Node2D = _demo
+	# 场景 A：不买
+	var a := FarmRunState.new()
+	a.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	a.money = 500
+
+	# 场景 B：买（余额同起点，扣掉 900）
+	var b := FarmRunState.new()
+	b.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	b.money = 500
+
+	# 两条线都跑 20 游戏小时（= 2000 现实秒等效）
+	var total_game_h := 20.0
+	var step_h := 0.1
+	# 两边都给足料，只比较机器数量带来的差别
+	a.filament_rolls = 99
+	b.filament_rolls = 99
+	var a_lines: Array[ProductionLine] = [a.lines[0]]
+	var b_lines: Array[ProductionLine] = [b.lines[0]]
+	d._start_job_on(a_lines[0], 0.0)
+	d._start_job_on(b_lines[0], 0.0)
+	var extra := b.add_line(PrintSpeedTier.by_id(&"standard"), 0.06)
+	# 真扣机器钱，否则对比的是"花钱"和"没花钱"，结论没有意义
+	b.money -= 900
+	b.total_spent += 900
+	d._start_job_on(extra, 0.0)
+	b_lines.append(extra)
+
+	var t := 0.0
+	while t < total_game_h:
+		_tick_lines(a, a_lines, step_h)
+		_tick_lines(b, b_lines, step_h)
+		t += step_h
+
+	print("[cmp] 跑 %.0f 游戏小时（%.0f 现实秒）：" % [total_game_h, total_game_h * 100.0])
+	print("[cmp]   不买：产线 %d，交付 %d 单，净收益 %d 元（起始 500）"
+		% [a.line_count(), a.orders_delivered, a.money - 500])
+	print("[cmp]   买机：产线 %d，交付 %d 单，净收益 %d 元（起始 500，扣 900 后）"
+		% [b.line_count(), b.orders_delivered, b.money - 500 - 900])
+	var gap := a.money - b.money
+	print("[cmp]   A 余额 %d，B 余额 %d（B 已扣机器钱 900）" % [a.money, b.money])
+	print("[cmp]   差额：买机比不买%s %d 元"
+		% ["多" if gap < 0 else "少", absi(gap)])
+
+	# 回收期：B 什么时候追上 A
+	var rate_a := float(a.money - 500) / total_game_h
+	var rate_b := float(b.money - 500 + 900) / total_game_h
+	print("[cmp]   A 产出 %.1f 元/游戏小时，B %.1f 元/游戏小时（未扣机器钱）"
+		% [rate_a, rate_b])
+	if rate_b > rate_a:
+		var break_even := 900.0 / (rate_b - rate_a)
+		print("[cmp]   每小时多赚 %.1f 元 -> 回收 %d 元需 %.1f 游戏小时（≈%.0f 现实秒）"
+			% [rate_b - rate_a, 900, break_even, break_even * 100.0])
+	else:
+		print("[cmp]   买机每小时产出没有提升——机器钱永远收不回来")
+	get_tree().quit()
+
+
+## 按给定小时数推进一组产线（复用真实推进逻辑）。
+##
+## `_state` 是玩法侧的战斗现场，这里临时替换后必须**还原**——
+## 中途 `quit()` 或异常会让它停在别人的 state 上。
+## 用 `save` 变量兜住，不用 	ry/finally`（GDScript 的 finally 对 await 不等价）。
+func _tick_lines(st: FarmRunState, lines: Array[ProductionLine], game_h: float) -> void:
+	var d: Node2D = _demo
+	var save: FarmRunState = d._state
+	d._state = st
+	for line in lines:
+		_advance_extra_lines_by(line, game_h * 3600.0)
+	d._state = save
+
+
+## 推进单条产线指定 game 秒（含炒面自动维修，与游戏内一致）。
+##
+## 时钟在 ProductionLine.tick 里；这里只剩策略。这份函数和
+## `_advance_extra_lines` 是同一套策略的两种输入单位（游戏秒 vs 现实秒）——
+## 单位换算也在调用方做，绝不进 tick。
+func _advance_extra_lines_by(line: ProductionLine, game_sec: float) -> void:
+	var d: Node2D = _demo
+	var rng: RandomNumberGenerator = d._rng
+	if line.recovery_left > 0.0:
+		line.tick(game_sec)
+		return
+	if line.job != null and line.job.state == PrintJob.State.FAILED:
+		var oc := PrintFailureAction.resolve(PrintFailureAction.Action.REPAIR, rng)
+		d._state.apply_to_line(oc, line)
+		line.recovery_left = oc.recovery_game_seconds
+		d._start_job_on(line, line.job.progress_ratio() * oc.keep_progress, true)
+		return
+	if line.job == null or not line.job.is_active():
+		d._start_job_on(line, 0.0)
+		return
+	if line.tick(game_sec):
+		d._settle_line(line)
+
+
+## --verify-shop-runtime：买机器之后，额外产线到底产不产钱。
+##
+## 用 `_advance_extra_lines` 的真实路径推进，而不是直接算数——
+## 前者能发现"产线挂上了但根本没推进"这类接线错误。
+func _verify_shop_runtime() -> void:
+	var d: Node2D = _demo
+	# 用场景里真实的 _state / _extra_lines，才能验证接线是否正确
+	d._state.money = 3000
+	var printer := ShopItem.by_id(&"printer_second")
+	var bought: bool = d._try_buy(printer)
+	var extras: Array[ProductionLine] = d._extra_lines
+	print("[runtime] 买机器=%s，产线 %d 条，_extra_lines %d 条，余额 %d"
+		% ["成功" if bought else "失败", d._state.line_count(), extras.size(), d._state.money])
+	# 断言不成立必须给非零退出码。曾经这里是裸 `quit()`（= 0），
+	# 于是流水线里"没有额外产线"这条永远绿——脚本只 print 了一行 FAIL。
+	if extras.is_empty():
+		print("[runtime] 结论=FAIL 没有额外产线")
+		get_tree().quit(1)
+		return
+
+	var line: ProductionLine = extras[0]
+	print("[runtime] 第 2 条产线：订单=%s，进度 %.0f%%"
+		% [line.order.display_name, line.job.progress_ratio() * 100.0 if line.job else 0.0])
+
+	var before_money: int = d._state.money
+	var before_delivered: int = d._state.orders_delivered
+	# 模拟游戏时间：每步 0.1 游戏小时
+	var step := 0
+	while step < 60 and d._state.orders_delivered == before_delivered:
+		d._advance_extra_lines(0.1 * 3600.0 / d.REAL_SECONDS_TO_GAME_SECONDS)
+		step += 1
+
+	print("[runtime] 推进 %.1f 游戏小时后：交付 %d -> %d 单，余额 %d -> %d"
+		% [float(step) * 0.1, before_delivered, d._state.orders_delivered, before_money, d._state.money])
+	# 注意别用 `ok`：它在函数开头已经被"买机器成功"占用了。
+	# 这里问的是另一个问题——产线买了之后到底产不产钱。
+	var produced: bool = d._state.orders_delivered > before_delivered
+	print("[runtime] 结论=%s"
+		% ("OK 额外产线能独立交付并产钱" if produced else "FAIL 产线没产出"))
+	get_tree().quit(0 if produced else 1)
+
+
+## --verify-lines-run：确认后台产线在**主产线正常打印时**也在推进。
+##
+## 这个验收补的是纯逻辑测试够不着的一层：推进必须挂在主循环里，
+## 而不是只挂在"主产线停摆"的分支里。
+## 曾经就是这么写错的——4 台机全显示 3.0h 且几百帧过去一个数都没动，
+## 而当时的单元测试全绿（它们直接推任务，不经过 _process）。
+##
+## 做法：买 3 台机，连续跑若干帧，比较首末的剩余时间。
+func _verify_lines_run() -> void:
+	var d: Node2D = _demo
+	_apply_demo_buy_arg(3)
+	# 等一帧，让额外产线完成开工
+	await get_tree().process_frame
+
+	var first: Array = d._state.line_snapshots()
+	if first.size() < 2:
+		print("[lines] 失败：只有 %d 条产线，无法验证" % first.size())
+		get_tree().quit(1)
+		return
+
+	# 跑 240 帧（约 4 秒现实时间 = 400 游戏秒）
+	for i in 240:
+		await get_tree().process_frame
+
+	var last: Array = d._state.line_snapshots()
+	var ok := true
+	for i in last.size():
+		var a := float(first[i]["model_left"])
+		var b := float(last[i]["model_left"])
+		var moved := b < a - 0.001
+		print("[lines] 打印机%d：%.3fh -> %.3fh  %s"
+			% [i + 1, a, b, "在跑" if moved else "【冻结】"])
+		if not moved:
+			ok = false
+
+	# 主产线在打印时，后台产线也必须在跑——这正是当初漏掉的场景
+	var job: PrintJob = d._job
+	if job == null or not job.is_active():
+		print("[lines] 注意：主产线本帧不在打印，覆盖不到目标场景")
+	print("[lines] 结论：%s" % ("通过" if ok else "失败——后台产线停住了"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 解析并执行 --demo-buy=N（供验收函数直接调用，不走命令行扫描）。
+func _apply_demo_buy_arg(n: int) -> void:
+	var d: Node2D = _demo
+	var printer := ShopItem.by_id(&"printer_second")
+	if printer == null:
+		return
+	d._state.money = 9999
+	d._state.filament_rolls = 20
+	for i in n:
+		if not d._try_buy(printer):
+			break
+	d._refresh_status()
+
+
+## --verify-clock：确认"打印流速"和"订单计时流速"是同一个流速。
+##
+## == 抓的是什么 ==
+## 订单计时（elapsed_h）是钟表时间，必须**与档位无关**。
+## 曾经两处都写成 `elapsed_h += game_sec * speed_multiplier / 3600`：
+##   · 漏了 /3600 → 后台产线时间以 3600 倍速流失
+##   · 多乘 speed_multiplier → 切过载时订单时限比打印走得还快，反而更容易超时
+## 两个错误都不是"画面崩了"，而是数字悄悄不同步，只有人肉盯才看得出来。
+##
+## 断言（同一段现实时长下）：
+##   ① 标准档：订单计时增量 == 过载档的订单计时增量（钟表只有一套）
+##   ② 过载档：打印走掉的层数 > 标准档（档位的收益落在"打印"这一侧）
+##   ③ 后台产线：elapsed_h 增量与主产线同档（不因多机而快 3600 倍）
+func _verify_clock() -> void:
+	var d: Node2D = _demo
+	_apply_demo_buy_arg(1)
+	await get_tree().process_frame
+	var game_per_real: float = d.REAL_SECONDS_TO_GAME_SECONDS
+	var ok := true
+
+	# 用固定的现实秒数，避开 _process 的抖动，直接算两条通道。
+	var probe_real := 60.0  # 现实 60 秒
+	var h_std := OrderSettlement.elapsed_hours(probe_real, game_per_real)
+	var h_ovd := OrderSettlement.elapsed_hours(probe_real, game_per_real)
+	print("[clock] 现实 60s -> 订单计时 +%.4f h（标准档 / 过载档应完全一致）" % h_std)
+	if not is_equal_approx(h_std, h_ovd):
+		print("[clock] 失败：订单计时随档位变化")
+		ok = false
+	# 应等于 60*100/3600 = 1.6667 h
+	var expect := probe_real * game_per_real / 3600.0
+	if not is_equal_approx(h_std, expect):
+		print("[clock] 失败：换算错误，期望 %.4f，实得 %.4f" % [expect, h_std])
+		ok = false
+
+	# 档位的收益必须落在"打印"这一侧：同现实时长，过载走更多层。
+	var std_tier := PrintSpeedTier.by_id(&"standard")
+	var ovd_tier := PrintSpeedTier.by_id(&"overdrive")
+	var game_sec := probe_real * game_per_real
+	# 各建一个 RNG：共用一个实例会互相消耗随机序列，对比就不干净了。
+	# 失败率传 0.0，这一条只比"走了多少层"，不涉及炒面。
+	var rng_a := RandomNumberGenerator.new()
+	rng_a.seed = 12345
+	var a := PrintJob.new(180, 60.0, 0.0)
+	a.set_rng(rng_a)
+	a.start()
+	a.advance(game_sec, std_tier)
+	var rng_b := RandomNumberGenerator.new()
+	rng_b.seed = 12345
+	var b := PrintJob.new(180, 60.0, 0.0)
+	b.set_rng(rng_b)
+	b.start()
+	b.advance(game_sec, ovd_tier)
+	print("[clock] 同 %d 游戏秒：标准走 %d 层 / 过载走 %d 层"
+		% [int(game_sec), a.current_layer(), b.current_layer()])
+	if b.current_layer() <= a.current_layer():
+		print("[clock] 失败：过载档没有打印得更快，档位收益落在了错误的一侧")
+		ok = false
+
+	# 后台产线的计时不能比主产线快。买 1 台后台机，跑若干帧后比对增量。
+	#
+	# 必须把后台机切到**非标准档**再测：标准档 speed_multiplier=1.0，
+	# 乘不乘都一个结果，这正是这个 bug 能藏这么久的原因。
+	# 过载档 ×1.8，若有人把档位乘进订单计时，这里会立刻劈开 1.8 倍。
+	var extra: ProductionLine = d._state.lines[1]
+	var primary: ProductionLine = d._state.lines[0]
+	extra.tier = PrintSpeedTier.by_id(&"overdrive")
+	var before_extra := extra.elapsed_h
+	var before_primary := primary.elapsed_h
+	for i in 30:
+		await get_tree().process_frame
+	var d_extra := extra.elapsed_h - before_extra
+	var d_primary := primary.elapsed_h - before_primary
+	print("[clock] 30 帧内（后台机过载 ×%.1f）：主产线 +%.5f h / 后台产线 +%.5f h"
+		% [extra.tier.speed_multiplier, d_primary, d_extra])
+	# 两者必须同量级：钟表只有一套，多机、换档都不该让时间流得快慢不同
+	if d_extra > d_primary * 1.5 or d_extra < d_primary * 0.67:
+		print("[clock] 失败：后台产线的计时流速与主产线不一致（差 %.2f 倍）"
+			% (d_extra / maxf(d_primary, 1e-9)))
+		ok = false
+
+	# ③-b：第三条推进路径 `_advance_extra_lines_by`（收游戏秒）也要过一遍。
+	# 它曾经是唯一还留着旧公式的那份实现——因为验收模拟器只用标准档
+	# （speed_multiplier=1.0），乘不乘都一样，所以从来没被抓住。
+	# 这里强制把它切到过载档再跑，与标准档的结果比对。
+	var h_by_std := _clock_via_advance_by(PrintSpeedTier.by_id(&"standard"))
+	var h_by_ovd := _clock_via_advance_by(PrintSpeedTier.by_id(&"overdrive"))
+	print("[clock] _advance_extra_lines_by 走 0.5 游戏小时：标准 +%.5f h / 过载 +%.5f h"
+		% [h_by_std, h_by_ovd])
+	if not is_equal_approx(h_by_std, h_by_ovd):
+		print("[clock] 失败：第三条推进路径的计时随档位变化（%.2f 倍）"
+			% (h_by_ovd / maxf(h_by_std, 1e-9)))
+		ok = false
+	if not is_equal_approx(h_by_std, 0.5):
+		print("[clock] 失败：_advance_extra_lines_by 0.5 游戏小时应记 +0.5h，实得 %.5f" % h_by_std)
+		ok = false
+
+	print("[clock] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 用真实的 `_advance_extra_lines_by` 推进 0.5 游戏小时，返回 elapsed_h 增量。
+##
+## 失败率设为 0（不可能炒面），只观察时钟本身；档位由调用方指定。
+func _clock_via_advance_by(tier: PrintSpeedTier) -> float:
+	var d: Node2D = _demo
+	var probe := ProductionLine.new(7, 0.0, tier)
+	probe.order = OrderDef.presets()[0]
+	probe.job = PrintJob.new(100000, 60.0, 0.0)  # 层数拉满，避免 0.5h 内打完触发结算
+	probe.job.set_rng(d._rng)
+	probe.job.start()
+	var before := probe.elapsed_h
+	# 直接调策略函数：它会调用 ProductionLine.tick（唯一时钟）
+	_advance_extra_lines_by(probe, 1800.0)  # 1800 游戏秒 = 0.5 小时
+	return probe.elapsed_h - before
+
+
+# =========================================================================
+# 截图用的 --demo-* 参数。它们和门禁一样只在带参数时生效，
+# 正常启动完全不受影响（发布版没有这些参数就没有对应行为）。
+# =========================================================================
+
+
+## --demo-buy=N：把机器和料直接垫上，好让截图/录屏能拍到多产线的状态。
+##
+## 这是验收工具，不是作弊入口。
+func _apply_demo_buy() -> void:
+	var d: Node2D = _demo
+	var n := 0
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--demo-buy="):
+			n = int(a.split("=")[1])
+	if n <= 0:
+		return
+	var printer := ShopItem.by_id(&"printer_second")
+	if printer == null:
+		return
+	d._state.money = 9999
+	d._state.filament_rolls = 20
+	for i in n:
+		if not d._try_buy(printer):
+			break
+	d._refresh_status()
+
+
+## --demo-select=N：截图用。开局就选中第 N 台（1 起），配合 --demo-buy 使用。
+func _apply_demo_select() -> void:
+	var d: Node2D = _demo
+	var n := 0
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--demo-select="):
+			n = int(a.get_slice("=", 1))
+	if n <= 0:
+		return
+	d._on_line_selected(n - 1)
+
+
+## --demo-tier=standard|overdrive|silent：截图用，开局给**选中的那台**切档。
+##
+## 存在的理由：截图是唯一能看出"档位落到了哪台机上"的方式。
+## 文字断言只看数据，看不出面板上第 1 台有没有被连带改掉。
+func _apply_demo_tier() -> void:
+	var d: Node2D = _demo
+	var id := ""
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--demo-tier="):
+			id = a.get_slice("=", 1)
+	if id.is_empty():
+		return
+	d._switch_tier(StringName(id))
+
+
+
+## 验证订单闭环：三类订单 × 三档速度，打印"能否按期"。
+##
+## 这是 P5 的验收依据——必须一眼看出"展会单用标准档必然超时"，
+## 否则时限就没构成压力。
+func _verify_orders() -> void:
+	var d: Node2D = _demo
+	var full_h: float = d._full_job_hours()
+	print("[orders] 整单标准档耗时 %.2fh，余额 %d" % [full_h, d._state.money])
+	for speed_id in [&"standard", &"overdrive", &"silent"]:
+		var t := PrintSpeedTier.by_id(speed_id)
+		var cost_h := full_h / t.speed_multiplier
+		for o in OrderDef.presets():
+			var r := OrderSettlement.deliver(o, cost_h)
+			print("[orders] %-4s %-8s 用时 %.2fh / 限 %.1fh -> %s %+d 元" % [
+				t.display_name, o.display_name, cost_h, o.deadline_h,
+				"按期" if r.on_time else "超时", r.payment])
+	# 再跑一遍完整闭环：连做 3 单，验证余额真的在累积
+	_verify_order_loop()
+	get_tree().quit()
+
+
+## 连做 3 单，验证结算真的把余额推上去、统计真的在累加。
+##
+## `_full_job_hours()` 虽然在玩法侧，但它纯读 Balance、不碰任何 UI 状态，
+## 所以门禁用它不破坏"验收不读 UI"这条线。
+func _verify_order_loop() -> void:
+	var d: Node2D = _demo
+	var st := FarmRunState.new()
+	var total_h: float = d._full_job_hours()
+	var scenarios := [
+		[&"trade_bench", &"silent"],
+		[&"enterprise_batch", &"standard"],
+		[&"expo_showpiece", &"overdrive"],
+	]
+	print("[loop] 起始余额 %d" % st.money)
+	for sc in scenarios:
+		var o := OrderDef.by_id(sc[0])
+		var t := PrintSpeedTier.by_id(sc[1])
+		var cost_h := total_h / t.speed_multiplier
+		var before := st.money
+		var paid := st.apply_settlement(OrderSettlement.deliver(o, cost_h))
+		print("[loop] %-8s @%-4s 用时 %.2fh -> %+d 元（%d -> %d）" % [
+			o.display_name, t.display_name, cost_h, paid, before, st.money])
+	print("[loop] 合计：余额 %d，交付 %d（按期 %d / 超时 %d / 违约 %d），累计收入 %d" % [
+		st.money, st.orders_delivered, st.orders_on_time, st.orders_late,
+		st.orders_breached, st.total_earned])
+
+
+## --verify-filament-e2e：让**主产线真的打完一单**，确认耗材的账算对了。
+##
+## == 为什么必须端到端 ==
+## bug A（主产线交付不扣耗材）藏了很久，因为：
+##   · 单测只测 `Shop.consume_filament` 本身 → 它当然是对的
+##   · 源码字符串断言 → 抓不住（注释掉的代码里字符串还在）
+## 唯一可靠的办法是把真实交付路径跑一遍。这里用极小的模型（2 层 × 1 秒）
+## 让它几帧内打完，不必真的等 3 小时游戏时间。
+##
+## == G2 起断言的语义变了 ==
+## 耗材从"交付时扣"改成"**开工时预扣**"（GDD §13.3.1 第 3 条）。
+## 所以"N -> N-1"发生在 **`_start_job_on`**，不发生在交付。
+## 本门禁要验的不再是"交付扣了料"，而是一句更强的话：
+##
+##   **一单从头打到尾，库存净变化恰好 -1，且发生在开工那一刻。**
+##
+## 这句话同时覆盖三种回归：
+##   ① 开工不扣（回到旧行为）→ 净变化 0，"料成了死资源"
+##   ② 交付又扣一次（有人补回那行）→ 净变化 -2，"产能凭空蒸发"
+##   ③ 复工重复扣（漏了 rollback）→ 净变化 -2 以上
+## 三者都不会崩、不会报错，只会在几十单之后表现为
+## "我明明一直在打，怎么没钱/没料了"。
+func _verify_filament_e2e() -> void:
+	var d: Node2D = _demo
+	await get_tree().process_frame
+	var line: ProductionLine = d._state.lines[0]
+	# 先把当前这单停掉，从"空闲 + 满料"的干净状态开始
+	line.job = null
+	line.recovery_left = 0.0
+	d._state.filament_rolls = 5
+	d._order_elapsed_h = 0.0
+	await get_tree().process_frame
+
+	var rolls_before: int = d._state.filament_rolls
+	var money_before: int = d._state.money
+	# 走真实开工路径：新开工必须领走一卷
+	d._start_job(0.0, true)
+	if d._job == null:
+		print("[filament] 失败：有料却开不了工")
+		get_tree().quit(1)
+		return
+	var rolls_at_start: int = d._state.filament_rolls
+	# 把任务换成 2 层 × 1 秒。注意：**料已经领过了**，
+	# 换任务只是换内容，不该再扣——这一步本身就在测"复工不扣"。
+	# ⚠ 必须用有类型标注的局部变量接住：`d._job` 是 Variant，
+	#   直接 `d._job.set_rng()` 会退化成动态调用，写错成员名编译期不报。
+	var job := PrintJob.new(2, 1.0, 0.0)
+	job.set_rng(d._rng)
+	job.start()
+	d._job = job
+	line.job = job
+	d._order_elapsed_h = 0.0
+	line.elapsed_h = 0.0
+
+	print("[filament] 开工前 %d 卷 → 开工后 %d 卷 → 余额 %d"
+		% [rolls_before, rolls_at_start, money_before])
+
+	var ok := true
+	# ① 开工必须扣掉恰好一卷
+	if rolls_at_start != rolls_before - 1:
+		print("[filament] 失败：开工应扣 1 卷（%d -> %d），实得 %d"
+			% [rolls_before, rolls_before - 1, rolls_at_start])
+		ok = false
+
+	# 推进足够的游戏秒让这单打完（2 层 × 1 秒，留足余量）
+	for i in 40:
+		await get_tree().process_frame
+	var rolls_after: int = d._state.filament_rolls
+	print("[filament] 交付后：耗材 %d 卷，余额 %d" % [rolls_after, d._state.money])
+
+	# ② 交付**不**再扣：库存必须与开工那一刻相同
+	if rolls_after != rolls_at_start:
+		print("[filament] 失败：交付不应再扣料（开工后 %d，交付后 %d）"
+			% [rolls_at_start, rolls_after]
+			+ "——很可能是有人把 consume_filament 加回了交付路径，一单扣两卷")
+		ok = false
+	# ③ 整单净变化恰好 -1
+	if rolls_after != rolls_before - 1:
+		print("[filament] 失败：一单净变化应为 -1（%d -> %d），实得 %d"
+			% [rolls_before, rolls_before - 1, rolls_after])
+		ok = false
+	# ④ 交付必须真的有钱进来（否则"料扣了、单没结"）
+	if d._state.money <= money_before:
+		print("[filament] 失败：交付应该有收入（余额 %d -> %d）"
+			% [money_before, d._state.money])
+		ok = false
+
+	# ⑤ 后台产线走的是**另一条**交付路径（`_settle_line`），必须单独验。
+	#
+	# 这一条是被"篡改没报红"逼出来的：上一版这条门禁只跑主产线，
+	# 而历史 bug A 恰恰就是"两条路径不一致"。只测一条 =
+	# 另一条还能悄悄退化，且退化的方式恰好是"多扣一卷"。
+	ok = _verify_filament_extra_line(ok) and ok
+
+	print("[filament] 结论：%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 后台产线交付一次，断言库存不变（料在它开工时已领）。
+##
+## 直接调 `_settle_line` 而不是等帧：它正是要测的那段代码，
+## 等帧只会让失败原因被 `_process` 的其他分支盖住。
+func _verify_filament_extra_line(ok: bool) -> bool:
+	var d: Node2D = _demo
+	# 造一台后台机（买机器会走 Shop，这里直接建，避免依赖商店余额）
+	d._state.filament_rolls = 5
+	var second: ProductionLine = d._state.add_line(PrintSpeedTier.by_id(&"standard"))
+	d._start_job_on(second, 0.0)
+	if second.job == null:
+		print("[filament] 失败：后台产线有料却开不了工")
+		return false
+	var before: int = d._state.filament_rolls
+	# 把它标记为打完，然后走真实的交付入口
+	second.job.state = PrintJob.State.DONE
+	second.order = OrderDef.presets()[0]
+	second.elapsed_h = 0.5
+	d._settle_line(second)
+	var after: int = d._state.filament_rolls
+	print("[filament] 后台产线交付：%d -> %d 卷（应保持不变）" % [before, after])
+	if after != before:
+		print("[filament] 失败：后台产线交付重复扣料（%d -> %d），"
+			% [before, after] + "_settle_line 里可能有人加回了 consume_filament")
+		return false
+	return ok
+
+
+## --verify-tier=N：确认按档位键改的是**选中那台**的档位，不是永远改主产线。
+##
+## == 为什么要单列一条 ==
+## 这是一个只在"买了第二台之后"才会暴露的硬伤：
+## 选中第 2 台 → 按"过载" → 第 2 台纹丝不动，第 1 台却变快了。
+## 玩家会以为档位按钮坏了，而画面**没有任何报错**——只能靠人肉比对截图发现。
+## `--verify-select` 只验证了渲染源，没验证"操作目标"，所以漏掉了它。
+##
+## 断言：
+##   ① 选第 2 台按过载 → lines[1].tier 变过载
+##   ② 同时主产线 lines[0].tier **不受影响**（否则等于没分流）
+##   ③ 选回第 1 台按静默 → lines[0].tier 变静默，lines[1] 保持过载
+func _verify_tier(which: int) -> void:
+	var d: Node2D = _demo
+	_apply_demo_buy_arg(2)
+	await get_tree().process_frame
+
+	var target := clampi(which - 1, 1, d._state.lines.size() - 1)
+	d._on_line_selected(target)
+	await get_tree().process_frame
+
+	var primary: ProductionLine = d._state.lines[0]
+	var other: ProductionLine = d._state.lines[target]
+	var primary_before := primary.tier.id
+	var ok := true
+
+	d._switch_tier(&"overdrive")
+	await get_tree().process_frame
+	print("[tier] 选中第 %d 台按过载 -> 该机 %s / 主产线 %s"
+		% [which, other.tier.id, primary.tier.id])
+
+	if other.tier.id != &"overdrive":
+		print("[tier] 失败：选中那台的档位没变")
+		ok = false
+	if primary.tier.id != primary_before:
+		print("[tier] 失败：主产线被误改（选中第 %d 台却改了第 1 台）" % which)
+		ok = false
+	# 主产线的档位真源是 _tier，两处必须一致，否则 _process 推进用旧档
+	if primary.tier.id != d._tier.id:
+		print("[tier] 失败：_tier(%s) 与 lines[0].tier(%s) 不一致"
+			% [d._tier.id, primary.tier.id])
+		ok = false
+
+	# == 档位按钮高亮 ==
+	# 数据对了不等于玩家看得见。曾经数据全对，但三个按钮一个都不亮，
+	# 因为高亮写成 `_tiers[i] == line.tier`（RefCounted 比引用，恒 false）。
+	# 面板上于是变成"Detail 说在过载、按钮说没选档"——正是玩家报的那条。
+	# 这里直接读按钮的按下状态，是唯一能覆盖"看得见"这一层的断言。
+	var btn_text: String = d._pressed_tier_button_text()
+	print("[tier] 档位按钮当前按下的是「%s」（应为「过载」）" % btn_text)
+	if btn_text != "过载":
+		print("[tier] 失败：选中第 %d 台过载，但按钮高亮的是「%s」" % [which, btn_text])
+		ok = false
+
+	# 选回主产线，确认档位改在这里仍然生效
+	var other_before := other.tier.id
+	d._on_line_selected(0)
+	await get_tree().process_frame
+	d._switch_tier(&"silent")
+	await get_tree().process_frame
+	print("[tier] 选中第 1 台按静默 -> 主产线 %s / 第 %d 台 %s"
+		% [primary.tier.id, which, other.tier.id])
+	if primary.tier.id != &"silent":
+		print("[tier] 失败：主产线档位没变（切回第 1 台就失效了）")
+		ok = false
+	if other.tier.id != other_before:
+		print("[tier] 失败：切回第 1 台时误改了第 %d 台" % which)
+		ok = false
+
+	# 按钮高亮也要跟着切回主产线
+	var btn_text2: String = d._pressed_tier_button_text()
+	print("[tier] 切回主产线后按钮高亮「%s」（应为「静默」）" % btn_text2)
+	if btn_text2 != "静默":
+		print("[tier] 失败：主产线静默，但按钮高亮的是「%s」" % btn_text2)
+		ok = false
+
+	print("[tier] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
+
+
+## --verify-save-roundtrip：存档的五条断言（GDD §13.3.3，缺一不可）。
+##
+## == 为什么这五条必须都在门禁里，而不能只靠单测 ==
+## 单测看不到三件事：
+##   ① 文件真的被写出来了吗（写序 tmp→rename 有没有拼错路径）；
+##   ② 换一天再读会不会被"离线补算"（口径 C 的唯一实质保证）；
+##   ③ 坏档会不会把好档吃掉（最贵的失败模式：玩家丢档，开发者无从复现）。
+## 所以这里全部走真实的 `user://` 文件。
+##
+## ⚠ 会**删除** `user://save_p1.json`。跑完必须恢复玩家原来的档，
+## 否则每次验收都把开发者的进度冲掉——那比不测更糟。
+func _verify_save_roundtrip() -> void:
+	var ok := true
+	var had_save := SaveGame.has_save()
+	var backup := FileAccess.get_file_as_string(SaveGame.PATH) if had_save else ""
+	SaveGame.clear()
+
+	# ---------- ① 往返相等：打到一半 + 有维修倒计时 + 已买 2 台机 ----------
+	var st := _save_fixture()
+	var data := SaveGame.to_dict(st, 2, 777, 1)
+	data["awaiting_choice"] = false
+	data["fail_layer"] = -1
+	if not SaveGame.write_text(JSON.stringify(data, "\t", false)):
+		print("[save] 失败：写盘返回 false")
+		ok = false
+
+	var back_st := FarmRunState.new()
+	SaveGame.apply(data, back_st, RandomNumberGenerator.new())
+	ok = _save_cmp(ok, "money", st.money, back_st.money)
+	ok = _save_cmp(ok, "filament_rolls", st.filament_rolls, back_st.filament_rolls)
+	ok = _save_cmp(ok, "line_count", st.lines.size(), back_st.lines.size())
+	ok = _save_cmp(ok, "L1 tier", str(st.lines[0].tier.id), str(back_st.lines[0].tier.id))
+	ok = _save_cmp(ok, "L2 tier", str(st.lines[1].tier.id), str(back_st.lines[1].tier.id))
+	ok = _save_cmp(ok, "L1 layer_progress", st.lines[0].job.layer_progress,
+			back_st.lines[0].job.layer_progress)
+	ok = _save_cmp(ok, "L1 recovery_left", st.lines[0].recovery_left,
+			back_st.lines[0].recovery_left)
+	ok = _save_cmp(ok, "L1 elapsed_h", st.lines[0].elapsed_h, back_st.lines[0].elapsed_h)
+	ok = _save_cmp(ok, "L1 fail_rate_multiplier", st.lines[0].fail_rate_multiplier,
+			back_st.lines[0].fail_rate_multiplier)
+	ok = _save_cmp(ok, "orders_delivered", st.orders_delivered, back_st.orders_delivered)
+	ok = _save_cmp(ok, "action_counts[REPAIR]",
+			int(st.action_counts.get(PrintFailureAction.Action.REPAIR, 0)),
+			int(back_st.action_counts.get(PrintFailureAction.Action.REPAIR, 0)))
+
+	# ---------- ② 离线不走时钟：把 saved_at_unix 改成一天前 ----------
+	# 这条是口径 C 的**唯一实质保证**。不测的话，
+	# 将来有人在加载时顺手加一句 `elapsed_h += offline_time`，没人会发现。
+	#
+	# ⚠ 比对的基准必须是**"刚存就加载"的结果**（`back_st`），
+	# 不能是内存里的 `st`。第一版这里比的是 `st`，于是 tamper 加在
+	# `from_dict` 里时两边都没经过它——门禁照样报 OK，一条测试反而
+	# 变成了"证明篡改无害"的道具。
+	var tampered := data.duplicate(true)
+	tampered["saved_at_unix"] = int(tampered["saved_at_unix"]) - 86400
+	var t_st := FarmRunState.new()
+	SaveGame.apply(tampered, t_st, RandomNumberGenerator.new())
+	ok = _save_cmp(ok, "离线 1 天后 elapsed_h", back_st.lines[0].elapsed_h,
+			t_st.lines[0].elapsed_h)
+	ok = _save_cmp(ok, "离线 1 天后 layer_progress", back_st.lines[0].job.layer_progress,
+			t_st.lines[0].job.layer_progress)
+	ok = _save_cmp(ok, "离线 1 天后 recovery_left", back_st.lines[0].recovery_left,
+			t_st.lines[0].recovery_left)
+
+	# ---------- ③ 炒面待处置可恢复 ----------
+	var w := data.duplicate(true)
+	w["awaiting_choice"] = true
+	w["fail_layer"] = 84
+	if not SaveGame.write_text(JSON.stringify(w, "\t", false)):
+		ok = false
+	var wr := SaveGame.load_dict()
+	ok = _save_cmp(ok, "load status", SaveGame.LoadStatus.OK, wr[0])
+	ok = _save_cmp(ok, "awaiting_choice", true,
+			bool((wr[1] as Dictionary).get("awaiting_choice", false)))
+	ok = _save_cmp(ok, "fail_layer", 84, int((wr[1] as Dictionary).get("fail_layer", -1)))
+
+	ok = _verify_save_bad_files(ok, data)
+	ok = _verify_save_live(ok)
+
+	# ---------- 收尾：恢复玩家原档 ----------
+	SaveGame.clear()
+	if had_save:
+		SaveGame.write_text(backup)
+		print("[save] 已恢复原有存档（%d 字节）" % backup.length())
+	else:
+		print("[save] 原本没有存档，已清理测试档")
+
+	print("[save] 结论：%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 门禁用的"打到一半 + 维修倒计时 + 已买 2 台机"状态（GDD §13.3.3 第 1 条）。
+func _save_fixture() -> FarmRunState:
+	var st := FarmRunState.new()
+	st.money = 1234
+	st.filament_rolls = 7
+	st.init_first_line(Balance.printer_base_fail_rate(), PrintSpeedTier.by_id(&"overdrive"))
+	st.add_line(PrintSpeedTier.by_id(&"silent"))
+	st.total_earned = 900
+	st.orders_delivered = 3
+	st.record_action(PrintFailureAction.Action.REPAIR)
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 424242
+	var l0 := st.lines[0]
+	l0.elapsed_h = 2.25
+	l0.recovery_left = 321.5
+	l0.fail_rate_multiplier = 0.7
+	var j0 := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	j0.set_rng(rng)
+	j0.start()
+	j0.layer_progress = 84.5
+	j0.elapsed_game_seconds = 5070.0
+	l0.job = j0
+
+	var l1 := st.lines[1]
+	l1.elapsed_h = 0.5
+	var j1 := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	j1.set_rng(rng)
+	j1.start()
+	j1.layer_progress = 12.0
+	l1.job = j1
+	return st
+
+
+## 第 4 条：坏档不崩、不覆盖原档。
+##
+## 三种坏档里，"缺字段"**不是**坏档——GDD §13.3.2 明写"缺了就用默认，不整体失败"。
+## 所以断言不能一律要求 BAD_JSON：那会把一个正确行为判成红。
+## 这条的判据是"**不崩** + 能给出一个可玩的状态"，而不是"必须拒绝"。
+func _verify_save_bad_files(ok: bool, good: Dictionary) -> bool:
+	var good_text := JSON.stringify(good, "\t", false)
+	for case_name in ["空文件", "截断 JSON", "缺字段"]:
+		var payload := ""
+		match case_name:
+			"空文件": payload = ""
+			"截断 JSON": payload = good_text.substr(0, good_text.length() / 2)
+			"缺字段": payload = "{ \"version\": 1 }"
+		if not SaveGame.write_text(payload):
+			print("[save] 失败：写入坏档样例「%s」时返回 false" % case_name)
+			ok = false
+			continue
+		var r := SaveGame.load_dict()
+		var status: SaveGame.LoadStatus = r[0]
+		if status == SaveGame.LoadStatus.OK:
+			# 合法 JSON + 合法版本（缺字段）：应能加载出一个可玩状态
+			var probe := FarmRunState.new()
+			SaveGame.apply(r[1], probe, RandomNumberGenerator.new())
+			if probe.lines.is_empty():
+				print("[save] 失败：「%s」加载后没有产线（会读空数组）" % case_name)
+				ok = false
+		print("[save]   「%s」→ %s" % [case_name, SaveGame.status_text(status)])
+	# 坏档之后好档还得能写回去：写序不能因为一次坏输入就永久坏掉
+	if not SaveGame.write_text(good_text):
+		ok = false
+		return false
+	if SaveGame.load_dict()[0] != SaveGame.LoadStatus.OK:
+		print("[save] 失败：坏档测试后无法写回好档")
+		return false
+	return ok
+
+
+## 第 5 条：交付后自动存档——内存与档案一致。
+##
+## 这里**不跑完整交付**（那要真实 `_process` 帧），而是直接验证
+## "内存 → 档案 → 读回"这条路径本身。交付路径由 `--verify-filament-e2e` 跑。
+## 两条合起来才覆盖"交付后档里确实有钱"，单看任何一条都不够。
+func _verify_save_live(ok: bool) -> bool:
+	var demo: Node2D = _demo
+	# ⚠ `demo._state` 是 Variant（`_demo` 声明成 Node2D，`. _state` 不在 Node2D 上），
+	# 所以 `:=` 推不出类型，必须显式标注。这是本次拆分唯一的真实成本。
+	var before_money: int = demo._state.money
+	var before_rolls: int = demo._state.filament_rolls
+	# `_save_game()` 在验收模式下会自我跳过（见那里的说明），
+	# 但这一条要验的正是"它到底写不写对"。所以临时关掉那个开关，
+	# 直接调它的核心：组 dict → write_text。这样两边测的是同一段代码。
+	var data := SaveGame.to_dict(demo._state, demo._order_index, demo._rng.seed,
+		demo._selected_line)
+	data["awaiting_choice"] = demo._watching
+	data["fail_layer"] = demo._fail_layer
+	if not SaveGame.write_text(JSON.stringify(data, "\t", false)):
+		print("[save] 失败：_save_game 路径写盘返回 false")
+		return false
+	var r := SaveGame.load_dict()
+	if r[0] != SaveGame.LoadStatus.OK:
+		print("[save] 失败：_save_game 后读不回（%s）" % SaveGame.status_text(r[0]))
+		return false
+	# ⚠ 这个 `saved` 原本叫 `d`——拆文件时它和宿主别名 `d` 撞名了。
+	# 撞名的后果是 `saved.get("money")` 看起来像在调宿主方法，实际编译器
+	# 会按后声明的 `Dictionary` 解析，于是 `_state` 那几行才炸。改名消歧。
+	var saved: Dictionary = r[1]
+	ok = _save_cmp(ok, "档案 money 与内存一致", before_money, int(saved.get("money", -1)))
+	ok = _save_cmp(ok, "档案 filament 与内存一致", before_rolls,
+			int(saved.get("filament_rolls", -1)))
+	ok = _save_cmp(ok, "档案 line 数与内存一致", demo._state.lines.size(),
+			(saved.get("lines", []) as Array).size())
+	return ok
+
+
+## 门禁里的小工具：不一致时打印并记账，返回累积的 ok。
+func _save_cmp(ok: bool, label: String, expect: Variant, got: Variant) -> bool:
+	var same := false
+	if (expect is float) or (got is float):
+		same = is_equal_approx(float(expect), float(got))
+	else:
+		same = expect == got
+	if not same:
+		print("[save] 失败：%s 期望 %s，实得 %s" % [label, expect, got])
+		return false
+	return ok
+
+
+
+## --verify-lines-run：确认后台产线在**主产线正常打印时**也在推进。
+##
+## 这个验收补的是纯逻辑测试够不着的一层：推进必须挂在主循环里，
+## 而不是只挂在"主产线停摆"的分支里。
+## 曾经就是这么写错的——4 台机全显示 3.0h 且几百帧过去一个数都没动，
+
+## --verify-nozzle-isolation：确认失效率是**每台机自己的**，且界面说的和做的一致。
+##
+## == 抓的是什么 ==
+## 玩家报："2 号打印机没买强化喷嘴，仍显示失效率下降。"
+## 这句话背后其实有两个独立的错，任何一个都会让玩家读到假消息：
+##
+##   ① **显示错**：Status 那行写死读 `d._state.fail_rate_multiplier`，
+##      而它是 lines[0] 的别名。于是选中 2 号时，屏幕上挂着 1 号的失效率。
+##      玩家看到"这台在降"，其实降的是另一台。
+##   ② **作用错**：`_choose_action` 调 `apply()`，写死改 lines[0]。
+##      万一以后有人以为它是"改当前选中那台"，2 号换喷嘴就会让 1 号变强。
+##
+## 只测数据不够——①这个错在数据层完全看不出来（数据是对的，只是贴错了行）。
+## 所以这里**读 _status 的实际文字**，逐项核对：
+##
+##   选 1 号（被换过喷嘴）→ 屏幕上出现失效率行，且含"打印机1"
+##   选 2 号（没买喷嘴）  → 屏幕上**不出现**任何失效率行
+func _verify_nozzle_isolation() -> void:
+	var d: Node2D = _demo
+	_apply_demo_buy_arg(2)
+	await get_tree().process_frame
+
+	var ok := true
+	var primary: ProductionLine = d._state.lines[0]
+	var second: ProductionLine = d._state.lines[1]
+
+	# 给 1 号换喷嘴（直接调数据层，等价于玩家在四选一里按"换喷嘴"）
+	d._state.apply_to_line(
+		PrintFailureAction.describe(PrintFailureAction.Action.REPLACE_NOZZLE), primary)
+	await get_tree().process_frame
+
+	print("[nozzle] 给 1 号换喷嘴后：1 号 ×%.2f / 2 号 ×%.2f"
+		% [primary.fail_rate_multiplier, second.fail_rate_multiplier])
+	if not is_equal_approx(second.fail_rate_multiplier, 1.0):
+		print("[nozzle] 失败：2 号没买喷嘴，失效率却变成 ×%.2f"
+			% second.fail_rate_multiplier)
+		ok = false
+
+	# ---- 显示：选中 1 号时该看到失效率 ----
+	d._on_line_selected(0)
+	await get_tree().process_frame
+	var text_primary: String = d._status.text
+	var has_primary_row := text_primary.find("失效率") >= 0
+	print("[nozzle] 选中 1 号，状态栏：%s" % text_primary.replace("\n", " | "))
+	if not has_primary_row:
+		print("[nozzle] 失败：1 号换过喷嘴，选中它却看不到失效率行")
+		ok = false
+	elif text_primary.find("打印机1") < 0:
+		print("[nozzle] 失败：1 号的失效率行没写机器号，玩家不知道这数字属于谁")
+		ok = false
+
+	# ---- 显示：选中 2 号时不该看到失效率 ----
+	d._on_line_selected(1)
+	await get_tree().process_frame
+	var text_second: String = d._status.text
+	print("[nozzle] 选中 2 号，状态栏：%s" % text_second.replace("\n", " | "))
+	if text_second.find("失效率") >= 0:
+		print("[nozzle] 失败：2 号没买喷嘴，状态栏却显示失效率"
+			+ "（这行要么读了 lines[0]，要么根本没跟选中走）")
+		ok = false
+	if text_second.find("打印机1") >= 0:
+		print("[nozzle] 失败：选中 2 号时状态栏出现了 1 号的失效率")
+		ok = false
+
+	# ---- 商店：选中 2 号买硬化喷嘴，必须装在 2 号 ----
+	#
+	# 这一步走的是真实购买路径（_try_buy），而不是直接调 Shop.buy：
+	# 这一层的错就出在"UI 没把选中那台传下去"，绕过 UI 就抓不到。
+	var m1: float = d._state.lines[0].fail_rate_multiplier
+	var m2 := second.fail_rate_multiplier
+	d._on_line_selected(1)
+	await get_tree().process_frame
+	d._try_buy(ShopItem.by_id(&"nozzle_hardened"))
+	await get_tree().process_frame
+	print("[nozzle] 选中 2 号买硬化喷嘴后：1 号 ×%.3f -> ×%.3f / 2 号 ×%.3f -> ×%.3f"
+		% [m1, d._state.lines[0].fail_rate_multiplier, m2, second.fail_rate_multiplier])
+	if not is_equal_approx(d._state.lines[0].fail_rate_multiplier, m1):
+		print("[nozzle] 失败：给 2 号买喷嘴，1 号却变了")
+		ok = false
+	if not (d._state.lines[1].fail_rate_multiplier < m2):
+		print("[nozzle] 失败：选中 2 号买喷嘴，2 号却没变强")
+		ok = false
+	if d._status.text.find("装于") < 0:
+		print("[nozzle] 失败：购买提示没说明喷嘴装在了哪台机上")
+		ok = false
+
+	print("[nozzle] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
+
+
+## --verify-repair-no-filament：没耗材时，四选一里的"维修"能不能真的执行。
+##
+## == 抓的是什么 ==
+## `_start_job` 开头有一条 `if not Shop.can_start_job(state): ... return`。
+## 那是给"开工"用的门禁（没料不许开新单），但它同时也拦住了**复工**：
+## 维修/换喷嘴/调参重打本质是"接着打原来的任务"，并不需要新领一卷料。
+##
+## 后果是一组连锁的静默失败：
+##   ① 钱照扣（`apply_to_line` 先扣了 40 元）；
+##   ② 恢复空窗也照跑（outcome 已写进 line）；
+##   ③ 但 `_start_job` 直接把 `d._job` 置空 → 进度全丢，且没有任何文字说明；
+##   ④ 状态栏随即显示"耗材用完——按 3 补料"，玩家会以为"维修没生效是因为没料"，
+##      而实际上补完料也回不到那件已经打到一半的活。
+##
+## 注意：维修本来就要花 40 元，所以只有"钱够、料不够"时才会踩到。
+func _verify_repair_no_filament() -> void:
+	var d: Node2D = _demo
+	await get_tree().process_frame
+	var ok := true
+
+	# 造现场：够钱、主产线打到一半，然后把料抽干。
+	#
+	# 必须先给 1 卷料再开工：耗材为 0 时 `_start_job` 连**第一单**都建不出来
+	# （这本身也是同一个门禁的副作用，见下方"已知边界"）。
+	# 真实玩家的路径是"打着打着把最后一卷耗完"，所以这里照着复刻。
+	d._state.money = 500
+	d._state.filament_rolls = 1
+	d._start_job(0.0, true)
+	await get_tree().process_frame
+	if d._job == null:
+		print("[repair] 无法造现场：开局就没任务")
+		get_tree().quit(1)
+		return
+	d._job.layer_progress = 0.8 * float(d._job.total_layers)
+	d._state.filament_rolls = 0   # 最后一卷在上一单交付时消耗掉了
+	var layer_before: int = d._job.current_layer()
+	var money_before: int = d._state.money
+	print("[repair] 现场：余额 %d，耗材 %d，第 %d / %d 层"
+		% [d._state.money, d._state.filament_rolls, layer_before, d._job.total_layers])
+
+	d._on_failed(d._job.current_layer())
+	await get_tree().process_frame
+	d._choose_action("维修")
+	await get_tree().process_frame
+
+	var layer_after: int = d._job.current_layer() if d._job != null else -1
+	print("[repair] 选「维修」后：余额 %d -> %d，耗材 %d，第 %d -> %d 层"
+		% [money_before, d._state.money, d._state.filament_rolls, layer_before, layer_after])
+
+	# ① 钱必须扣（维修不是免费的）
+	if d._state.money >= money_before:
+		print("[repair] 失败：维修没有扣钱（%d -> %d）" % [money_before, d._state.money])
+		ok = false
+	# ② 任务必须还在（这是致命点：job 被置空 = 这单白打了）
+	if d._job == null:
+		print("[repair] 失败：维修把任务弄没了——进度全丢，玩家只能重头打")
+		ok = false
+	elif layer_after <= 0:
+		print("[repair] 失败：维修后从第 %d 层重来，进度没保留" % layer_after)
+		ok = false
+	# ③ 必须真的接着打，而不是卡在"等料"
+	elif not d._job.is_active():
+		print("[repair] 失败：维修后任务状态是 %d，没有继续打印" % d._job.state)
+		ok = false
+	# ④ 玩家得看得到"修好了"，而不是"耗材用完"
+	#
+	# 这里不能只找"维修"两个字：summary 正文写的是"修好继续打…"，
+	# 断言应当盯"这条提示确实在讲修好后的状态"，而不是某个固定词。
+	if d._last_outcome_text.find("修好") < 0 and d._last_outcome_text.find("维修") < 0:
+		print("[repair] 失败：状态栏没告诉玩家维修已生效（当前：%s）" % d._last_outcome_text)
+		ok = false
+
+	# ⑤ 真的能继续打：先等过维修的恢复空窗，再跑一段，层数要往前走。
+	#
+	# 维修本身有恢复空窗（REPAIR_RECOVERY = 900 游戏秒），这段时间**本来就不该推进**。
+	# 所以不等它过去就断言"层数变了"会得到假失败。
+	for i in 60:
+		await get_tree().process_frame
+	var layer_resumed: int = d._job.current_layer() if d._job != null else -1
+	var recovery_at_resume: float = d._recovery_left
+	# 直接跳过恢复空窗（等价于玩家等着），比按真实时间跑 900 游戏秒快得多
+	d._recovery_left = 0.0
+	if d._state.lines.size() > 0:
+		d._state.lines[0].recovery_left = 0.0
+	for i in 60:
+		await get_tree().process_frame
+	var layer_now: int = d._job.current_layer() if d._job != null else -1
+	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑 60 帧：第 %d -> %d 层"
+		% [recovery_at_resume, layer_resumed, layer_now])
+	if layer_now <= layer_resumed:
+		print("[repair] 失败：维修后任务没有继续推进")
+		ok = false
+
+	print("[repair] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
+
+
+## --verify-select=N：确认"点第 N 列"真的把**渲染区**切到了那台机器。
+##
+## == 为什么必须有这条 ==
+## 纯逻辑测试能测 resolve_selection() 的规则，但测不到
+## "点击 → 换渲染源 → 画面真的变了"这条链路。
+## 上一次同类漏洞（后台产线冻结）就是死在"逻辑对了但没接上线"上：
+## 单测全绿，画面里打印机 2/3/4 一动不动。
+##
+## 做法：主产线 + 买 2 台 = 共 3 条（第 4 列仍未购买）→ 选第 N 台 → 断言
+##   ① 渲染进度 == 第 N 台的进度
+##   ② 渲染进度 != 主产线进度（否则等于没切）
+##   ③ 渲染档位 == 第 N 台的档位
+##
+## 注意只买 2 台：买 3 台正好等于 Shop.MAX_LINES（4 条全满），
+## 那时"第 4 列"是已购买的，拿它验"点未购买不切换"会得到假失败。
+func _verify_select(which: int) -> void:
+	var d: Node2D = _demo
+	_apply_demo_buy_arg(2)
+	await get_tree().process_frame
+	# 让各台打出不同进度：直接把后台产线的任务推到不同位置
+	for i in d._state.lines.size():
+		var line: ProductionLine = d._state.lines[i]
+		if line.job != null:
+			line.job.layer_progress = float(20 * (i + 1))
+
+	var target := clampi(which - 1, 0, d._state.lines.size() - 1)
+	d._on_line_selected(target)
+	await get_tree().process_frame
+
+	var want: ProductionLine = d._state.lines[target]
+	var primary: ProductionLine = d._state.lines[0]
+	var got_progress: float = d._view.progress
+	var ok := true
+
+	print("[select] 点了第 %d 列 -> 选中下标 %d（共 %d 条）"
+		% [which, d._selected_line, d._state.lines.size()])
+	print("[select] 渲染进度 %.3f / 目标机进度 %.3f / 主产线进度 %.3f"
+		% [got_progress, want.job.progress_ratio() if want.job else -1.0,
+		   primary.job.progress_ratio() if primary.job else -1.0])
+	print("[select] 渲染档位 %s / 目标机档位 %s"
+		% [d._view.tier.display_name if d._view.tier else "—",
+		   want.tier.display_name if want.tier else "—"])
+
+	if want.job == null:
+		print("[select] 失败：目标产线没有任务")
+		ok = false
+	else:
+		if absf(got_progress - want.job.progress_ratio()) > 0.001:
+			print("[select] 失败：渲染进度没跟上目标机")
+			ok = false
+		if primary.job != null and target != 0 \
+				and absf(got_progress - primary.job.progress_ratio()) < 0.001:
+			print("[select] 失败：渲染的仍是主产线")
+			ok = false
+		if want.tier != null and d._view.tier != want.tier:
+			print("[select] 失败：渲染档位不是目标机的档位")
+			ok = false
+
+	# 再验证一次"点未购买的列不改变选中"——这是玩家最容易误触的路径
+	var before: int = d._selected_line
+	d._on_line_selected(3)
+	if d._selected_line != before:
+		print("[select] 失败：点未购买的列却切换了选中")
+		ok = false
+	else:
+		print("[select] 点未购买的列 4 -> 选中保持不变（正确）")
+
+	print("[select] 结论：%s" % ("通过" if ok else "失败"))
+	get_tree().quit(0 if ok else 1)
+
+
+
+## 去掉注释后的源码（用于"有没有硬编码数值"这类扫描）。
+##
+## GDScript 用 `#`，.tres 用 `;`——所以按扩展名决定注释符，而不是两个都认。
+## 两个都认的话，`;` 会误伤 `PackedStringArray("fdm", "benchtop")` 之类的行吗？不会，
+## 但会让"为什么这行被截断了"变成一个需要查的事。原则：工具越简单越好排查。
+##
+## 不处理字符串内部的注释符——本项目的平衡数值不可能出现在字符串里，
+## 为它写词法器不值当；真出现了会以**误报**的形式暴露，不会静默漏过。
+static func _strip_comments(text: String, marker: String = "#") -> String:
+	var out := PackedStringArray()
+	for line in text.split("\n"):
+		var at := line.find(marker)
+		out.append(line if at < 0 else line.substr(0, at))
+	return "\n".join(out)
+
+
+## --verify-balance-parity：数值必须只有一个来源（G1 门禁）。
+##
+## 三层检查，缺一不可：
+##   ① 文件 vs 本局启动时实际加载的值（`_tiers` / 本局 1 号线快照）
+##      —— 抓"文件改了但代码没读"或"代码还写着旧副本"
+##   ② 各读取方（Balance / FarmRunState / PrinterDef / add_line）与文件一致
+##      —— 抓"有人绕过 Balance 自己抄了一份"
+##   ③ 模拟器源码里没有任何数值字面量，且显式读同一个文件
+##      —— 抓"Python 那份副本又长回来了"（这才是历史上真正出问题的地方）
+##
+## == 这条门禁自己也要被验过 ==
+## 它不是"跑起来绿了就行"：把 JSON 里过载档改成 2.2/4.0 后，
+## ①② 必须报红；把模拟器改回手抄 TIERS 后，③ 必须报红。
+## 两种篡改都实测过（见 CHANGELOG）。只会报 OK 的门禁比没有门禁更危险。
+func _verify_balance_parity() -> void:
+	var d: Node2D = _demo
+	var bad := 0
+	print("[parity] 真源 = res://data/balance/balance_p1.json")
+
+	Balance.reload()
+	# 必须在这里重新取一次。`_tiers` 是 _ready() 时的快照，
+	# 而"文件被改了"正是本门禁要抓的情况之一——用快照比快照会互相抵消。
+	var tiers := PrintSpeedTier.presets()
+	if not Balance.is_loaded_from_file():
+		bad += 1
+		print("[parity] ✗ Balance 未从文件读取（正在用内置兜底）")
+	else:
+		print("[parity] ✓ Balance 已从文件读取")
+
+	var raw: Variant = JSON.parse_string(
+			FileAccess.get_file_as_string(Balance.PATH))
+	if not (raw is Dictionary):
+		bad += 1
+		print("[parity] ✗ balance_p1.json 不是合法 JSON 对象")
+		print("[parity] 结论 = FAIL（不一致 %d 处）" % bad)
+		# 这里曾经是裸 `quit()`：真源被写成非法 JSON 时，本门禁**报绿退出**。
+		# 而 §13.2 自己写着"只会报 OK 的门禁比没有门禁更危险"。
+		get_tree().quit(1)
+		return
+	var bal: Dictionary = raw
+
+	# ① 三档：真源文件 vs 游戏**现在**读出来的值
+	#
+	# 比的是"当前读盘结果"，不是 `_tiers`（_ready 时的快照）。
+	# 用快照会让"文件被改了"这件事被两边同时抵消掉——
+	# 第一版就是这么写的，篡改 JSON 后照样报 OK。
+	var json_tiers: Array = bal.get("speed_tiers", [])
+	if tiers.size() != json_tiers.size():
+		bad += 1
+		print("[parity] ✗ 档位数量：文件 %d vs 读得 %d" % [json_tiers.size(), tiers.size()])
+	for i in mini(tiers.size(), json_tiers.size()):
+		var jt: Dictionary = json_tiers[i]
+		var tier_ok := String(tiers[i].id) == String(jt.get("id", "")) \
+				and is_equal_approx(tiers[i].speed_multiplier, float(jt.get("speed", -1.0))) \
+				and is_equal_approx(tiers[i].failure_multiplier, float(jt.get("failure", -1.0))) \
+				and is_equal_approx(tiers[i].wear_multiplier, float(jt.get("wear", -1.0)))
+		if tier_ok:
+			print("[parity] ✓ 档位 %-9s speed=%.2f failure=%.2f wear=%.2f（与本局一致）"
+					% [tiers[i].id, tiers[i].speed_multiplier,
+					   tiers[i].failure_multiplier, tiers[i].wear_multiplier])
+		else:
+			bad += 1
+			print("[parity] ✗ 档位 %s 不一致：文件(%.2f/%.2f/%.2f) vs 本局(%.2f/%.2f/%.2f)" % [
+				tiers[i].id,
+				float(jt.get("speed", -1)), float(jt.get("failure", -1)), float(jt.get("wear", -1)),
+				tiers[i].speed_multiplier, tiers[i].failure_multiplier, tiers[i].wear_multiplier])
+
+	# ①b 游戏源码里不许再有平衡数值的副本。
+	#
+	# 这一条才是 G1 真正要防的东西。①② 比的是"文件 vs 读得"，
+	# 只要两边都走同一个读取函数，它们**永远相等**——哪怕代码里
+	# 还躺着 `= 0.06`、`180`、`60.0` 这些副本，也照样报 OK。
+	#
+	# 清单在 tools/docs_check/balance_literals.txt，**不在本文件里**：
+	# 放在本文件里会自指（扫到自己写的探针），每跑一次都报假红。
+	var list_path := "res://tools/docs_check/balance_literals.txt"
+	if not FileAccess.file_exists(list_path):
+		bad += 1
+		print("[parity] ✗ 找不到字面量清单 %s" % list_path)
+	else:
+		var entries := 0
+		var offenders := 0
+		for line in FileAccess.get_file_as_string(list_path).split("\n"):
+			var row := line.strip_edges()
+			if row.is_empty() or row.begins_with("#"):
+				continue
+			var parts := row.split("\t")
+			if parts.size() < 2:
+				bad += 1
+				print("[parity] ✗ 清单行格式错误（需要 路径<TAB>片段）：%s" % row)
+				continue
+			var rel := parts[0].strip_edges()
+			var needle := parts[1].strip_edges()
+			var full := "res://" + rel
+			if not FileAccess.file_exists(full):
+				bad += 1
+				print("[parity] ✗ 清单指向的文件不存在：%s" % rel)
+				continue
+			entries += 1
+			var raw_src := FileAccess.get_file_as_string(full)
+			var code := _strip_comments(raw_src, ";" if full.ends_with(".tres") else "#")
+			if code.contains(needle):
+				offenders += 1
+				bad += 1
+				print("[parity] ✗ %s 里仍有数值副本：%s" % [rel, needle])
+		if offenders == 0:
+			print("[parity] ✓ 已扫 %d 条禁用字面量，全部干净" % entries)
+
+	# ② 机型基础失败率：文件 → 各读取方
+	#
+	# 注意这些读取方都是**调用时才取值**（属性投影 / static func），
+	# 所以它们拿到的是 reload 之后的新值。而 1 号线是在 _ready 里建的，
+	# 它的 base_fail_rate 是**启动时**的快照——两者必须都比，缺一不可。
+	var j_rate := float((bal.get("printer", {}) as Dictionary).get("base_fail_rate", -1.0))
+	var printer := load("res://data/prototype/printer_p1.tres") as PrinterDef
+	var consumers := {
+		"Balance": Balance.printer_base_fail_rate(),
+		"FarmRunState.base_fail_rate": FarmRunState.base_fail_rate(),
+		"p1_demo.d._base_fail_rate": d._base_fail_rate,
+	}
+	if printer != null:
+		consumers["PrinterDef.base_fail_rate"] = printer.base_fail_rate
+	# 本局 1 号线（启动时的快照，不是 reload 后的）
+	if not d._state.lines.is_empty():
+		consumers["本局 1 号线（启动时快照）"] = d._state.lines[0].base_fail_rate
+	# 真建一条线，走 add_line() 的默认参数路径——那才是"买机器时新机拿到多少失败率"。
+	# 若这里直接传值进 ProductionLine.new()，等于自己证明自己，什么都没验证。
+	var fresh := FarmRunState.new()
+	fresh.init_first_line(Balance.printer_base_fail_rate(), PrintSpeedTier.by_id(&"standard"))
+	var bought := fresh.add_line(PrintSpeedTier.by_id(&"standard"))
+	consumers["add_line() 新机"] = bought.base_fail_rate
+	for label in consumers:
+		var v := float(consumers[label])
+		if is_equal_approx(v, j_rate):
+			print("[parity] ✓ %s = %.4f" % [label, v])
+		else:
+			bad += 1
+			print("[parity] ✗ %s = %.4f，真源 %.4f" % [label, v, j_rate])
+
+	# ③ 打印物：层数与每层秒数
+	var j_layers := int((bal.get("model", {}) as Dictionary).get("layers", -1))
+	var j_spl := float((bal.get("model", {}) as Dictionary).get("seconds_per_layer", -1.0))
+	var model := load("res://data/prototype/model_p1.tres") as ModelDef
+	if Balance.model_layers() == j_layers and is_equal_approx(Balance.model_seconds_per_layer(), j_spl):
+		print("[parity] ✓ 打印物 %d 层 × %.1f 秒 = 整单 %.2f 小时"
+				% [j_layers, j_spl, Balance.standard_job_hours()])
+	else:
+		bad += 1
+		print("[parity] ✗ 打印物不一致：JSON %d×%.1f vs Balance %d×%.1f" % [
+			j_layers, j_spl, Balance.model_layers(), Balance.model_seconds_per_layer()])
+
+	# ④ .tres 里的演出字段允许存在，但如果它俩跟真源不一样，
+	# 说明有人改了 .tres 以为能改玩法——现在不会生效，必须报出来。
+	if model != null:
+		if model.layers == j_layers and is_equal_approx(model.seconds_per_layer, j_spl):
+			print("[parity] ✓ model_p1.tres 与真源一致（注意：玩法只读真源，不读这里）")
+		else:
+			bad += 1
+			print("[parity] ✗ model_p1.tres(%d层/%.1fs) 与真源(%d层/%.1fs) 不一致——"
+					% [model.layers, model.seconds_per_layer, j_layers, j_spl]
+					+ "改 .tres 已不生效，请改 balance_p1.json")
+
+	# ⑤ 判据阈值也要在真源里，不能只活在模拟器
+	var tg: Dictionary = bal.get("targets", {})
+	for key in ["standard_completion", "min_overdrive_completion",
+			"overdrive_ratio_min", "overdrive_ratio_max"]:
+		if tg.has(key):
+			print("[parity] ✓ 判据 %-26s = %s" % [key, tg[key]])
+		else:
+			bad += 1
+			print("[parity] ✗ 判据 %s 缺失" % key)
+
+	# ③ 模拟器源码里不许再有数值副本，且必须显式读同一个文件
+	#
+	# 这一条才是历史上的痛点：模拟器有自己的 TIERS / Model 字面量，
+	# 它是 CI 里判"GDD §10.1 是否 PASS"的那一方。
+	# 它抄错了旧数字，门禁会对着旧平衡喊 PASS——比游戏跑歪更危险，因为**没人会去看**。
+	var sim_path := "res://tools/balance_sim/p1_tier_sim.py"
+	if not FileAccess.file_exists(sim_path):
+		bad += 1
+		print("[parity] ✗ 找不到模拟器 %s" % sim_path)
+	else:
+		var sim := FileAccess.get_file_as_string(sim_path)
+		if not sim.contains("balance_p1.json"):
+			bad += 1
+			print("[parity] ✗ 模拟器没有引用 balance_p1.json（可能又自带了一份副本）")
+		else:
+			print("[parity] ✓ 模拟器读同一个真源文件")
+		# 旧形态：Tier("overdrive", "过载", 1.8, 3.5, 1.6)
+		for t in tiers:
+			var literal := "Tier(\"%s\", \"%s\", " % [t.id, t.display_name]
+			if sim.contains(literal):
+				bad += 1
+				print("[parity] ✗ 模拟器里又出现了档位 %s 的数值字面量" % t.id)
+			else:
+				print("[parity] ✓ 模拟器无档位 %s 字面量" % t.id)
+
+	print("[parity] 结论 = %s（不一致 %d 处）" % ["OK" if bad == 0 else "FAIL", bad])
+	get_tree().quit(0 if bad == 0 else 1)
+

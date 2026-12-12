@@ -22,7 +22,8 @@
 | P6 商店与产能 | ✅ 完成：买机器 / 硬化喷嘴 / 耗材 |
 | **P6 本地存档** | ✅ **已完成**：`user://save_p1.json`，口径 C（离线不走时钟），门禁 `--verify-save-roundtrip`（见 G2 / [GDD §13.3](GDD.md#133-存档口径已定案-c-已落地)） |
 | **P7 数值单一真源** | ✅ **已完成**：游戏与模拟器同读 `data/balance/balance_p1.json`，门禁 `--verify-balance-parity` 守住（见 G1 / [GDD §13.2](GDD.md#132-数值单一真源已落地)） |
-| 验收门禁（`--verify-*`） | ✅ 17 个 `_verify_*` 入口（+4 个内部辅助），共 20 项**一条命令跑全**：`python -X utf8 tools/run_gates.py` |
+| 验收门禁（`--verify-*`） | ✅ 17 个入口（+4 辅助），全部在 `src/ui/p1_verify.gd`，20 项**一条命令跑全**：`python -X utf8 tools/run_gates.py` |
+| UI 单文件体量 | ✅ `p1_demo.gd` 2695 → **1207 行**（G6 已完成，验收代码拆到 `p1_verify.gd`） |
 
 ### P1 实机验证结论（2026-12-02，Godot 4.7.2）
 
@@ -255,42 +256,52 @@ PrinterDef 被实例化                            → 0 处
 
 ---
 
-### G6 · UI 单文件过大
+### G6 · UI 单文件过大 —— ✅ 已完成
 
-**证据（2026-12-07 实测，文档里此前的 1995 / 15 / 980 三个数字都已过时）**
+**结果（2026-12-12 实测）**
 
-`src/ui/p1_demo.gd` 共 **2687 行 / 72 个 `func`**，里面同时住着
-
-- 主循环与策略（`_process` / `_advance_extra_lines`）
-- 全部验收函数（**17 个** `_verify_*` 入口 + 4 个内部辅助，从第 1208 行起，约占 **1479 行 = 55%**）
-- 演出与布局
-
-**近期三次 bug 全在这个文件里**（档位按钮高亮、失效率串台、喷嘴落点），
-共同特征是"数据层对了、UI 接错线"。
-
-**⚠ 它不是"纯搬移"**——依赖分四档，估工时别按搬家类算：
-
-| 档 | 门禁 | 依赖 |
+| | 拆分前 | 拆分后 |
 |-|-|-|
-| 1 · 零依赖（5） | shop / hud / orders(+loop) / save-roundtrip(+3 辅助) / balance-parity(+`_strip_comments`) | 自建 `FarmRunState`，不碰节点、不 `await` |
-| 2 · 需主循环（5） | lines-run / clock / filament-e2e(+extra-line) / line-vs-none / shop-runtime | `await process_frame`，但不读 UI 文字 |
-| 3 · 读 UI（6） | tier / nozzle-isolation / select / settle-ttl / debug-restart / repair-no-filament | 要 `_view` / `_status.text` / `_try_buy` / `_on_line_selected` |
-| 0 · 留原地（2） | `_setup_capture` / `_save_viewport_png` | 与 `_process` 的 `_capture_*` 共用状态，搬走反而更绕 |
+| `src/ui/p1_demo.gd` | 2695 行 / 72 func | **1207 行 / 38 func** |
+| 验收代码 | 1479 行（55%） | 0（全部在 `p1_verify.gd`，1660 行） |
 
-**建议**：切片前把档 1~3 搬到 `src/ui/p1_verify.gd`（逻辑一字不改，`p1_demo` 持实例），
-档 0 留原地。`_ready` 里那 17 个 `if` 压成一次 `dispatch()`。
+玩法文件回到 1207 行，`_process` / 策略 / 演出都在里面，改一行玩法不必
+再滚过上千行无关代码。
 
-**前提已就绪**：`tools/run_gates.py` 能一条命令跑完 20 项并给非零退出码，
-搬家前后各跑一次对比即可。在这之前，17 条门禁全靠人工敲——搬家时漏跑三条
-不会有任何东西报错。
+**实际做法与预估的差异（三条，都值得记）**
 
-**已知陷阱**（搬家时会集中踩到）：
+1. **不是纯搬移，但也不是"分四档处理"。** 最终只用了**一种**手法：
+   验收类持有 `_demo` 引用，跨类读 `_demo._state` / `_demo._job`。
+   原计划的"档 1 零依赖直接搬 / 档 3 要读 UI 得特殊处理"没有产生区别——
+   所有门禁都统一写成 `var d: Node2D = _demo` 开头，后续照旧。
 
-- `_demo._view` 跨类访问时 GDScript 无 `private` 能过，但**类型推断会退成 `Variant`**，
-  必须显式 `as LayerStackView`，否则成员调用在运行期才炸。
-- 子节点 `_ready` 早于父节点 dispatch，必须由父节点 `add_child` 后**显式调用**，
-  不能让子节点在 `_ready` 里自发跑。
-- `_is_clean_start()`（带 `--` 就不读档）必须留在 `p1_demo`，它管的是读档不是验收。
+2. **真正的成本是 GDScript 的类型推断**，不是依赖管理。
+   `_demo` 声明成 `Node2D` 后，`d._state` 的结果是 `Variant`，
+   于是 `var x := d._state.money` **编译期推不出类型直接报错**。
+   解决办法是给这类变量显式标注（`var x: int = d._state.money`）。
+   这其实是好事：编译器替我们核对了每一个跨类访问。
+
+3. **截图组必须整组搬，不能留原地。**
+   原文档写「`_setup_capture` / `_save_viewport_png` 与 `_process` 的
+   `_capture_*` 共用状态，留原地」——查下来 `_save_viewport_png` **只有
+   `_process` 一个调用点**，而它又要读那 5 个 `_capture_*` 字段。
+   留原地等于让玩法文件认识 5 个只有验收才用的变量。实际做法：
+   字段和函数一起搬走，`p1_demo` 留 5 个属性投影 + `_process` 照常调用。
+
+**踩到的坑**
+
+- **批量正则替换是错的工具。** 我先用 PowerShell 正则把 `_state.` → `d._state.`
+  等做了一遍机械替换，结果：`var d: Dictionary = r[1]`（存档字典，名字恰好是 `d`）
+  被污染成同时指宿主和字典；`_job` 替换把 `d._state.lines[0].recovery_left`
+  也算进去。最后是逐段读、逐段改才对的。**这类改动必须看着代码做。**
+- **插入位置算错会切碎函数。** 用 `insert_line` 插大段代码时行号会漂移，
+  有 4 处把上一个函数的尾巴切掉了（`_verify_hud` 少了下半截、
+  `_verify_shop_runtime` 少了结论行）。编译器对这些不报错（void 函数少几行照样合法），
+  是**跑起来卡住 / 少打一行**才发现的。所以每搬一批就单跑一次对应的门禁。
+
+**验证**：20/20 全绿；搬家后重做篡改验证（`nozzle-isolation` 强制 `ok=false`
+→ 退出码 1；`balance_p1.json` 写成 `[]` → `balance-parity` 退出码 1）；
+非验收模式启动 stderr 为空、存档正常读取。
 
 ---
 
