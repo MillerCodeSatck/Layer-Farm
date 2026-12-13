@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -39,6 +39,7 @@ jobs:
         run: |
           python tools/docs_check/check_numbers.py
           python tools/docs_check/check_structure.py
+          python tools/docs_check/check_anchors.py
 
       - uses: actions/upload-artifact@v4
         with:
@@ -75,7 +76,7 @@ jobs:
           "$GODOT_BIN" --headless --path . -s tests/run_tests.gd
 
   # ------------------------------------------------------------------
-  # 3. 验收门禁（20 项：17 条 --verify-* + 单测 + 2 文档校验）
+  # 3. 验收门禁（21 项：17 条 --verify-* + 单测 + 3 文档校验）
   # ------------------------------------------------------------------
   # == 为什么这条必须存在 ==
   #
@@ -105,7 +106,7 @@ jobs:
   # 这里仍显式 import 一次：20 个进程并发/串行首次导入 `.godot/` 会互相竞争，
   # 预热一次最省事，也让失败原因落在"导入"而不是"门禁"上。
   gates:
-    name: Acceptance gates (20)
+    name: Acceptance gates (21)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

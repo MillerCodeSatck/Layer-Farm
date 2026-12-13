@@ -246,6 +246,7 @@ GATES = [
     ("unit",              "script", ["tests/run_tests.gd"]),
     ("docs-numbers",      "py",     ["tools/docs_check/check_numbers.py"]),
     ("docs-structure",    "py",     ["tools/docs_check/check_structure.py"]),
+    ("docs-anchors",      "py",     ["tools/docs_check/check_anchors.py"]),
     ("balance-parity",    "gate",   ["--verify-balance-parity"]),
     ("save-roundtrip",    "gate",   ["--verify-save-roundtrip"]),
     ("filament-e2e",      "gate",   ["--verify-filament-e2e"]),
