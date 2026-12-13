@@ -31,10 +31,16 @@
     python tools/balance_sim/p1_tier_sim.py --runs 50000 --json
 
 == 数值从哪来（GDD §13.2）==
-    档位 / 机型失败率 / 层数与每层秒数 / 三条判据阈值，
-    全部来自 data/balance/balance_p1.json——与游戏侧同源。
-    本文件里不再保留任何数值字面量；改平衡只改那个 JSON，
-    然后跑一次本脚本确认判据仍 PASS。
+    档位 / 机型*表* / 模型*表* / 三条判据阈值，
+    全部来自 data/balance/balance_p1.json + data/printers.json + data/models.json
+    ——与游戏侧同源。本文件里不再保留任何数值字面量；
+    改平衡只改那几个 JSON，然后跑一次本脚本确认判据仍 PASS。
+
+== S0：为什么输出变成矩阵 ==
+    表化之前全项目只有一台机、一个模型，所以脚本只输出「1 机型 × 3 档位」。
+    S1 要加机型、S5 要加模型，判据必须**对每一台机都成立**——
+    否则玩家买到的第二台机可能产出比超标（= 无脑最优）而没人发现。
+    现在默认遍历表里所有机型 × 所有档位，任何一个格子不达判据就整体 FAIL。
 
 SPDX-License-Identifier: GPL-3.0-or-later
 """
@@ -51,6 +57,8 @@ from dataclasses import dataclass, asdict
 # 仓库根（本文件在 tools/balance_sim/ 下）
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BALANCE_PATH = ROOT / "data" / "balance" / "balance_p1.json"
+PRINTERS_PATH = ROOT / "data" / "printers.json"
+MODELS_PATH = ROOT / "data" / "models.json"
 
 
 def load_balance(path: pathlib.Path = BALANCE_PATH) -> dict:
@@ -67,7 +75,30 @@ def load_balance(path: pathlib.Path = BALANCE_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_table(path: pathlib.Path, key: str) -> list:
+    """读机型/模型表。**同样不提供兜底**，理由同上。
+
+    表为空数组也算失败：那意味着「零台机」或「零个模型」，
+    任何判据都无从谈起，而静默跳过会让 CI 对着空集合喊 PASS。
+    """
+    if not path.exists():
+        raise SystemExit(f"[balance] 找不到表 {path}（S0 起机型/模型在这里）")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rows = data.get(key)
+    if not isinstance(rows, list) or not rows:
+        raise SystemExit(f"[balance] {path} 的 {key} 不是非空数组")
+    ids = [str(r.get("id", "")) for r in rows]
+    if any(not i for i in ids):
+        raise SystemExit(f"[balance] {path} 里有行缺少 id")
+    dup = {i for i in ids if ids.count(i) > 1}
+    if dup:
+        raise SystemExit(f"[balance] {path} 里 id 重复：{sorted(dup)}")
+    return rows
+
+
 _BALANCE = load_balance()
+_PRINTERS = load_table(PRINTERS_PATH, "printers")
+_MODELS = load_table(MODELS_PATH, "models")
 
 
 @dataclass(frozen=True)
@@ -90,18 +121,23 @@ TIERS = [
 
 @dataclass(frozen=True)
 class Model:
+    """一次「机型 × 模型」组合下的判据输入。
+
+    S0 之前它只有 layers / seconds_per_layer / fail_rate_per_hour，
+    因为全项目只有一台机一个模型。现在一个组合 = 机型表的一行 × 模型表的一行。
+    """
     layers: int
     seconds_per_layer: float             # 标准档每层游戏秒（整单 3 小时量级）
     fail_rate_per_hour: float            # 机型每小时基础失败率（= 标准档 83.5%）
     recovery_seconds: float              # 失败后的恢复空窗（维修 + 重新装料）
 
     @staticmethod
-    def from_balance(d: dict) -> "Model":
+    def from_tables(printer: dict, model: dict, balance: dict) -> "Model":
         return Model(
-            layers=int(d["model"]["layers"]),
-            seconds_per_layer=float(d["model"]["seconds_per_layer"]),
-            fail_rate_per_hour=float(d["printer"]["base_fail_rate"]),
-            recovery_seconds=float(d["recovery_seconds"]),
+            layers=int(model["layers"]),
+            seconds_per_layer=float(model["seconds_per_layer"]),
+            fail_rate_per_hour=float(printer["base_fail_rate"]),
+            recovery_seconds=float(balance["recovery_seconds"]),
         )
 
 
@@ -155,15 +191,6 @@ def run(model: Model, tier: Tier, runs: int, seed: int = 20261101) -> dict:
     }
 
 
-def build_model(args: argparse.Namespace) -> Model:
-    return Model(
-        layers=args.layers,
-        seconds_per_layer=args.spl,
-        fail_rate_per_hour=args.fail_rate,
-        recovery_seconds=args.recovery,
-    )
-
-
 def solve_base_fail_rate(target_complete: float, hours: float) -> float:
     """给定目标单次成功率，反解每小时基础失败率：f = -ln(p) / h"""
     if not 0.0 < target_complete < 1.0:
@@ -171,70 +198,113 @@ def solve_base_fail_rate(target_complete: float, hours: float) -> float:
     return -math.log(target_complete) / hours
 
 
+def evaluate_combo(model: Model, runs: int) -> dict:
+    """跑一个组合的三档，返回 {tier_id: row} 与判据结论。
+
+    判据对**每个组合**独立检查：标准档 83.5%±0.5%、过载完成率 ≥68%、
+    过载/标准产出比 ∈ [1.08, 1.60]。任何一格不达标，整张矩阵 FAIL。
+    """
+    rows = {t.id: run(model, t, runs) for t in TIERS}
+    std_hours = model.layers * model.seconds_per_layer / 3600.0
+    expected_std = math.exp(-model.fail_rate_per_hour * std_hours)
+    return {
+        "rows": rows,
+        "standard_hours": std_hours,
+        "expected_std": expected_std,
+        "solved_rate": solve_base_fail_rate(TARGET_STD_COMPLETE, std_hours),
+        "verdict": _verdict(rows, expected_std),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prototype P1: compare speed tiers")
-    defaults = Model.from_balance(_BALANCE)
     ap.add_argument("--runs", type=int, default=20000)
-    ap.add_argument("--layers", type=int, default=defaults.layers)
-    ap.add_argument("--spl", type=float, default=defaults.seconds_per_layer,
-                    help="每层游戏秒数；60 表示整单 3 小时量级")
-    ap.add_argument("--fail-rate", type=float, default=defaults.fail_rate_per_hour)
-    ap.add_argument("--recovery", type=float, default=defaults.recovery_seconds,
-                    help="失败后的恢复空窗（秒）")
+    ap.add_argument("--printer", default="", help="只跑这台机型（默认全部）")
+    ap.add_argument("--model", default="", help="只跑这个模型（默认全部）")
+    ap.add_argument("--recovery", type=float, default=None,
+                    help="覆盖恢复空窗（秒），默认读 balance_p1.json")
     ap.add_argument("--json", action="store_true", help="output raw JSON")
     args = ap.parse_args()
 
-    model = build_model(args)
-    rows = {t.id: run(model, t, args.runs) for t in TIERS}
+    printers = [p for p in _PRINTERS if not args.printer or p["id"] == args.printer]
+    models = [m for m in _MODELS if not args.model or m["id"] == args.model]
+    if not printers:
+        raise SystemExit(f"[balance] 机型表里没有 id={args.printer}")
+    if not models:
+        raise SystemExit(f"[balance] 模型表里没有 id={args.model}")
 
-    std_hours = model.layers * model.seconds_per_layer / 3600.0
-    expected_std = math.exp(-model.fail_rate_per_hour * std_hours)
-    solved_rate = solve_base_fail_rate(TARGET_STD_COMPLETE, std_hours)
+    balance = dict(_BALANCE)
+    if args.recovery is not None:
+        balance["recovery_seconds"] = args.recovery
+
+    matrix = []
+    for p in printers:
+        for m in models:
+            md = Model.from_tables(p, m, balance)
+            res = evaluate_combo(md, args.runs)
+            matrix.append({"printer": p, "model": m, "input": asdict(md), **res})
+
+    all_pass = all(c["verdict"] == "PASS" for c in matrix)
 
     if args.json:
         print(json.dumps({
-            "model": asdict(model),
             "target_standard_completion": TARGET_STD_COMPLETE,
-            "solved_fail_rate_for_target": solved_rate,
-            "tiers": list(rows.values()),
+            "printers": [p["id"] for p in printers],
+            "models": [m["id"] for m in models],
+            "combos": [
+                {
+                    "printer": c["printer"]["id"],
+                    "model": c["model"]["id"],
+                    "input": c["input"],
+                    "solved_fail_rate_for_target": c["solved_rate"],
+                    "verdict": c["verdict"],
+                    "tiers": list(c["rows"].values()),
+                }
+                for c in matrix
+            ],
+            "verdict": "PASS" if all_pass else "FAIL",
         }, ensure_ascii=False, indent=2))
-        return 0 if _verdict(rows, expected_std) == "PASS" else 1
+        return 0 if all_pass else 1
 
-    print(f"模型：{model.layers} 层 × {model.seconds_per_layer:g} 游戏秒/层"
-          f" = 整单 {std_hours:.2f} 小时，基础失败率 {model.fail_rate_per_hour}/h，"
-          f"恢复空窗 {model.recovery_seconds:.0f}s，模拟 {args.runs} 次")
-    print(f"标准档单次成功率 = e^(-{model.fail_rate_per_hour}×{std_hours:.2f}) "
-          f"= {expected_std:.1%}"
-          f"  （目标 {TARGET_STD_COMPLETE:.1%}，对应基础失败率 {solved_rate:.4f}/h）")
+    print(f"判据（GDD §10.1）：标准档 {TARGET_STD_COMPLETE:.1%}、"
+          f"过载完成率 ≥{MIN_OVERDRIVE_COMPLETE:.0%}、"
+          f"过载产出比 {OVERDRIVE_RATIO_MIN}—{OVERDRIVE_RATIO_MAX}")
+    print(f"矩阵 {len(printers)} 机型 × {len(models)} 模型 = {len(matrix)} 个组合，"
+          f"每档模拟 {args.runs} 次")
     print()
-    print(f"{'档位':<6}{'成功率':>8}{'单次(h)':>10}{'期望h/件':>11}"
-          f"{'产出(件/h)':>13}{'相对标准':>10}")
-    print("-" * 62)
-    base = rows["standard"]["throughput_per_hour"]
-    for r in rows.values():
-        rel = r["throughput_per_hour"] / base if base else 0.0
-        dur = std_hours / next(t.speed for t in TIERS if t.id == r["tier"])
-        print(f"{r['name']:<6}{r['completion_rate']:>8.1%}{dur:>10.2f}"
-              f"{r['analytic_hours_per_part']:>11.2f}"
-              f"{r['throughput_per_hour']:>13.3f}{rel:>10.3f}")
 
-    over = rows["overdrive"]["throughput_per_hour"] / base if base else 0.0
-    silent = rows["silent"]["throughput_per_hour"] / base if base else 0.0
-    verdict = _verdict(rows, expected_std)
+    bad = 0
+    for c in matrix:
+        p, m, rows = c["printer"], c["model"], c["rows"]
+        hours = c["standard_hours"]
+        print(f"── {p['display_name']}（{p['id']}）× {m['display_name']}（{m['id']}）"
+              f"  {c['input']['layers']} 层 × {c['input']['seconds_per_layer']:g}s"
+              f" = 整单 {hours:.2f}h，基础失效率 {c['input']['fail_rate_per_hour']}/h")
+        print(f"   标准档单次成功率 = {c['expected_std']:.1%}"
+              f"（目标 {TARGET_STD_COMPLETE:.1%}，对应失效率 {c['solved_rate']:.4f}/h）")
+        print(f"   {'档位':<6}{'成功率':>8}{'单次(h)':>10}{'期望h/件':>11}"
+              f"{'产出(件/h)':>13}{'相对标准':>10}")
+        base = rows["standard"]["throughput_per_hour"]
+        for r in rows.values():
+            rel = r["throughput_per_hour"] / base if base else 0.0
+            dur = hours / next(t.speed for t in TIERS if t.id == r["tier"])
+            print(f"   {r['name']:<6}{r['completion_rate']:>8.1%}{dur:>10.2f}"
+                  f"{r['analytic_hours_per_part']:>11.2f}"
+                  f"{r['throughput_per_hour']:>13.3f}{rel:>10.3f}")
+        std_gap = abs(c["expected_std"] - TARGET_STD_COMPLETE)
+        over = rows["overdrive"]["throughput_per_hour"] / base if base else 0.0
+        od = rows["overdrive"]["completion_rate"]
+        print(f"   判据：标准档偏差 {std_gap:.4f} {'OK' if std_gap <= 0.005 else 'FAIL'}"
+              f" / 过载完成率 {od:.1%} {'OK' if od >= MIN_OVERDRIVE_COMPLETE else 'FAIL'}"
+              f" / 产出比 {over:.3f} "
+              f"{'OK' if OVERDRIVE_RATIO_MIN <= over <= OVERDRIVE_RATIO_MAX else 'FAIL'}"
+              f"  → {c['verdict']}")
+        if c["verdict"] != "PASS":
+            bad += 1
+        print()
 
-    print("\nGDD §10.1 判据检查")
-    std_gap = abs(expected_std - TARGET_STD_COMPLETE)
-    print(f"  标准档成功率 {expected_std:.1%} vs 目标 {TARGET_STD_COMPLETE:.1%}"
-          f"  -> {'PASS' if std_gap <= 0.005 else 'FAIL'}")
-    od = rows["overdrive"]["completion_rate"]
-    print(f"  过载成功率 {od:.1%}（须 >= {MIN_OVERDRIVE_COMPLETE:.0%}，"
-          f"否则玩家不愿按）-> {'PASS' if od >= MIN_OVERDRIVE_COMPLETE else 'FAIL'}")
-    print(f"  过载/标准 产出比 = {over:.3f}"
-          f"（目标 {OVERDRIVE_RATIO_MIN}—{OVERDRIVE_RATIO_MAX}）"
-          f" -> {'PASS' if OVERDRIVE_RATIO_MIN <= over <= OVERDRIVE_RATIO_MAX else 'FAIL'}")
-    print(f"  静默/标准 产出比 = {silent:.3f}（应 < 1：用速度换成功率与寿命）")
-    print(f"\n总判定：{verdict}")
-    return 0 if verdict == "PASS" else 1
+    print(f"总判定：{'PASS' if all_pass else 'FAIL'}（{len(matrix) - bad}/{len(matrix)} 个组合达标）")
+    return 0 if all_pass else 1
 
 
 def _verdict(rows: dict, expected_std: float) -> str:

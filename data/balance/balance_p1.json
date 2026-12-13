@@ -1,38 +1,26 @@
 {
   "_doc": "平衡数值的单一真源（GDD §13.2）。游戏与 Python 模拟器都只读这里，不许各自再抄一份。改任何数字后必须跑 python tools/balance_sim/p1_tier_sim.py 确认 GDD §10.1 判据仍 PASS。",
-  "printer": {
-    "_doc": "机型层里『模拟器也要读』的字段。其余（slot_count / nozzle_life_h / tags / price）只在游戏里用，留在 data/prototype/printer_p1.tres。两处重叠的只有 base_fail_rate，由 --verify-balance-parity 钉住必须相等。",
-    "id": "p1_benchtop",
-    "display_name": "入门机 · 一号",
-    "base_fail_rate": 0.06
-  },
-  "model": {
-    "_doc": "打印物层里『模拟器也要读』的字段（决定整单时长，也就是 83.5% 判据的输入）。演出用的 area_curve / supports_* 仍在 data/prototype/model_p1.tres。",
-    "id": "p1_dragon_figurine",
-    "display_name": "龙形摆件",
-    "layers": 180,
-    "seconds_per_layer": 60.0
-  },
+  "_doc_scope": "S0 起这里只留真·全局值：speed_tiers / targets / recovery_seconds。机型与模型是一对多的表，已移到 data/printers.json 与 data/models.json（G8 / G9）。",
   "speed_tiers": [
     {
-      "id": "standard",
+      "speed": 1,
       "display_name": "标准",
-      "speed": 1.0,
-      "failure": 1.0,
-      "wear": 1.0
+      "failure": 1,
+      "id": "standard",
+      "wear": 1
     },
     {
-      "id": "overdrive",
-      "display_name": "过载",
       "speed": 1.8,
+      "display_name": "过载",
       "failure": 3.5,
+      "id": "overdrive",
       "wear": 1.6
     },
     {
-      "id": "silent",
-      "display_name": "静默",
       "speed": 0.8,
+      "display_name": "静默",
       "failure": 0.6,
+      "id": "silent",
       "wear": 0.5
     }
   ],
@@ -41,7 +29,7 @@
     "standard_completion": 0.835,
     "min_overdrive_completion": 0.68,
     "overdrive_ratio_min": 1.08,
-    "overdrive_ratio_max": 1.60
+    "overdrive_ratio_max": 1.6
   },
-  "recovery_seconds": 900.0
+  "recovery_seconds": 900
 }

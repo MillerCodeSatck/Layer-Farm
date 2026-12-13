@@ -1,0 +1,14 @@
+{
+  "_doc": "打印物（模型）表（S0 / G9）。表内每一行是**某个模型数值的唯一出处**。原来 balance_p1.json 的 model 是单个对象，装不下 S5 的 10 个模型。",
+  "_doc_fields": "layers / seconds_per_layer 决定整单时长，是 83.5% 判据的输入，所以必须留在 JSON（模拟器读不到 .tres）。演出用的 area_curve / supports_from/to 仍住在 data/prototype/model_*.tres。",
+  "_doc_supports_removal": "supports_removal 是后处理难度 1—5。它现在只在演出侧用到，但 S4 的后处理结算要按它折算合格率，而模拟器也要读它做「后处理台」估算，故一并放进表里当唯一出处。",
+  "models": [
+    {
+      "id": "p1_dragon_figurine",
+      "display_name": "龙形摆件",
+      "layers": 180,
+      "seconds_per_layer": 60.0,
+      "supports_removal": 3
+    }
+  ]
+}

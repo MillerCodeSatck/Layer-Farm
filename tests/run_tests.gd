@@ -93,6 +93,9 @@ func _run_all() -> void:
 	_test_save_offline_does_not_advance_clock()
 	_test_save_rejects_wrong_version()
 	_test_save_tolerates_missing_fields()
+	# S0（G8 / G9）：表化之后的两条关键断言
+	_test_line_reads_printer_from_table()
+	_test_save_defaults_ids_for_old_saves()
 
 
 
@@ -229,7 +232,11 @@ func _test_data_resources() -> void:
 	var model: ModelDef = load("res://data/prototype/model_p1.tres")
 	_check(model != null, "model_p1.tres 应能加载")
 	if model != null:
-		_eq(model.layers, 180, "模型应为 180 层")
+		# S0：layers 已从 @export 改成按 id 投影。
+		# 注意这里读的是 .tres 的实例，而实例的 id 是 `p1_dragon_figurine`，
+		# 所以它仍能拿到 180——但那个 180 来自 models.json，不是本文件。
+		# 断言"值对不对"之外，还要断言"本文件不再持有这个数值"（下面那条）。
+		_eq(model.layers, 180, "模型应为 180 层（真源在 data/models.json）")
 		_check(model.area_curve.size() >= 2, "轮廓曲线至少 2 个采样点")
 		# 轮廓必须单调不增，否则中间进度会被读成"球"
 		var monotonic := true
@@ -238,6 +245,13 @@ func _test_data_resources() -> void:
 				monotonic = false
 				break
 		_check(monotonic, "轮廓曲线必须单调不增（避免中间状态像球）")
+
+	# S0 / G9：.tres 里不许再写 layers / seconds_per_layer / supports_removal。
+	# 它们现在是**只读投影**——写进去也不生效，而"改了不生效"是最坏的没坏。
+	var mtres := FileAccess.get_file_as_string("res://data/prototype/model_p1.tres")
+	for banned in ["layers =", "seconds_per_layer =", "supports_removal ="]:
+		_check(not mtres.contains(banned),
+			"model_p1.tres 不应再写 %s（真源在 data/models.json）" % banned)
 
 
 ## 平衡数值只能有一个来源（GDD §13.2）。
@@ -261,15 +275,34 @@ func _test_balance_single_source() -> void:
 		return
 	var bal: Dictionary = raw
 	_check(bal.has("speed_tiers"), "balance_p1.json 应含 speed_tiers")
-	_check(bal.has("printer") and (bal["printer"] as Dictionary).has("base_fail_rate"),
-		"balance_p1.json 应含 printer.base_fail_rate")
-	_check(bal.has("model") and (bal["model"] as Dictionary).has("layers"),
-		"balance_p1.json 应含 model.layers")
+	# S0：机型/模型从本文件移到了各自的表（G8 / G9）。
+	# 这里断言的是"**本文件不该再有** printer / model"——否则会出现
+	# "文件里写了、代码不读"（G3 的教训），而那种漂移没有任何现象可观察。
+	_check(not bal.has("printer"),
+		"balance_p1.json 不应再有 printer（已移到 data/printers.json，S0 / G8）")
+	_check(not bal.has("model"),
+		"balance_p1.json 不应再有 model（已移到 data/models.json，S0 / G9）")
 
+	var printers_path := "res://data/printers.json"
+	var models_path := "res://data/models.json"
+	_check(FileAccess.file_exists(printers_path), "应存在机型表 %s" % printers_path)
+	_check(FileAccess.file_exists(models_path), "应存在模型表 %s" % models_path)
+	if not (FileAccess.file_exists(printers_path) and FileAccess.file_exists(models_path)):
+		return
+	var prow: Variant = JSON.parse_string(FileAccess.get_file_as_string(printers_path))
+	var mrow: Variant = JSON.parse_string(FileAccess.get_file_as_string(models_path))
+	_check(prow is Dictionary and (prow as Dictionary).get("printers") is Array,
+		"printers.json 的 printers 应是数组")
+	_check(mrow is Dictionary and (mrow as Dictionary).get("models") is Array,
+		"models.json 的 models 应是数组")
+	if not (prow is Dictionary and mrow is Dictionary):
+		return
 	# Balance 必须真的读到了文件，而不是退回兜底值。
 	# 否则下面"读出来 == JSON"会变成"兜底 == JSON"的巧合通过。
 	Balance.reload()
 	_check(Balance.is_loaded_from_file(), "Balance 应成功从文件读取（而非内置兜底）")
+	_check(Balance.is_printers_from_file(), "机型表应成功从文件读取（而非单行兜底）")
+	_check(Balance.is_models_from_file(), "模型表应成功从文件读取（而非单行兜底）")
 
 	# 游戏侧读出来的三档，必须与 JSON 里写的一字不差
 	var json_tiers: Array = bal.get("speed_tiers", [])
@@ -284,15 +317,16 @@ func _test_balance_single_source() -> void:
 		_check(is_equal_approx(tiers[i].failure_multiplier, float(jt.get("failure", -1.0))),
 			"档位 %s 失败倍率应与 JSON 一致" % tiers[i].id)
 
-	# 机型 / 打印物的关键数值同源
+	# 机型 / 模型的关键数值同源（S0：按表的第一行对）
+	var p0: Dictionary = (prow as Dictionary)["printers"][0]
+	var m0: Dictionary = (mrow as Dictionary)["models"][0]
 	_check(is_equal_approx(FarmRunState.base_fail_rate(),
-			float((bal["printer"] as Dictionary)["base_fail_rate"])),
-		"机型基础失败率应读自 JSON")
-	_eq(Balance.model_layers(), int((bal["model"] as Dictionary)["layers"]),
-		"打印物层数应读自 JSON")
+			float(p0["base_fail_rate"])),
+		"机型基础失效率应读自 printers.json")
+	_eq(Balance.model_layers(), int(m0["layers"]), "模型层数应读自 models.json")
 	_check(is_equal_approx(Balance.model_seconds_per_layer(),
-			float((bal["model"] as Dictionary)["seconds_per_layer"])),
-		"每层游戏秒数应读自 JSON")
+			float(m0["seconds_per_layer"])),
+		"每层游戏秒数应读自 models.json")
 
 
 ## 模拟器必须与游戏读同一份数值。
@@ -1407,11 +1441,76 @@ func _test_save_roundtrip_fields() -> void:
 		"维修倒计时应往返相等（实得 %.2f）" % back.lines[0].recovery_left)
 	_check(is_equal_approx(back.lines[0].fail_rate_multiplier, 0.7),
 		"失效率修正应往返相等")
+	# S0 / G9：机型 id 与模型 id 必须往返相等。
+	# 这两个字段是"这件活是哪台机、哪个模型"的唯一答案——丢了它们，
+	# S4 的后处理难度、S1 的机型差价都无从谈起。
+	_eq(str(back.lines[0].printer_id), "p1_benchtop", "1 号机机型 id 应往返相等")
+	_eq(str(back.lines[0].model_id), "p1_dragon_figurine", "1 号机模型 id 应往返相等")
 	_eq(int(back.action_counts.get(PrintFailureAction.Action.REPAIR, 0)), 1,
 		"处置次数应能读回（键要转回整数）")
 	# 订单索引与选中项属于"轮转位置"，不存的话重进后下一单从散客重来
 	_eq(int(d.get("order_index", -9)), 2, "订单轮转位置应被存下")
 	_eq(int(d.get("selected_line", -9)), 1, "选中产线应被存下")
+
+
+## S0 核心：老档没有 `printer_id` / `model_id` 时**必须补成第一号**，
+## 而不是空字符串或崩掉。
+##
+## == 为什么这条必须是独立测试 ==
+## "加字段且有默认值 = 兼容" 是整个 S0 不升 SAVE_VERSION 的**唯一依据**。
+## 若这条规则没被真的验证过，那次"不升版本"就是一次没有证据的赌博——
+## 而赌注是玩家已有的存档。
+func _test_save_defaults_ids_for_old_saves() -> void:
+	var st := FarmRunState.new()
+	st.init_first_line(-1.0, PrintSpeedTier.by_id(&"standard"))
+	# 手工构造一份"S0 之前"的产线字典：只有旧字段，没有 printer_id / model_id。
+	var old_row := {
+		"index": 1,
+		"tier": "standard",
+		"base_fail_rate": 0.06,
+		"fail_rate_multiplier": 1.0,
+		"order_id": "",
+		"elapsed_h": 0.5,
+		"recovery_left": 0.0,
+		"job": {},
+	}
+	var line := ProductionLine.new(1, -1.0, PrintSpeedTier.by_id(&"standard"))
+	line.from_dict(old_row, RandomNumberGenerator.new())
+	_eq(str(line.printer_id), String(Balance.default_printer_id()),
+		"老档缺 printer_id 时应补成第一号机型")
+	_eq(str(line.model_id), String(Balance.default_model_id()),
+		"老档缺 model_id 时应补成第一号模型")
+	# 补上的 id 必须是真的能在表里查到的，否则下次读档又会告警
+	_eq(String(Balance.by_printer(line.printer_id).get("id", "")), str(line.printer_id),
+		"补上的 printer_id 必须能在机型表里查到")
+	_eq(String(Balance.by_model(line.model_id).get("id", "")), str(line.model_id),
+		"补上的 model_id 必须能在模型表里查到")
+	# 失效率不是从存档里抄的，而是按 id 从表里取
+	_check(is_equal_approx(line.base_fail_rate, Balance.printer_base_fail_rate()),
+		"老档恢复后失效率应来自机型表（而不是存档里那个数字）")
+
+
+## S0 / G8：`base_fail_rate` 必须是真的**投影**，不是一个带默认值的普通字段。
+##
+## == 这条测的是"表改了会不会生效" ==
+## 把 `base_fail_rate` 写回 `@export var base_fail_rate: float = 0.06`（G8 的原始形态）
+## 之后，属性投影就没了：表里改了数字，产线仍拿着自己那份旧值。
+## 表现是"改了平衡，游戏里没反应"——而那**不会有任何报错**。
+func _test_line_reads_printer_from_table() -> void:
+	# 不给覆盖值（-1），让它是纯粹的投影
+	var line := ProductionLine.new(1, -1.0, PrintSpeedTier.by_id(&"standard"),
+			Balance.default_printer_id())
+	_check(is_equal_approx(line.base_fail_rate, Balance.printer_base_fail_rate()),
+		"产线失效率应等于机型表里那一行的值")
+	# 换成一个表里不存在的 id：应当退回第一行（并告警），而不是变成 0
+	var ghost := ProductionLine.new(2, -1.0, PrintSpeedTier.by_id(&"standard"), &"no_such_printer")
+	_check(ghost.base_fail_rate > 0.0,
+		"未知机型的失效率应退回第一行（>0），而不是 0（0 = 永不炒面）")
+	_check(is_equal_approx(ghost.base_fail_rate, Balance.printer_base_fail_rate()),
+		"未知机型应退回**第一行**的失效率")
+	# 显式覆盖仍然要生效（测试造对比场景用）
+	var over := ProductionLine.new(3, 0.5, PrintSpeedTier.by_id(&"standard"))
+	_check(is_equal_approx(over.base_fail_rate, 0.5), "显式覆盖值应生效")
 
 
 ## 存档第 2 条：**离线不走时钟**（口径 C 的唯一实质保证）。

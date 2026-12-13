@@ -168,14 +168,16 @@ static func apply(d: Dictionary, state: FarmRunState, rng: RandomNumberGenerator
 		for row in (lines as Array):
 			if not (row is Dictionary):
 				continue
+			# S0：先读 printer_id 再造线。构造时传 -1（不覆盖），让失效率
+			# 由机型表按 id 决定——与 `add_line()` 的游戏路径一致。
+			# `from_dict` 会把缺失的 id 补成第一号。
 			var line := ProductionLine.new(int((row as Dictionary).get("index", 1)),
-					Balance.printer_base_fail_rate(), PrintSpeedTier.by_id(&"standard"))
+					-1.0, PrintSpeedTier.by_id(&"standard"))
 			line.from_dict(row, rng)
 			state.lines.append(line)
 	# 存档里一条产线都没有（坏档 / 类型错误）：补一条。
 	if state.lines.is_empty():
-		state.init_first_line(Balance.printer_base_fail_rate(),
-				PrintSpeedTier.by_id(&"standard"))
+		state.init_first_line(-1.0, PrintSpeedTier.by_id(&"standard"))
 
 
 ## 删档。只在门禁与"开新局"里用。

@@ -15,12 +15,28 @@ extends RefCounted
 
 ## 产线序号（从 1 开始，用于展示）
 var index: int = 1
+## 这台机的机型 id / 当前在打的模型 id（S0 / G8 / G9）。
+##
+## == 为什么这两个 id 必须住在产线上 ==
+## G9 指出：存档里没有 `model_id`，模型一多就读档后无法回答"这件活是哪个模型"。
+## 而 `base_fail_rate` 本身是**机型**的属性、不是产线的属性——旧代码把它
+## 直接抄成产线字段，等于"每台机各自记一份本该从表里查的东西"。
+## 现在产线只记 id，数值一律 `Balance.by_printer/printer_id` 现查。
+var printer_id: StringName = &""
+var model_id: StringName = &""
 ## 这台机的基础失效率（来自机型数据，/小时）
 ##
 ## 默认值曾经是字面量 0.06，而"真实生效值"由 `FarmRunState.init_first_line()`
 ## 传入——两者默默各自成立，改一处忘一处不会有任何东西报错。
 ## 现在默认值也取单一真源（GDD §13.2），只剩一个数字需要维护。
-var base_fail_rate: float = Balance.printer_base_fail_rate()
+##
+## S0：从"全局唯一值"变成"按本机型的 id 去表里取"。`printer_id` 为空时
+## 退回第一号机型——与存档兼容规则共用同一个入口（`Balance.by_printer`）。
+var base_fail_rate: float:
+	get:
+		if _base_fail_override >= 0.0:
+			return _base_fail_override
+		return Balance.printer_base_fail_rate(printer_id)
 ## 这台机累积的失效率修正（换喷嘴 / 硬化喷嘴会改）
 var fail_rate_multiplier: float = 1.0
 ## 当前正在打的订单；null 表示空闲
@@ -35,10 +51,39 @@ var tier: PrintSpeedTier = null
 var recovery_left: float = 0.0
 
 
-func _init(p_index: int, p_base_fail: float, p_tier: PrintSpeedTier) -> void:
+## 显式覆盖值。< 0 表示"不覆盖，按 id 查表"。
+##
+## ⚠ 必须声明在 `_init` **之前**：GDScript 的字段初始化在 `_init` 之后执行，
+## 若声明在后面，`_init` 里写的值会被 `= -1.0` 覆盖掉，结果是"覆盖永远不生效"——
+## 而症状是测试造的两台机失效率一样，看起来像测试写错了。
+var _base_fail_override: float = -1.0
+
+
+## 构造（S0 起按 id 造，不再传一个裸数值）。
+##
+## `p_base_fail` 保留为**可选覆盖**：测试要造"两台机失效率不同"的场景时，
+## 直接给值比往表里塞临时行要轻。但游戏路径一律走
+## `ProductionLine.by_printer(index, printer_id, tier)`，不让 UI 去查表。
+func _init(p_index: int, p_base_fail: float, p_tier: PrintSpeedTier, p_printer_id: StringName = &"") -> void:
 	index = p_index
-	base_fail_rate = p_base_fail
+	printer_id = p_printer_id
+	# 只有调用方显式覆盖时才写；否则让它走属性投影（-1 = 未覆盖）。
+	# 不能写 `base_fail_rate = p_base_fail`，那样 base_fail_rate 变成有存储的
+	# 普通字段，机型表改了也不会生效——G8 的问题会原样长回来。
+	if p_base_fail >= 0.0:
+		_base_fail_override = p_base_fail
 	tier = p_tier
+
+
+## 按机型 id 造一条产线（S0 起的正规入口）。
+##
+## 表里找不到这个 id 时 `Balance.by_printer` 会告警并退回第一行；
+## `printer_id` 会被改写成表里真实存在的那个，避免存档里落下一个
+## "查不到但有名字"的 id——那种 id 会让下次读档时再告警一次。
+static func by_printer(p_index: int, p_printer_id: StringName, p_tier: PrintSpeedTier) -> ProductionLine:
+	var row := Balance.by_printer(p_printer_id)
+	var line := ProductionLine.new(p_index, -1.0, p_tier, StringName(String(row.get("id", ""))))
+	return line
 
 
 ## 实际生效的失效率（/小时）
@@ -139,7 +184,14 @@ func tick(game_sec: float) -> bool:
 func to_dict() -> Dictionary:
 	return {
 		"index": index,
+		# S0：存机型 id / 模型 id，而不是存 base_fail_rate 那个数字。
+		# 存数字的问题是"改平衡后旧档永远是旧数字"，而机型/模型的归属是
+		# **局内事实**，不该随平衡表漂移。
+		"printer_id": str(printer_id),
+		"model_id": str(model_id),
 		"tier": str(tier.id) if tier != null else "standard",
+		# 仍然存一份数值快照：读档时如果表里那个 id 的失效率被改了，
+		# 这里能让 `--verify-save-roundtrip` 看出差异（只诊断，不参与玩法）。
 		"base_fail_rate": base_fail_rate,
 		"fail_rate_multiplier": fail_rate_multiplier,
 		"order_id": str(order.id) if order != null else "",
@@ -187,10 +239,22 @@ static func _state_from_str(s: String) -> PrintJob.State:
 ## 不注入的话重进后这条产线会**静默卡住**——面板显示"打印中"但永不前进。
 func from_dict(d: Dictionary, rng: RandomNumberGenerator) -> void:
 	index = int(d.get("index", index))
+	# S0：老档没有这两个字段 → 默认第一号。这是**加字段且给默认值**的兼容改动，
+	# 所以 SAVE_VERSION 不升（判据见 farm_run_state.gd:256-258）。
+	#
+	# 用 `Balance.default_*_id()` 而不是写死 `&"p1_benchtop"`：那条规则
+	# 只能有一个出处，否则挪动表的第一行时，这里会静默指向一个不存在的 id。
+	printer_id = StringName(str(d.get("printer_id", "")))
+	if printer_id.is_empty():
+		printer_id = Balance.default_printer_id()
+	model_id = StringName(str(d.get("model_id", "")))
+	if model_id.is_empty():
+		model_id = Balance.default_model_id()
 	tier = PrintSpeedTier.by_id(StringName(str(d.get("tier", "standard"))))
-	# base_fail_rate 回读后要 clamp：坏档里出现 0 会让这台机永不出错，
-	# 出现负数会让 maxf 兜住但语义已经错了。用单一真源做上界。
-	base_fail_rate = maxf(0.0, float(d.get("base_fail_rate", Balance.printer_base_fail_rate())))
+	# base_fail_rate 现在**不从这里读**了（它是机型表的投影）。
+	# 老档里那个数字只作诊断：与当前表值不同说明平衡被改过，
+	# 这是正常现象（速度/失效率属于"跟着平衡走"的量），不告警也不 clamp。
+	# 换喷嘴累积的倍率是局内事实，必须原样恢复。
 	fail_rate_multiplier = maxf(0.01, float(d.get("fail_rate_multiplier", 1.0)))
 	var oid := str(d.get("order_id", ""))
 	order = OrderDef.by_id(StringName(oid)) if not oid.is_empty() else null
@@ -202,10 +266,13 @@ func from_dict(d: Dictionary, rng: RandomNumberGenerator) -> void:
 		job = null
 		return
 	var j: Dictionary = jd
+	# S0：层数/每层秒数的兜底按 `model_id` 取（上面已经解析好了）。
+	# 以前这里读 `Balance.model_layers()`（全局唯一值），模型一多，
+	# 老档缺字段时就会给这件活套上"第一号模型"的层数——而它可能不是第一号。
 	var pj := PrintJob.new(
-			int(j.get("total_layers", Balance.model_layers())),
-			float(j.get("seconds_per_layer", Balance.model_seconds_per_layer())),
-			float(j.get("base_fail_rate_per_hour", Balance.printer_base_fail_rate())))
+			int(j.get("total_layers", Balance.model_layers(model_id))),
+			float(j.get("seconds_per_layer", Balance.model_seconds_per_layer(model_id))),
+			float(j.get("base_fail_rate_per_hour", base_fail_rate)))
 	pj.set_rng(rng)
 	pj.state = _state_from_str(str(j.get("state", "idle")))
 	pj.layer_progress = clampf(float(j.get("layer_progress", 0.0)),

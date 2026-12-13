@@ -15,11 +15,14 @@ const STARTING_MONEY := 500
 ## 开局送几卷耗材，够打几单但不至于让人忘记补料
 const STARTING_FILAMENT := 3
 
-## 机型基础失败率。**已不再硬编码**：唯一出处是 data/balance/balance_p1.json
-## （GDD §13.2）。曾经 ui/p1_demo.gd 里写一份 0.06、这里参数默认值再写一份 0.06，
-## 改平衡时不可能同时改对——而漏改的那一处会静默地让"83.5% 判据"失真。
-static func base_fail_rate() -> float:
-	return Balance.printer_base_fail_rate()
+## 机型基础失败率。**已不再硬编码**：唯一出处是 data/printers.json
+## （GDD §13.2 / S0）。
+##
+## S0 起它需要 `printer_id`：以前全项目只有一台机、只有一个失效率，
+## 现在机型是一张表，这里不传 id 就等价于"问第一号机型的失效率"——
+## 那正是新机被买来时的默认行为，所以默认参数留空是**对的**。
+static func base_fail_rate(printer_id: StringName = &"") -> float:
+	return Balance.printer_base_fail_rate(printer_id)
 
 var money: int = STARTING_MONEY
 ## P6：耗材库存（卷）。每完成一单消耗 1 卷。
@@ -89,9 +92,14 @@ func apply_to_line(outcome: PrintFailureOutcome, line: ProductionLine) -> void:
 ##
 ## ⚠ 顺序：先 append 再动 fail_rate_multiplier。属性投影在 lines 为空时
 ## 读写都会退化成"无操作"，先写会静默丢失。
-func init_first_line(base_fail: float, tier: PrintSpeedTier) -> void:
+##
+## S0：多一个可选的 `printer_id`。`base_fail < 0` 表示"不覆盖数值、按 id 查表"，
+## 这是游戏路径；测试仍然可以给一个显式数值造对比场景。
+func init_first_line(base_fail: float, tier: PrintSpeedTier,
+		printer_id: StringName = &"") -> void:
 	lines.clear()
-	lines.append(ProductionLine.new(1, base_fail, tier))
+	var line := ProductionLine.new(1, base_fail, tier, printer_id)
+	lines.append(line)
 	fail_rate_multiplier = 1.0
 
 
@@ -99,9 +107,13 @@ func init_first_line(base_fail: float, tier: PrintSpeedTier) -> void:
 ##
 ## `base_fail` 默认取单一真源，而不是再写一个 0.06 字面量。
 ## 显式传参仍然保留：测试要造"两台机失效率不同"的场景。
-func add_line(tier: PrintSpeedTier, base_fail: float = -1.0) -> ProductionLine:
-	var line := ProductionLine.new(lines.size() + 1,
-			base_fail_rate() if base_fail < 0.0 else base_fail, tier)
+##
+## S0：`printer_id` 决定这台新机是**哪种机型**。传空 = 第一号机型。
+## `base_fail` 传 -1（默认）表示"不要覆盖，按 printer_id 去表里取"——
+## 这是商店买机的路径；若这里写死一个数字，S1 的三台机就不可能有不同失效率。
+func add_line(tier: PrintSpeedTier, base_fail: float = -1.0,
+		printer_id: StringName = &"") -> ProductionLine:
+	var line := ProductionLine.new(lines.size() + 1, base_fail, tier, printer_id)
 	lines.append(line)
 	return line
 

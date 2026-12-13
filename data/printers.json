@@ -1,0 +1,12 @@
+{
+  "_doc": "机型表（S0 / G8）。表内每一行是**某个机型数值的唯一出处**：id 在这里出现一次，balance_p1.json 里不再有 printer 单对象。表化不等于可以抄多份——同一个 id 只许有一行，由 --verify-balance-parity 断言唯一且可读。",
+  "_doc_fields": "base_fail_rate 是『模拟器也要读』的核心字段（83.5% 判据的输入），所以必须留在 JSON。base_speed / slot_count / price / nozzle_cost / nozzle_life_h / tags 只在游戏里用，它们仍住在 data/prototype/printer_*.tres；--verify-balance-parity 会断言两处不冲突。",
+  "_doc_why_table": "S1 要 3 种机型，而 G8 指出旧形状是「全局单值 + 属性投影到全局」。表化之后 PrinterDef.base_fail_rate 改成『按自己的 id 投影』，单一真源不变，只是从一个数字变成一张表。",
+  "printers": [
+    {
+      "id": "p1_benchtop",
+      "display_name": "入门机 · 一号",
+      "base_fail_rate": 0.06
+    }
+  ]
+}

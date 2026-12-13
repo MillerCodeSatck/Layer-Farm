@@ -292,7 +292,8 @@ func _print_fail_rate() -> void:
 	var rate: float = d._effective_fail_rate()
 	var p := 1.0 - exp(-rate * hours)
 	print("[failrate] 调试倍率=×%.2f" % d._debug_fail_mult)
-	print("[failrate] 生效失败率=%.4f/h（基数值 %.4f/h）" % [rate, d._base_fail_rate])
+	print("[failrate] 生效失败率=%.4f/h（基数值 %.4f/h，机型 %s）"
+			% [rate, d._state.lines[0].base_fail_rate, d._state.lines[0].printer_id])
 	print("[failrate] 整单 %.2f 小时，炒面率=%.1f%%" % [hours, p * 100.0])
 	print("[failrate] 平均每 %.1f 单炒一次" % (1.0 / maxf(p, 0.0001)))
 	# 把状态栏真实文字打出来，确认调试警示确实显示给玩家
@@ -1060,7 +1061,8 @@ func _save_fixture() -> FarmRunState:
 	var st := FarmRunState.new()
 	st.money = 1234
 	st.filament_rolls = 7
-	st.init_first_line(Balance.printer_base_fail_rate(), PrintSpeedTier.by_id(&"overdrive"))
+	# S0：传 -1（不覆盖），失效率按机型表取——与游戏路径一致。
+	st.init_first_line(-1.0, PrintSpeedTier.by_id(&"overdrive"))
 	st.add_line(PrintSpeedTier.by_id(&"silent"))
 	st.total_earned = 900
 	st.orders_delivered = 3
@@ -1566,17 +1568,20 @@ func _verify_balance_parity() -> void:
 		if offenders == 0:
 			print("[parity] ✓ 已扫 %d 条禁用字面量，全部干净" % entries)
 
-	# ② 机型基础失败率：文件 → 各读取方
+	# ② 机型基础失效率：表 → 各读取方（S0：从"一个值"变成"每一行都要能读到"）
 	#
 	# 注意这些读取方都是**调用时才取值**（属性投影 / static func），
 	# 所以它们拿到的是 reload 之后的新值。而 1 号线是在 _ready 里建的，
 	# 它的 base_fail_rate 是**启动时**的快照——两者必须都比，缺一不可。
-	var j_rate := float((bal.get("printer", {}) as Dictionary).get("base_fail_rate", -1.0))
-	var printer := load("res://data/prototype/printer_p1.tres") as PrinterDef
+	var j_rate := Balance.printer_base_fail_rate()
+	var printer_rows := Balance.printers()
+	if printer_rows.is_empty():
+		bad += 1
+		print("[parity] ✗ 机型表为空")
+	var printer := PrinterDef.from_table(Balance.default_printer_id())
 	var consumers := {
 		"Balance": Balance.printer_base_fail_rate(),
 		"FarmRunState.base_fail_rate": FarmRunState.base_fail_rate(),
-		"p1_demo.d._base_fail_rate": d._base_fail_rate,
 	}
 	if printer != null:
 		consumers["PrinterDef.base_fail_rate"] = printer.base_fail_rate
@@ -1586,7 +1591,7 @@ func _verify_balance_parity() -> void:
 	# 真建一条线，走 add_line() 的默认参数路径——那才是"买机器时新机拿到多少失败率"。
 	# 若这里直接传值进 ProductionLine.new()，等于自己证明自己，什么都没验证。
 	var fresh := FarmRunState.new()
-	fresh.init_first_line(Balance.printer_base_fail_rate(), PrintSpeedTier.by_id(&"standard"))
+	fresh.init_first_line(-1.0, PrintSpeedTier.by_id(&"standard"))
 	var bought := fresh.add_line(PrintSpeedTier.by_id(&"standard"))
 	consumers["add_line() 新机"] = bought.base_fail_rate
 	for label in consumers:
@@ -1597,28 +1602,113 @@ func _verify_balance_parity() -> void:
 			bad += 1
 			print("[parity] ✗ %s = %.4f，真源 %.4f" % [label, v, j_rate])
 
-	# ③ 打印物：层数与每层秒数
-	var j_layers := int((bal.get("model", {}) as Dictionary).get("layers", -1))
-	var j_spl := float((bal.get("model", {}) as Dictionary).get("seconds_per_layer", -1.0))
-	var model := load("res://data/prototype/model_p1.tres") as ModelDef
-	if Balance.model_layers() == j_layers and is_equal_approx(Balance.model_seconds_per_layer(), j_spl):
-		print("[parity] ✓ 打印物 %d 层 × %.1f 秒 = 整单 %.2f 小时"
-				% [j_layers, j_spl, Balance.standard_job_hours()])
-	else:
-		bad += 1
-		print("[parity] ✗ 打印物不一致：JSON %d×%.1f vs Balance %d×%.1f" % [
-			j_layers, j_spl, Balance.model_layers(), Balance.model_seconds_per_layer()])
-
-	# ④ .tres 里的演出字段允许存在，但如果它俩跟真源不一样，
-	# 说明有人改了 .tres 以为能改玩法——现在不会生效，必须报出来。
-	if model != null:
-		if model.layers == j_layers and is_equal_approx(model.seconds_per_layer, j_spl):
-			print("[parity] ✓ model_p1.tres 与真源一致（注意：玩法只读真源，不读这里）")
-		else:
+	# ②b **表内每一行都能被实际读到**（S0 新增，见 ROADMAP「S0 门禁」）。
+	#
+	# == 为什么这条不可省 ==
+	# 上面 ② 只验证"第一行 → 各读取方"，而 G3 的教训是"文件里写了、代码没读"。
+	# 表化之后会出现一种新的漂移：加了第二行，但 `by_printer()` 按 id 查不到它
+	# （拼错 id、字段名写错、数组层数不对），于是它静默退回第一行——
+	# 玩家买到的"中型机"其实是一台入门机，而所有现有断言都会报 OK。
+	#
+	# 所以这里遍历表，逐个 `by_printer(id)` 取回，断言：
+	#   ① 取回的 id 就是要的那个（没被兜底替换）
+	#   ② base_fail_rate 能被解析成 > 0 的数（不是缺字段 → 退化成 0）
+	var p_ids: Array[String] = []
+	for row in printer_rows:
+		p_ids.append(String((row as Dictionary).get("id", "")))
+	for pid in p_ids:
+		var row := Balance.by_printer(StringName(pid))
+		var got := String(row.get("id", ""))
+		var rate := float(row.get("base_fail_rate", -1.0))
+		if got != pid:
 			bad += 1
-			print("[parity] ✗ model_p1.tres(%d层/%.1fs) 与真源(%d层/%.1fs) 不一致——"
-					% [model.layers, model.seconds_per_layer, j_layers, j_spl]
-					+ "改 .tres 已不生效，请改 balance_p1.json")
+			print("[parity] ✗ 机型 id=%s 按 id 取回变成了 %s（表里有读不到的行）" % [pid, got])
+		elif rate <= 0.0:
+			bad += 1
+			print("[parity] ✗ 机型 id=%s 的 base_fail_rate = %.4f（应为正数）" % [pid, rate])
+		else:
+			print("[parity] ✓ 机型 %-14s base_fail_rate=%.4f（表内可读）" % [pid, rate])
+		# 属性投影必须跟着这个 id 走，而不是永远返回第一行
+		var pd := PrinterDef.new()
+		pd.id = StringName(pid)
+		if not is_equal_approx(pd.base_fail_rate, rate):
+			bad += 1
+			print("[parity] ✗ PrinterDef(id=%s).base_fail_rate=%.4f 与表内 %.4f 不一致"
+					% [pid, pd.base_fail_rate, rate])
+
+	# ②c balance_p1.json **不该再有** printer / model（S0 分家后的防回流）。
+	if bal.has("printer") or bal.has("model"):
+		bad += 1
+		print("[parity] ✗ balance_p1.json 里仍有 printer/model 键——S0 已把它们移到各自的表，"
+				+ "这里写了不会被读（G3 的教训）")
+	else:
+		print("[parity] ✓ balance_p1.json 只含全局值（机型/模型已在各自的表里）")
+
+	# ③ 模型：层数 / 每层秒数（S0：从"一个 model"变成"表里每一行"）
+	var model_rows := Balance.models()
+	if model_rows.is_empty():
+		bad += 1
+		print("[parity] ✗ 模型表为空")
+	var m_ids: Array[String] = []
+	for row in model_rows:
+		m_ids.append(String((row as Dictionary).get("id", "")))
+	for mid in m_ids:
+		var row := Balance.by_model(StringName(mid))
+		var got := String(row.get("id", ""))
+		var layers := int(row.get("layers", -1))
+		var spl := float(row.get("seconds_per_layer", -1.0))
+		# 同样断言"按 id 能取回自己"与"数值合法"，理由同 ②b。
+		if got != mid:
+			bad += 1
+			print("[parity] ✗ 模型 id=%s 按 id 取回变成了 %s" % [mid, got])
+			continue
+		if layers <= 0 or spl <= 0.0:
+			bad += 1
+			print("[parity] ✗ 模型 id=%s 的层数/每层秒数非法（%d / %.1f）" % [mid, layers, spl])
+			continue
+		if Balance.model_layers(StringName(mid)) != layers \
+				or not is_equal_approx(Balance.model_seconds_per_layer(StringName(mid)), spl):
+			bad += 1
+			print("[parity] ✗ 模型 %s 的读取方与表内不一致" % mid)
+			continue
+		print("[parity] ✓ 模型 %-20s %d 层 × %.1f 秒 = 整单 %.2f 小时"
+				% [mid, layers, spl, Balance.standard_job_hours(StringName(mid))])
+		# 属性投影也必须跟着 id 走
+		var md := ModelDef.new()
+		md.id = StringName(mid)
+		if md.layers != layers or not is_equal_approx(md.seconds_per_layer, spl):
+			bad += 1
+			print("[parity] ✗ ModelDef(id=%s) 投影为 %d×%.1f，与表内 %d×%.1f 不一致"
+					% [mid, md.layers, md.seconds_per_layer, layers, spl])
+
+	# ④ .tres 只该有演出字段。S0 把 layers / seconds_per_layer / supports_removal
+	# 改成了只读投影——若 .tres 里还有这几行，说明有人以为能在那里改玩法。
+	#
+	# 与 ③ 相比这是**结构检查**而不是数值检查：数值上它们已经不可能不一致了
+	# （投影没有自己的存储），但"留着那几行"会持续误导下一个人。
+	for mid in m_ids:
+		# 路径用与 ModelDef.from_table 相同的候选规则——否则这里检查的文件
+		# 和实际加载的文件可能不是同一个（第一版就这样漏掉了 model_p1.tres）。
+		var md2 := ModelDef.from_table(StringName(mid))
+		var found := ""
+		for path in ModelDef.tres_candidates(StringName(mid)):
+			if FileAccess.file_exists(path):
+				found = path
+				break
+		if found.is_empty():
+			bad += 1
+			print("[parity] ✗ 模型 %s 找不到任何 .tres（演出字段会退化成空轮廓）" % mid)
+			continue
+		if md2.area_curve.size() < 2:
+			bad += 1
+			print("[parity] ✗ 模型 %s 的 area_curve 未加载（读的是 %s）" % [mid, found])
+		var code := _strip_comments(FileAccess.get_file_as_string(found), ";")
+		for banned in ["layers =", "seconds_per_layer =", "supports_removal ="]:
+			if code.contains(banned):
+				bad += 1
+				print("[parity] ✗ %s 里仍有 %s——它是只读投影，写了不生效，请改 data/models.json"
+						% [found, banned])
+				break
 
 	# ⑤ 判据阈值也要在真源里，不能只活在模拟器
 	var tg: Dictionary = bal.get("targets", {})
@@ -1641,11 +1731,14 @@ func _verify_balance_parity() -> void:
 		print("[parity] ✗ 找不到模拟器 %s" % sim_path)
 	else:
 		var sim := FileAccess.get_file_as_string(sim_path)
-		if not sim.contains("balance_p1.json"):
-			bad += 1
-			print("[parity] ✗ 模拟器没有引用 balance_p1.json（可能又自带了一份副本）")
-		else:
-			print("[parity] ✓ 模拟器读同一个真源文件")
+		# S0：模拟器现在要读三个文件（全局值 + 机型表 + 模型表），
+		# 任何一个没引用都说明它可能自带了一份副本。
+		for need in ["balance_p1.json", "printers.json", "models.json"]:
+			if sim.contains(need):
+				print("[parity] ✓ 模拟器引用 %s" % need)
+			else:
+				bad += 1
+				print("[parity] ✗ 模拟器没有引用 %s（可能又自带了一份副本）" % need)
 		# 旧形态：Tier("overdrive", "过载", 1.8, 3.5, 1.6)
 		for t in tiers:
 			var literal := "Tier(\"%s\", \"%s\", " % [t.id, t.display_name]

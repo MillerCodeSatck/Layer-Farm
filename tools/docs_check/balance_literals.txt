@@ -17,6 +17,11 @@ src/ui/p1_demo.gd	var sec_per_layer := 60.0
 src/core/production_line.gd	base_fail_rate: float = 0.06
 src/core/farm_run_state.gd	base_fail: float = 0.06
 src/core/printer_def.gd	@export var base_fail_rate
+src/core/model_def.gd	@export var layers
+src/core/model_def.gd	@export var seconds_per_layer
 src/core/print_speed_tier.gd	PrintSpeedTier.new(&"overdrive", "过载", 1.8
 src/core/print_speed_tier.gd	PrintSpeedTier.new(&"silent", "静默", 0.8
 data/prototype/printer_p1.tres	base_fail_rate =
+data/prototype/model_p1.tres	layers =
+data/prototype/model_p1.tres	seconds_per_layer =
+data/prototype/model_p1.tres	supports_removal =

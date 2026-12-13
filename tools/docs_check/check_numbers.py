@@ -25,7 +25,14 @@ settle = (root / "src/core/order_settlement.gd").read_text(encoding="utf-8")
 # 然后有人会去"修"源码，把副本又写回去。文档检查必须跟着真源走。
 balance = json.loads((root / "data/balance/balance_p1.json").read_text(encoding="utf-8"))
 tiers_by_id = {t["id"]: t for t in balance["speed_tiers"]}
-base_fail_rate = balance["printer"]["base_fail_rate"]
+
+# S0 / G8：机型数值搬到了 data/printers.json 的**表**里。
+# 取第一行的 base_fail_rate（与游戏侧 `Balance.printer_base_fail_rate()` 默认
+# 无 id 时的行为一致）。这里刻意只取第一行而不是"所有行的平均值"——
+# GDD §10.1 的 0.06 基准讲的就是入门机，S1 加机型时其余机型的失效率
+# 各有各的判据，不能拉平。
+printers = json.loads((root / "data/printers.json").read_text(encoding="utf-8"))["printers"]
+base_fail_rate = printers[0]["base_fail_rate"]
 
 checks = []
 

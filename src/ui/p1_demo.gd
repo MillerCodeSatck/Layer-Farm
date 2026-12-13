@@ -168,9 +168,14 @@ func _ready() -> void:
 
 	# G3：机型数据真的要读。以前这个 .tres 存在但 0 个加载点——
 	# 文件写得很完整，游戏却用另一套散落的常量，改 .tres 毫无效果。
-	_printer = load("res://data/prototype/printer_p1.tres") as PrinterDef
+	#
+	# S0：改成从机型表造（`from_table`），不再直接 load .tres。
+	# 直接 load 的问题是：它只给出 .tres 里的字段，而 id / 展示名 / 失效率的
+	# 真源在 `data/printers.json`——两个来源并存时，谁赢取决于哪段代码在跑。
+	# `from_table` 把"表给数值、.tres 给演出"的合并规则收到了一处。
+	_printer = PrinterDef.from_table(Balance.default_printer_id())
 	if _printer == null:
-		push_error("p1_demo: 无法加载 data/prototype/printer_p1.tres，机型展示名将缺失")
+		push_error("p1_demo: 无法从机型表构造机型，机型展示名将缺失")
 
 	# 主产线必须进 _state.lines，否则它是"账外"的一条线：
 	# 面板读不到它、失效率改造同步不回 _state、买机器时编号还会从 1 重来。
@@ -179,7 +184,10 @@ func _ready() -> void:
 	# ⚠ 顺序陷阱：`_tier` 现在是 `lines[0].tier` 的属性投影，
 	# **必须先 init_first_line 再赋值**。反过来写的话 lines 还是空的，
 	# setter 会静默丢弃（属性没有自己的存储），这一行等于没执行。
-	_state.init_first_line(_base_fail_rate, _tiers[0])
+	#
+	# S0：失效率传 -1（不覆盖），让第一号产线按机型表取；
+	# 同时把机型 id 落到产线上，读档/存档才能回答"这台是哪种机"。
+	_state.init_first_line(-1.0, _tiers[0], Balance.default_printer_id())
 	_tier = _tiers[0]
 
 	# --- G2：读档 ---
@@ -273,7 +281,9 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 		_refresh_status()
 		return
 
-	var model := load("res://data/prototype/model_p1.tres")
+	# S0：模型也改成从表造。层数/每层秒数的真源在 data/models.json，
+	# .tres 只提供 area_curve 等演出字段；两边都由 `ModelDef.from_table` 合并。
+	var model := ModelDef.from_table(_state.lines[0].model_id)
 	# 复工（keep_ratio > 0）不需要新料，见上面的门禁说明。
 	# 调参重打是 keep_ratio == 0，但它也是"接着打同一单"，所以看 new_order 判断。
 	_start_job_on(_state.lines[0], keep_ratio, not new_order)
@@ -435,10 +445,14 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 	# 硬编码的每层秒数字面量，再由下面 load 到的 .tres 覆盖——
 	# 于是"改 .tres 就算改了玩法"，而 .tres 有两份字段时谁赢没人说得清
 	# （.tres 里那两行仍是 180 / 60，改它现在也不会生效，由 --verify-balance-parity 报出）。
-	# 现在唯一出处是 data/balance/balance_p1.json，模拟器读同一份。
-	var layers := Balance.model_layers()
-	var sec_per_layer := Balance.model_seconds_per_layer()
-	var model := load("res://data/prototype/model_p1.tres")
+	# 现在唯一出处是 data/models.json，模拟器读同一份。
+	#
+	# S0：按**这条产线自己的** model_id 取，而不是全局唯一值——
+	# 否则 S5 的 10 个模型在实机里全都会按第一号模型的层数去打。
+	if line.model_id.is_empty():
+		line.model_id = Balance.default_model_id()
+	var layers := Balance.model_layers(line.model_id)
+	var sec_per_layer := Balance.model_seconds_per_layer(line.model_id)
 
 	if line.order == null:
 		var all := OrderDef.presets()
