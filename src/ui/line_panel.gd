@@ -116,8 +116,17 @@ func refresh(snapshots: Array[Dictionary], selected: int = 0) -> void:
 			var s: Dictionary = snapshots[i]
 			var idx: int = int(s.get("index", i + 1))
 			var state: String = s.get("state", "")
-			_headers[i].text = "打印机%d 还剩 %.1fh%s" % [
-				idx, float(s.get("model_left", 0.0)), _state_tag(state)]
+			# S1：型号名 + 速度倍率。以前这里只有"打印机N 还剩 Xh"，
+			# 三台机在面板上长得一模一样，玩家看不出第二台快在哪。
+			var pname: String = String(s.get("printer_name", ""))
+			var pspeed: float = float(s.get("printer_speed", 1.0))
+			if pname.is_empty():
+				_headers[i].text = "打印机%d 还剩 %.1fh%s" % [
+					idx, float(s.get("model_left", 0.0)), _state_tag(state)]
+			else:
+				_headers[i].text = "打印机%d · %s ×%.2f  还剩 %.1fh%s" % [
+					idx, _short_printer(pname), pspeed,
+					float(s.get("model_left", 0.0)), _state_tag(state)]
 			_headers[i].add_theme_color_override("font_color", _state_color(state))
 			_orders[i].text = _order_text(s)
 		else:
@@ -134,6 +143,13 @@ func refresh(snapshots: Array[Dictionary], selected: int = 0) -> void:
 			else Control.CURSOR_ARROW)
 
 	_apply_selection_style()
+
+
+## 机型全名是"中型机 · 主力"这种形状，带中间点。列宽只有 288px 左右，
+## 直接铺开会把"还剩 Xh"挤到换行。取 `·` 前那段就够辨识机型了。
+static func _short_printer(name: String) -> String:
+	var i := name.find("·")
+	return name.substr(0, i).strip_edges() if i > 0 else name
 
 
 ## 选中态：淡底 + 左侧竖条。两处一起用，因为只靠底色在深色主题下几乎看不出来。

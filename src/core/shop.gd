@@ -64,7 +64,12 @@ static func buy(state: FarmRunState, item: ShopItem, tier_for_new_line: PrintSpe
 
 	match item.kind:
 		ShopItem.Kind.BUY_PRINTER:
-			state.add_line(tier_for_new_line)
+			# S1：把商品上的 `printer_id` 传给 add_line。
+			# 以前这里只传档位，于是**不管买哪件，买到的都是第一号机型**——
+			# 而面板如实显示"又是入门机"，看起来像"新机型还没做"，
+			# 而不是"买了但没买到"。
+			# 商品没写 printer_id（旧测试/旧数据）时退回默认机型，行为与 S1 之前一致。
+			state.add_line(tier_for_new_line, -1.0, item.printer_id)
 		ShopItem.Kind.UPGRADE_NOZZLE:
 			# 只装在被指定的那台机上。
 			# 曾经这里遍历了所有产线，导致"给一台机换喷嘴"变成"全农场一起变强"——

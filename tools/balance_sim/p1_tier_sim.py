@@ -125,11 +125,16 @@ class Model:
 
     S0 之前它只有 layers / seconds_per_layer / fail_rate_per_hour，
     因为全项目只有一台机一个模型。现在一个组合 = 机型表的一行 × 模型表的一行。
+
+    S1 多了 `speed`：机型自己的速度倍率。它作用在**整单时长**上
+    （每层秒数 / speed），不作用在失效率上——快机器用更少的钟表时间
+    干完同样的活，它积累失败的时间更短，这就是"快"的代价。
     """
     layers: int
     seconds_per_layer: float             # 标准档每层游戏秒（整单 3 小时量级）
     fail_rate_per_hour: float            # 机型每小时基础失败率（= 标准档 83.5%）
     recovery_seconds: float              # 失败后的恢复空窗（维修 + 重新装料）
+    speed: float = 1.0                   # 机型速度倍率（S1）
 
     @staticmethod
     def from_tables(printer: dict, model: dict, balance: dict) -> "Model":
@@ -138,6 +143,7 @@ class Model:
             seconds_per_layer=float(model["seconds_per_layer"]),
             fail_rate_per_hour=float(printer["base_fail_rate"]),
             recovery_seconds=float(balance["recovery_seconds"]),
+            speed=float(printer.get("base_speed", 1.0)),
         )
 
 
@@ -150,12 +156,18 @@ OVERDRIVE_RATIO_MAX = float(_BALANCE["targets"]["overdrive_ratio_max"])
 
 
 def simulate_once(model: Model, tier: Tier, rng: random.Random) -> dict:
-    """复刻 print_job.gd 的 advance()：逐层判定、逐层推进，并计入失败空窗。"""
-    layer_hours = (model.seconds_per_layer / tier.speed) / 3600.0
+    """复刻 print_job.gd 的 advance()：逐层判定、逐层推进，并计入失败空窗。
+
+    S1：每层秒数先除以**机型速度**（`model.speed`），再按档位折算。
+    这与游戏侧 `ProductionLine.for_line` 完全同构：那里也是
+    `每层秒数 / base_speed` 后交给 `PrintJob`，由 `advance()` 再乘档位。
+    """
+    layer_sec = model.seconds_per_layer / model.speed
+    layer_hours = (layer_sec / tier.speed) / 3600.0
     p_fail = model.fail_rate_per_hour * tier.failure * layer_hours
     elapsed = 0.0
     for layer in range(1, model.layers + 1):
-        elapsed += model.seconds_per_layer / tier.speed
+        elapsed += layer_sec / tier.speed
         if rng.random() < p_fail:
             return {"done": False, "layers": layer, "seconds": elapsed,
                     "total_time": elapsed + model.recovery_seconds}
@@ -172,7 +184,8 @@ def run(model: Model, tier: Tier, runs: int, seed: int = 20261101) -> dict:
 
     # 产出按几何分布期望计算（见模块 docstring）。monte 值仅作交叉校验：
     # 若两者偏离过大，说明 simulate_once 与解析模型不同构。
-    duration_h = model.layers * model.seconds_per_layer / tier.speed / 3600.0
+    # S1：整单时长 = 层数 × 每层秒数 / 机型速度 / 档位速度。
+    duration_h = model.layers * model.seconds_per_layer / model.speed / tier.speed / 3600.0
     recovery_h = model.recovery_seconds / 3600.0
     p = completion
     analytic_hours_per_part = (duration_h + recovery_h) / p - recovery_h
@@ -205,7 +218,8 @@ def evaluate_combo(model: Model, runs: int) -> dict:
     过载/标准产出比 ∈ [1.08, 1.60]。任何一格不达标，整张矩阵 FAIL。
     """
     rows = {t.id: run(model, t, runs) for t in TIERS}
-    std_hours = model.layers * model.seconds_per_layer / 3600.0
+    # S1：标准档整单时长按机型速度折算（否则中型机的完成率会被算成入门机的）
+    std_hours = model.layers * model.seconds_per_layer / model.speed / 3600.0
     expected_std = math.exp(-model.fail_rate_per_hour * std_hours)
     return {
         "rows": rows,

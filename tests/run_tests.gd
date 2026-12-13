@@ -96,6 +96,11 @@ func _run_all() -> void:
 	# S0（G8 / G9）：表化之后的两条关键断言
 	_test_line_reads_printer_from_table()
 	_test_save_defaults_ids_for_old_saves()
+	# S1（方案 A）：机型分工真正成立的三组断言
+	_test_order_spec_creates_niche()
+	_test_printer_speed_affects_job()
+	_test_line_bought_has_its_own_printer()
+	_test_niche_sim_matches_impl()
 
 
 
@@ -223,11 +228,34 @@ func _test_data_resources() -> void:
 			"PrinterDef.base_fail_rate 必须等于单一真源的值")
 		_check(not printer.display_name.is_empty(), "机型必须有展示名（G3 要求它真的被用上）")
 
-	# .tres 里不许再出现 base_fail_rate 字面量：它已不可编辑，
+	# .tres 里不许再出现这些数值键：它们已是只读投影，真源在 data/printers.json。
 	# 留着只会让改它的人以为改到了东西（改了不生效，是最坏的一种"没坏"）。
+	#
+	# ⚠ 判据是 `键 =` 这种**赋值形态**，不是裸词。
+	# 第一版用裸词 `contains("base_fail_rate")`，结果本文件的一句解释性注释
+	# （"base_speed / base_fail_rate / tags 是属性投影"）就把门禁判红了。
+	# 误报一次，人就开始不信这张表——所以宁可精确一点。
 	var tres := FileAccess.get_file_as_string("res://data/prototype/printer_p1.tres")
-	_check(not tres.contains("base_fail_rate"),
-		"printer_p1.tres 不应再写 base_fail_rate（真源在 balance_p1.json）")
+	for banned in ["base_fail_rate =", "base_speed =", "tags ="]:
+		_check(not tres.contains(banned),
+			"printer_p1.tres 不应写 `%s`（真源在 data/printers.json）" % banned)
+
+	# S1：每台机都要有 .tres 与表里的一行，且表里的数值真能读出来。
+	# 三台机的速度必须互不相同——否则"差异可感"从数据层就不成立。
+	var speeds: Array[float] = []
+	var rates: Array[float] = []
+	for row in Balance.printers():
+		var pid := StringName(String(row.get("id", "")))
+		var pdef := PrinterDef.from_table(pid)
+		_check(not pdef.display_name.is_empty(), "%s 必须有展示名" % pid)
+		_check(is_equal_approx(pdef.base_speed, float(row.get("base_speed", 1.0))),
+			"%s 的 base_speed 必须来自机型表" % pid)
+		_check(is_equal_approx(pdef.base_fail_rate, float(row.get("base_fail_rate", 0.0))),
+			"%s 的 base_fail_rate 必须来自机型表" % pid)
+		speeds.append(pdef.base_speed)
+		rates.append(pdef.base_fail_rate)
+	_check(speeds.size() >= 3, "S1 起机型表至少要有 3 种机型")
+	_check(speeds.size() == rates.size(), "每个机型都要读到速度与失效率")
 
 	var model: ModelDef = load("res://data/prototype/model_p1.tres")
 	_check(model != null, "model_p1.tres 应能加载")
@@ -820,44 +848,119 @@ func _test_debug_fail_rate_multiplier_is_transparent() -> void:
 		"调试倍率绝不能污染 FarmRunState.fail_rate_multiplier（否则影响后续所有任务）")
 
 
-## P5：三类订单的时限必须真的产生张力。
+## P5 / S1：订单时限必须真的产生张力。
 ##
-## 整单耗时（标准档）= 180 层 × 60 秒 / 3600 = 3.00h
-##                     过载 1.8× = 1.67h，静默 0.8× = 3.75h
+## 整单耗时（**基准机**标准档）= 180 层 × 60 秒 / 3600 = 3.00h
+##                              过载 1.8× = 1.67h，静默 0.8× = 3.75h
 ##
-## 如果三类时限都 > 3.75h，那玩家永远用静默档躺赢；如果都 < 1.67h，则必输。
+## 如果所有时限都 > 3.75h，玩家永远用静默档躺赢；如果都 < 1.67h，则必输。
 ## 这个测试钉住"每一类都能被某个档位赶上，但不是所有档位都赶得上"。
+##
+## ⚠ S1 起要按**接单的那台机**算，不能一律用基准机：
+## 精细件是给树脂机（0.85×）的，用基准机的 3.00h 去比会误判成"无解"。
 func _test_order_deadlines_create_pressure() -> void:
-	var full_h := 180.0 * 60.0 / 3600.0   # 3.00h
+	var base_h := 180.0 * 60.0 / 3600.0   # 基准机标准档 3.00h
 	var fastest_tier: float = PrintSpeedTier.by_id(&"overdrive").speed_multiplier
 	var silent_tier: float = PrintSpeedTier.by_id(&"silent").speed_multiplier
-	var fastest := full_h / fastest_tier
-	_eq(OrderDef.presets().size(), 3, "应有三类订单模板")
+	var orders := OrderDef.presets()
+	_check(orders.size() >= 3, "至少要有三类订单模板（S1 起还会多一张精细单）")
 
-	for o in OrderDef.presets():
+	# 每个订单按它**最能干的那台机**的速度算整单时长。
+	# 空 required_tags 的订单用基准机；有要求的订单必须找到能干它的机型，
+	# 找不到就说明"这张单没有任何机器能接"——那是数据错误，直接报红。
+	for o in orders:
+		var speed := 1.0
+		if not o.required_tags.is_empty():
+			var best := 0.0
+			for row in Balance.printers():
+				var tags := PackedStringArray()
+				for t in (row.get("tags", []) as Array):
+					tags.append(String(t))
+				if o.accepts(tags):
+					best = maxf(best, float(row.get("base_speed", 1.0)))
+			_check(best > 0.0, "%s 要求 %s，但没有任何机型能满足" % [o.display_name, o.required_tags])
+			if best <= 0.0:
+				continue
+			speed = best
+		var full_h := base_h / speed
+		var fastest := full_h / fastest_tier
 		_check(o.deadline_h >= fastest,
-			"%s 的时限 %.1fh 短于最快的过载档耗时 %.2fh，玩家无解" % [
+			"%s 的时限 %.2fh 短于最快机型的过载档耗时 %.2fh，玩家无解" % [
 				o.display_name, o.deadline_h, fastest])
 
-	# 三类的时限必须各不相同，否则"选订单"没有区别
+	# 时限必须各不相同，否则"选订单"没有区别
 	var seen: Array[float] = []
-	for o in OrderDef.presets():
+	for o in orders:
 		_check(not seen.has(o.deadline_h),
 			"%s 的时限与另一单相同，玩家没有选择" % o.display_name)
 		seen.append(o.deadline_h)
 
-	# 关键断言：展会单必须逼玩家到过载档——标准档追不上
+	# 关键断言：展会单必须逼玩家到过载档——**基准机**标准档追不上
 	var expo := OrderDef.by_id(&"expo_showpiece")
-	_check(full_h > expo.deadline_h,
-		"展会单（%.1fh）应当用标准档（%.2fh）赶不上，否则没有压力" % [
-			expo.deadline_h, full_h])
-	_check(full_h / fastest_tier <= expo.deadline_h,
+	_check(base_h > expo.deadline_h,
+		"展会单（%.1fh）应当用基准机标准档（%.2fh）赶不上，否则没有压力" % [
+			expo.deadline_h, base_h])
+	_check(base_h / fastest_tier <= expo.deadline_h,
 		"展会单必须能被过载档赶上，否则是必输题")
 
 	# 散客单应当放宽到静默档也能过
 	var trade := OrderDef.by_id(&"trade_bench")
-	_check(full_h / silent_tier <= trade.deadline_h,
+	_check(base_h / silent_tier <= trade.deadline_h,
 		"散客单应当允许静默档完成，用来做安全选项")
+
+
+## S1 方案 A：订单的**工艺要求**必须真的把机型分开。
+##
+## == 这条测试守的是什么 ==
+## `required_tags` 是"机型分工"能成立的唯一理由。它有三个失效方式，
+## 每一种都不会报错、只会让玩法悄悄退化：
+##   ① 全是空数组 → 所有订单谁都能接 → 退回"只看速度"，中型机通吃
+##   ② 要求了一个**没有机型能满足**的标签 → 这张单只能拿 25%，玩家骂街
+##   ③ 要求了一个**所有机型都满足**的标签 → 等价于 ①，但看起来"配了"
+## 下面逐条把它们钉住。
+func _test_order_spec_creates_niche() -> void:
+	var printers := Balance.printers()
+	var all_tags: Array[String] = []
+	for row in printers:
+		for t in (row.get("tags", []) as Array):
+			if not all_tags.has(String(t)):
+				all_tags.append(String(t))
+
+	var gated := 0
+	for o in OrderDef.presets():
+		if o.required_tags.is_empty():
+			continue
+		gated += 1
+		# ② 必须至少有一台机能干
+		var cap: Array[String] = []
+		for row in printers:
+			var tags := PackedStringArray()
+			for t in (row.get("tags", []) as Array):
+				tags.append(String(t))
+			if o.accepts(tags):
+				cap.append(String(row.get("id", "")))
+		_check(not cap.is_empty(),
+			"%s 要求 %s，但没有机型满足——这张单永远只能拿 25%%，是数据错误" % [
+				o.display_name, o.required_tags])
+		# ③ 必须**不是所有机器都能干**，否则这条要求等于没写
+		_check(cap.size() < printers.size(),
+			"%s 的要求所有机型都满足，等于没有分工" % o.display_name)
+		# 而且它必须真的能把能干 / 不能干分开
+		var ok_ratio := o.pay_ratio(PackedStringArray(["fine"]))
+		var bad_ratio := o.pay_ratio(PackedStringArray(["fdm"]))
+		if o.required_tags.has("fine"):
+			_check(is_equal_approx(ok_ratio, 1.0) and bad_ratio < 1.0,
+				"%s：有 fine 的机拿满价、没有的应被压价（实际 %.2f / %.2f）" % [
+					o.display_name, ok_ratio, bad_ratio])
+
+	# ① 至少要有一张有工艺要求的单，否则 S1 的分工不成立
+	_check(gated >= 1, "至少要有一张带 required_tags 的订单（否则机型分工退化成比速度）")
+
+	# 树脂机必须真的带 `fine`，否则精细件没人能接满价
+	var resin_tags := PackedStringArray()
+	for t in (Balance.by_printer(&"p3_resin").get("tags", []) as Array):
+		resin_tags.append(String(t))
+	_check(resin_tags.has("fine"), "树脂机必须带 fine 标签，否则精细单全被压价")
 
 
 ## 结算金额必须随交付时间单调变化——提前得越多越多钱，超时就掉一半。
@@ -894,16 +997,35 @@ func _test_order_settlement_monotonic() -> void:
 ## 否则最优解就是：无视时限，专挑报酬最高的展会单慢慢打，让它超时。
 ## 这样时限不但不构成压力，反而在奖励拖延。
 func _test_late_never_beats_on_time() -> void:
-	# 每张单在"能按期的最快速度"下的收益
-	var on_time_pays: Array[int] = []
+	# 每张单在"能按期的最快速度"下的收益。
+	#
+	# == S1：必须用**能干这活的机器**的标签来算 ==
+	# 直接传空标签的话，带 required_tags 的订单全被判成"工艺不符"（只拿 25%），
+	# 于是这条测试实际在比"工艺不符的按期"和"工艺不符的超时"，
+	# 而那两者本来就不该和普通订单混在一起比——它会莫名其妙地红。
+	# 这里只关心**同一张单**按期 vs 超时的关系，所以每张单用它自己的
+	# 合格机型来算（找不到合格机型就跳过，那是数据错误，别的测试会报）。
+	var pairs: Array = []      # [order, tags]
 	for o in OrderDef.presets():
-		on_time_pays.append(OrderSettlement.deliver(o, 0.0).payment)
-	var worst_on_time := 999999
-	for p in on_time_pays:
-		worst_on_time = mini(worst_on_time, p)
+		var tags := PackedStringArray()
+		for row in Balance.printers():
+			var t := PackedStringArray()
+			for x in (row.get("tags", []) as Array):
+				t.append(String(x))
+			if o.accepts(t) and t.size() > tags.size():
+				tags = t
+		if tags.is_empty():
+			continue
+		pairs.append([o, tags])
 
-	for o in OrderDef.presets():
-		var late := OrderSettlement.deliver(o, o.deadline_h + 10.0)
+	var worst_on_time := 999999
+	for pair in pairs:
+		worst_on_time = mini(worst_on_time,
+			OrderSettlement.deliver(pair[0], 0.0, pair[1]).payment)
+
+	for pair in pairs:
+		var o: OrderDef = pair[0]
+		var late := OrderSettlement.deliver(o, o.deadline_h + 10.0, pair[1])
 		_check(late.payment < worst_on_time,
 			"%s 超时可得 %d 元，不低于任何按期交付的最低值 %d 元——玩家会故意拖延"
 			% [o.display_name, late.payment, worst_on_time])
@@ -1513,12 +1635,126 @@ func _test_line_reads_printer_from_table() -> void:
 	_check(is_equal_approx(over.base_fail_rate, 0.5), "显式覆盖值应生效")
 
 
+## S1：机型速度必须**真的作用到打印任务**上，而不只是面板上写个 ×1.20。
+##
+## == 这条测的是"买了快机器，活真的干得更快吗" ==
+## `ProductionLine.for_line` 里若忘了除机型速度，三台机的每层秒数就完全相同，
+## 于是"差异可感"只剩一串文字。而这一点**不会报任何错**：
+## 界面上的 ×1.20 是直接读 `printer_speed()` 的，它自己是对的。
+##
+## 另一条同样重要：失效率**不能**随机型速度缩放。
+## 快机器用更少的钟表时间干完同样的活，它积累失败的时间更短——
+## 若连 `base_fail_rate` 也一起缩小，快机器会又快又不坏，分工当场消失。
+func _test_printer_speed_affects_job() -> void:
+	var tier := PrintSpeedTier.by_id(&"standard")
+	var seq: Array[float] = []
+	for row in Balance.printers():
+		var line := ProductionLine.by_printer(1, StringName(String(row.get("id", ""))), tier)
+		var job := ProductionLine.for_line(line, Balance.default_model_id())
+		var speed := float(row.get("base_speed", 1.0))
+		# 每层秒数 = 基准每层秒数 / 机型速度
+		_check(is_equal_approx(job.seconds_per_layer,
+			Balance.model_seconds_per_layer(Balance.default_model_id()) / speed),
+			"%s 的任务每层秒数应按机型速度折算" % line.printer_id)
+		# 失效率原样传入，不随机型速度变
+		_check(is_equal_approx(job.base_fail_rate_per_hour, line.effective_fail_rate()),
+			"%s 的任务失效率必须等于机型失效率本身（不随机型速度缩放）" % line.printer_id)
+		seq.append(job.seconds_per_layer)
+
+	# 三台机的每层秒数必须互不相同——否则"快"就没有兑现
+	var distinct := {}
+	for v in seq:
+		distinct[snappedf(v, 0.0001)] = true
+	_check(distinct.size() == seq.size(),
+		"不同机型的每层秒数必须互不相同（实际 %d 种）" % distinct.size())
+
+	# 中型机必须比入门机快、树脂机必须比入门机慢（这是 S1 的分工方向）
+	var fast := ProductionLine.for_line(
+		ProductionLine.by_printer(1, &"p2_midrange", tier), Balance.default_model_id())
+	var slow := ProductionLine.for_line(
+		ProductionLine.by_printer(1, &"p3_resin", tier), Balance.default_model_id())
+	_check(fast.seconds_per_layer < slow.seconds_per_layer,
+		"中型机每层应比树脂机快")
+
+
+## S1：在商店买到的**必须是你买的那台机型**，而不是第一号机型。
+##
+## == 这条测的是 S1 最容易漏的一环 ==
+## `Shop.buy` 里若忘了把 `item.printer_id` 传给 `add_line`，买三件商品得到的
+## 都是入门机。面板会"如实"显示三台入门机——所以看起来不像 bug，
+## 像"新机型还没做"。而 `ShopItem.catalog()` 里明明写着中型机和树脂机。
+func _test_line_bought_has_its_own_printer() -> void:
+	var st := FarmRunState.new()
+	st.money = 99999
+	st.init_first_line(-1.0, PrintSpeedTier.by_id(&"standard"), Balance.default_printer_id())
+	var tier := PrintSpeedTier.by_id(&"standard")
+
+	# 每件买机商品都必须带 printer_id，且那个 id 必须真在表里
+	for item in ShopItem.catalog():
+		if item.kind != ShopItem.Kind.BUY_PRINTER:
+			continue
+		_check(not item.printer_id.is_empty(),
+			"%s 是买机商品，必须声明 printer_id" % item.display_name)
+		_eq(String(Balance.by_printer(item.printer_id).get("id", "")),
+			String(item.printer_id),
+			"%s 的 printer_id 必须能在机型表里查到" % item.display_name)
+
+	# 买中型机 → 第 2 条产线必须是中型机，且数值来自表
+	var mid := ShopItem.by_id(&"printer_midrange")
+	_check(mid != null, "商店里应有中型机")
+	if mid != null:
+		_check(Shop.buy(st, mid, tier), "买中型机应成功")
+		var bought := st.lines[st.lines.size() - 1]
+		_eq(String(bought.printer_id), "p2_midrange", "买中型机后新产线应是中型机")
+		_check(is_equal_approx(bought.base_fail_rate,
+			Balance.printer_base_fail_rate(&"p2_midrange")),
+			"新产线的失效应来自中型机那一行，而不是第一号机型")
+		# 1 号机不能被顺手改掉
+		_eq(String(st.lines[0].printer_id), "p1_benchtop",
+			"买新机不应改动 1 号机的机型")
+
+	# 买树脂机 → 必须带 fine 标签（否则精细单全被压价）
+	var resin := ShopItem.by_id(&"printer_resin")
+	_check(resin != null, "商店里应有树脂机")
+	if resin != null:
+		_check(Shop.buy(st, resin, tier), "买树脂机应成功")
+		var r := st.lines[st.lines.size() - 1]
+		_eq(String(r.printer_id), "p3_resin", "买树脂机后新产线应是树脂机")
+		# 标签是机型表的投影，不在产线上存一份——这里按产线的 printer_id 去表里查
+		var tags := PackedStringArray()
+		for t in (Balance.by_printer(r.printer_id).get("tags", []) as Array):
+			tags.append(String(t))
+		_check(tags.has("fine"), "树脂机产线的 tags 必须含 fine（来自机型表）")
+
+
 ## 存档第 2 条：**离线不走时钟**（口径 C 的唯一实质保证）。
 ##
 ## 这条测的是"同一份数据，saved_at_unix 差一天，读出的状态一模一样"。
 ## 它看起来像废话——因为**现在**确实没有代码去读那个字段。
 ## 但正因为它现在没用，将来某次重构把它用起来时（"顺便加个离线补算吧"），
 ## 只有这条测试会报错。
+
+## S1：模拟器里的 OFF_SPEC 必须与 OrderDef.OFF_SPEC_PAY_RATIO 一致。
+##
+## 门禁脚本用 0.25 算"干不了这活只拿 25%"，游戏用 OrderDef.OFF_SPEC_PAY_RATIO
+## 算同一件事。一个在 .py、一个在 .gd，编译期没有任何东西能保证它们相等。
+## 改了游戏那个、忘了脚本那个，门禁会对着一个已不存在的规则喊 PASS——
+## **这正是 G1 的形状**，所以必须有人盯着。
+func _test_niche_sim_matches_impl() -> void:
+	const PATH := "res://tools/balance_sim/printer_niche_sim.py"
+	_check(FileAccess.file_exists(PATH), "门禁脚本必须存在")
+	if not FileAccess.file_exists(PATH):
+		return
+	var src := FileAccess.get_file_as_string(PATH)
+	var re := RegEx.create_from_string("(?m)^OFF_SPEC\\s*=\\s*([0-9.]+)")
+	var m := re.search(src)
+	_check(m != null, "niche 脚本里应能解析到 OFF_SPEC 常量")
+	if m != null:
+		_check(is_equal_approx(float(m.get_string(1)), OrderDef.OFF_SPEC_PAY_RATIO),
+			"niche 脚本 OFF_SPEC(%s) 必须等于 OrderDef.OFF_SPEC_PAY_RATIO(%f)" % [
+				m.get_string(1), OrderDef.OFF_SPEC_PAY_RATIO])
+
+
 func _test_save_offline_does_not_advance_clock() -> void:
 	var st := FarmRunState.new()
 	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))

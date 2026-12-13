@@ -152,6 +152,10 @@ func line_snapshots() -> Array[Dictionary]:
 		out.append({
 			"index": line.index,
 			"exists": true,
+			# S1：带型号名与速度倍率，面板据此显示"这台是什么机器、快多少"。
+			# 型号名从机型表取（唯一真源），不在 UI 里另存一份。
+			"printer_name": String(Balance.by_printer(line.printer_id).get("display_name", "")),
+			"printer_speed": line.printer_speed(),
 			"model_left": line.model_hours_left(),
 			"order_name": line.order.display_name if line.order != null else "",
 			"order_left": line.order_hours_left(),

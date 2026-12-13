@@ -1636,6 +1636,53 @@ func _verify_balance_parity() -> void:
 			print("[parity] ✗ PrinterDef(id=%s).base_fail_rate=%.4f 与表内 %.4f 不一致"
 					% [pid, pd.base_fail_rate, rate])
 
+		# ②d S1：base_speed 与 tags 也必须是投影（读表，不是自带副本）。
+		#
+		# == 为什么必须单独查这两项 ==
+		# S1 之前它们住在 .tres 里。搬进 JSON 之后若只改了 `.tres` 或只改了
+		# 投影代码，会出现两边各有一套：界面显示 ×1.20，实际任务却按 ×1.0 打。
+		# 而"速度"和"标签"恰恰是 S1 分工的全部依据，飘了 S1 就白做了。
+		var sp_table := float(row.get("base_speed", -1.0))
+		var probe := ProductionLine.by_printer(1, StringName(pid),
+				PrintSpeedTier.by_id(&"standard"))
+		if sp_table <= 0.0:
+			bad += 1
+			print("[parity] ✗ 机型 id=%s 的 base_speed = %.3f（应为正数）" % [pid, sp_table])
+		elif not is_equal_approx(pd.base_speed, sp_table):
+			bad += 1
+			print("[parity] ✗ PrinterDef(id=%s).base_speed=%.3f，表内 %.3f（不是投影？）"
+					% [pid, pd.base_speed, sp_table])
+		elif not is_equal_approx(probe.printer_speed(), sp_table):
+			# 产线也要读出同一个速度（for_line 用它缩放每层秒数）
+			bad += 1
+			print("[parity] ✗ 产线(printer_id=%s).printer_speed=%.3f，表内 %.3f"
+					% [pid, probe.printer_speed(), sp_table])
+		else:
+			print("[parity] ✓ 机型 %-14s base_speed=%.2f（投影一致）" % [pid, sp_table])
+
+		var want_tags: Array = row.get("tags", [])
+		var got_tags := pd.tags
+		if got_tags.size() != want_tags.size():
+			bad += 1
+			print("[parity] ✗ PrinterDef(id=%s).tags=%s，表内 %s（不是投影？）"
+					% [pid, got_tags, want_tags])
+		else:
+			for i in want_tags.size():
+				if String(got_tags[i]) != String(want_tags[i]):
+					bad += 1
+					print("[parity] ✗ PrinterDef(id=%s).tags 第 %d 项与表内不一致" % [pid, i])
+					break
+			# 产线的 tags() 必须与机型一致——结算按它判"干不干得了这活"
+			var want_s := ""
+			for t in want_tags:
+				want_s += String(t) + ","
+			var got_s := ""
+			for t in probe.tags():
+				got_s += String(t) + ","
+			if want_s != got_s:
+				bad += 1
+				print("[parity] ✗ 产线(printer_id=%s) 的 tags=%s，机型表 %s" % [pid, got_s, want_s])
+
 	# ②c balance_p1.json **不该再有** printer / model（S0 分家后的防回流）。
 	if bal.has("printer") or bal.has("model"):
 		bad += 1

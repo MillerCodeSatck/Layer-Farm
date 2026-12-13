@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="PrinterDef" format=3 uid="uid://b1lf0printerp3"]
+
+[ext_resource type="Script" path="res://src/core/printer_def.gd" id="1_printer"]
+
+; == 数值字段的真源是 data/printers.json（S1）==
+; 本文件只持有演出 / 经营字段。
+;
+; S1 定位：**慢而稳，且能干精细活**。
+; base_speed 0.85 / base_fail_rate 0.0359（入门机的 60%）/ tags 含 `fine`。
+;
+; ⚠ `fine` 标签在 JSON 里，不在本文件。它决定树脂机能不能接 `fine_detail` 单；
+; 删掉它不会报任何错，只会让玩家发现"树脂机接精细单也只拿 25%"。
+[resource]
+script = ExtResource("1_printer")
+id = &"p3_resin"
+display_name = "树脂机 · 精细"
+nozzle_cost = 90
+nozzle_life_h = 400.0
+slot_count = 1
+price = 1800

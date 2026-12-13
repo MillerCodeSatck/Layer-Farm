@@ -1,0 +1,18 @@
+[gd_resource type="Resource" script_class="PrinterDef" format=3 uid="uid://b1lf0printerp2"]
+
+[ext_resource type="Script" path="res://src/core/printer_def.gd" id="1_printer"]
+
+; == 数值字段的真源是 data/printers.json（S1）==
+; 本文件只持有演出 / 经营字段。
+;
+; S1 定位：**快而脆**。base_speed 1.20 / base_fail_rate 0.12（入门机 2 倍）。
+; 它抢的是量大、时限紧的单（企业批量件、展会样件），不是精细件——
+; 它没有 `fine` 标签。
+[resource]
+script = ExtResource("1_printer")
+id = &"p2_midrange"
+display_name = "中型机 · 主力"
+nozzle_cost = 60
+nozzle_life_h = 260.0
+slot_count = 4
+price = 2400

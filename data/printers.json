@@ -1,12 +1,31 @@
 {
-  "_doc": "机型表（S0 / G8）。表内每一行是**某个机型数值的唯一出处**：id 在这里出现一次，balance_p1.json 里不再有 printer 单对象。表化不等于可以抄多份——同一个 id 只许有一行，由 --verify-balance-parity 断言唯一且可读。",
-  "_doc_fields": "base_fail_rate 是『模拟器也要读』的核心字段（83.5% 判据的输入），所以必须留在 JSON。base_speed / slot_count / price / nozzle_cost / nozzle_life_h / tags 只在游戏里用，它们仍住在 data/prototype/printer_*.tres；--verify-balance-parity 会断言两处不冲突。",
+  "_doc": "机型表（S0 / G8；S1 起三种机型）。表内每一行是**某个机型数值的唯一出处**：id 在这里出现一次，balance_p1.json 里不再有 printer 单对象。表化不等于可以抄多份——同一个 id 只许有一行，由 --verify-balance-parity 断言唯一且可读。",
+  "_doc_fields": "本表持有**所有会影响判据或收益的数值**：base_speed（影响整单时长与产出）、base_fail_rate（83.5% 判据的输入）、tags（订单工艺匹配，影响报酬）。data/prototype/printer_*.tres 只留真正的演出/经营字段（nozzle_cost / nozzle_life_h / slot_count / price），它们既不影响 GDD §10.1 判据，也不影响 S1 的机型分工。",
   "_doc_why_table": "S1 要 3 种机型，而 G8 指出旧形状是「全局单值 + 属性投影到全局」。表化之后 PrinterDef.base_fail_rate 改成『按自己的 id 投影』，单一真源不变，只是从一个数字变成一张表。",
+  "_doc_niche": "S1 的分工靠两条：① 每台机的 base_speed / base_fail_rate 不同（快 vs 稳）；② 订单的 required_tags 只有特定机型满足（能不能干）。两者缺一不可——只靠失效率的差别，已实测无法让三家都拿到冠军（见 docs/ROADMAP.md S1 核查结论）。",
+  "_doc_resin_rate": "两行都是**按 83.5% 判据反解**出来的，不是随手取的数：f = -ln(0.835) / 整单时长，而整单时长 = 3.0h / base_speed。所以中型机 = -ln(0.835)/2.50 = 0.0721，树脂机 = -ln(0.835)/3.529 = 0.0511。**改 base_speed 就必须重算 base_fail_rate**，否则该机的标准档完成率会悄悄偏离 83.5%。跑 python -X utf8 tools/balance_sim/p1_tier_sim.py 会逐台检查。",
+  "_doc_base_speed": "为什么 base_speed 从 .tres 搬到 JSON：p1_tier_sim.py 要用它算「这台机打一件要多久」，而 Python 读不到 .tres。留在 .tres 就意味着两边各有一份速度——正是 G1 修掉的那个病。",
   "printers": [
     {
       "id": "p1_benchtop",
       "display_name": "入门机 · 一号",
-      "base_fail_rate": 0.06
+      "base_speed": 1.0,
+      "base_fail_rate": 0.06,
+      "tags": ["fdm", "bronze"]
+    },
+    {
+      "id": "p2_midrange",
+      "display_name": "中型机 · 主力",
+      "base_speed": 1.2,
+      "base_fail_rate": 0.0721,
+      "tags": ["fdm", "bulk"]
+    },
+    {
+      "id": "p3_resin",
+      "display_name": "树脂机 · 精细",
+      "base_speed": 0.85,
+      "base_fail_rate": 0.0511,
+      "tags": ["resin", "fine"]
     }
   ]
 }

@@ -2,13 +2,15 @@
 
 [ext_resource type="Script" path="res://src/core/printer_def.gd" id="1_printer"]
 
+; == 数值字段的真源是 data/printers.json（S0 / G8；S1 起含 base_speed 与 tags）==
+; 本文件只持有**演出 / 经营字段**：喷嘴成本与寿命、槽位、价格。
+; base_speed / base_fail_rate / tags 是属性投影，写在这里不会生效——
+; `--verify-balance-parity` 会断言本文件不含这三个键，把"写了没人读"变成门禁能抓的东西。
 [resource]
 script = ExtResource("1_printer")
 id = &"p1_benchtop"
 display_name = "入门机 · 一号"
-base_speed = 1.0
 nozzle_cost = 40
 nozzle_life_h = 320.0
 slot_count = 2
 price = 1200
-tags = PackedStringArray("fdm", "benchtop")

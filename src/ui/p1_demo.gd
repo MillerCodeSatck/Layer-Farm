@@ -323,6 +323,17 @@ func _order_hours() -> float:
 
 ## 按**当前档位**算，打完这件模型还剩多少游戏小时。
 ##
+## 取商店第 n 件商品。越界返回 null（`_try_buy` 已经容忍 null）。
+##
+## == 为什么不直接 `catalog()[n]` ==
+## 商店清单会随切片增长（S1 从 3 件变 5 件），写死下标会在某次改动后越界。
+## 越界时 Godot 直接报错崩掉——一个按键崩游戏，比"按了没反应"糟得多。
+func _shop_item_at(n: int) -> ShopItem:
+	var cat := ShopItem.catalog()
+	return cat[n] if n >= 0 and n < cat.size() else null
+
+
+## 当前档位下打完这件还要多久——按档位与机型速度算。
 ## 注意与 `_order_elapsed_h` 区分：那个是订单已经花掉的时间（含维修等待），
 ## 这个是"从现在起还要打多久"。两者之差才是真正的余量。
 func _model_hours_left() -> float:
@@ -331,7 +342,8 @@ func _model_hours_left() -> float:
 	var remain_layers := float(_job.total_layers) - _job.layer_progress
 	if remain_layers <= 0.0:
 		return 0.0
-	# 层耗时按档位折算：过载档每层更快
+	# 层耗时按档位与**机型速度**折算（`job.seconds_per_layer` 已在
+	# ProductionLine.for_line 里除过机型速度，这里只需再乘档位）。
 	var sec_per_layer := float(_job.seconds_per_layer) / maxf(_tier.speed_multiplier, 0.01)
 	return remain_layers * sec_per_layer / 3600.0
 
@@ -353,7 +365,7 @@ func _settle_order() -> void:
 	if _order == null:
 		return
 	var line := _state.lines[0]
-	var r := OrderSettlement.deliver(_order, _order_elapsed_h)
+	var r := OrderSettlement.deliver(_order, _order_elapsed_h, line.tags())
 	var paid := _state.apply_settlement(r)
 	# ⚠ G2 起**交付不再扣料**：那一卷在开工时就领掉了（Shop.start_job）。
 	# 曾经这里有一行 `Shop.consume_filament(_state)`，那是"只玩一台机耗材永远不减"
@@ -451,8 +463,6 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 	# 否则 S5 的 10 个模型在实机里全都会按第一号模型的层数去打。
 	if line.model_id.is_empty():
 		line.model_id = Balance.default_model_id()
-	var layers := Balance.model_layers(line.model_id)
-	var sec_per_layer := Balance.model_seconds_per_layer(line.model_id)
 
 	if line.order == null:
 		var all := OrderDef.presets()
@@ -460,11 +470,16 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 	if keep_ratio <= 0.0:
 		line.elapsed_h = 0.0
 
-	var job := PrintJob.new(layers, sec_per_layer, line.effective_fail_rate(_debug_fail_mult))
+	# S1：任务由**产线**构造，机型速度在这里生效（`ProductionLine.for_line`）。
+	# 以前这里是 `PrintJob.new(层数, 每层秒数, 失效率)` 三个裸数值，
+	# 所有机型共用同一份每层秒数——于是"买了快机器"在画面上只是名号变了。
+	# 现在每层秒数按机型 base_speed 缩放，而失效率原样传入：
+	# 快机器的代价是"同样的活在更少的钟表时间里积累失败"。
+	var job := ProductionLine.for_line(line, line.model_id)
 	job.set_rng(_rng)
 	job.start()
 	if keep_ratio > 0.0:
-		job.layer_progress = clampf(keep_ratio, 0.0, 0.99) * float(layers)
+		job.layer_progress = clampf(keep_ratio, 0.0, 0.99) * float(job.total_layers)
 	line.job = job
 
 
@@ -472,7 +487,7 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 func _settle_line(line: ProductionLine) -> void:
 	if line.order == null:
 		return
-	var r := OrderSettlement.deliver(line.order, line.elapsed_h)
+	var r := OrderSettlement.deliver(line.order, line.elapsed_h, line.tags())
 	var paid := _state.apply_settlement(r)
 	# 同上：交付不扣料，料在 _start_job_on 领过了。
 	print("[order] L%d %s 用时 %.2fh / 时限 %.1fh -> %+d 元，余额 %d，耗材 %d"
@@ -758,6 +773,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		_try_buy(ShopItem.catalog()[1])
 	elif event.is_action_pressed(&"p1_buy_3"):
 		_try_buy(ShopItem.catalog()[2])
+	elif event.is_action_pressed(&"p1_buy_4"):
+		_try_buy(_shop_item_at(3))
+	elif event.is_action_pressed(&"p1_buy_5"):
+		_try_buy(_shop_item_at(4))
 	elif event.is_action_pressed(&"ui_cancel"):
 		# 退出前存档。这是"退出重进状态一致"（GDD §8）这条验收句的
 		# 最后一道兑现：即使玩家什么都没做，按下 Esc 也要把当前进度落盘。
@@ -843,18 +862,23 @@ func _selected_line_fail_mult() -> float:
 	return line.fail_rate_multiplier if line != null else 1.0
 
 
-## 机器名前缀，如 "打印机2   "。没有产线时返回空串。
+## 机器名前缀，如 "打印机2（中型机 · 主力）   "。没有产线时返回空串。
 ##
 ## Detail 与 Status 两处都用它，避免一个写"打印机2"、另一个写"2号"——
 ## 同一个玩家概念应该是同一个词。
 func _line_prefix(line: ProductionLine) -> String:
 	if line == null:
 		return ""
-	# G3：1 号机带上机型名（来自 printer_p1.tres 的 display_name）。
-	# 这样"机型数据被读进来了"在界面上**看得见**，也顺带回答了玩家
-	# "我这台是什么机器"。后台机也买同一型号，按型号区分没有意义，只标 1 号。
-	if line.index == 1 and _printer != null and not _printer.display_name.is_empty():
-		return "打印机1（%s）   " % _printer.display_name
+	# == S1：每台机都要标型号，不再只标 1 号 ==
+	# P6 时期只有 1 号机有型号名，后台机全是"买同一型号"，所以只标 1 号还说得过去。
+	# S1 起商店里能买到**三种不同机型**，不标型号的话玩家根本分不清
+	# 第 2 台是中型的还是树脂的——而它们的打法完全不一样。
+	#
+	# 型号名从机型表取（`Balance.by_printer`），不读 `_printer`：
+	# `_printer` 只装了开局那一台，拿它给别的机器起名会把三台都叫成入门机。
+	var pname := String(Balance.by_printer(line.printer_id).get("display_name", ""))
+	if not pname.is_empty():
+		return "打印机%d（%s）   " % [line.index, pname]
 	return "打印机%d   " % line.index
 
 

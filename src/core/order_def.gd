@@ -17,6 +17,7 @@ enum ClientType {
 	TRADE,      ## 散客：要求宽松，报酬一般
 	ENTERPRISE, ## 企业：卡线交付，报酬稳定
 	EXPO,       ## 展会：时限紧，报酬高，违约罚得狠
+	CRAFTSMAN,  ## 精细活（S1）：要求特定工艺，能干的机器才有满价
 }
 
 @export var id: StringName = &""
@@ -33,6 +34,43 @@ enum ClientType {
 @export var early_bonus_per_hour: float = 0.15
 ## 数量（同一订单要打几件）。原型期固定 1，字段留着与正式数据同构。
 @export var qty: int = 1
+## 这件活要求打印机能胜任哪些工艺（空 = 不限）。
+##
+## == 为什么需要它（S1 / 方案 A）==
+## 在加这个字段之前，三类订单只比"多久能交"，而收益又只由交付耗时决定，
+## 于是**速度是唯一的货币**：谁快谁赢，谁稳谁输。
+## `tools/balance_sim/printer_niche_sim.py` 把这件事算死了——
+## 中型机吃掉全部 9 个「档位 × 订单」组合，网格搜索 108 组参数里
+## 最好的可行解只领先 1.078×，而 S1 的门禁要求 ≥1.15×。
+##
+## 病根不是数值没调好，是**收益模型里只有一个变量**。
+## `required_tags` 引入第二个变量：**能不能干**。
+## 不能干 = 报酬 × 0.25（客户压价，"这不是我要的东西"），
+## 于是哪怕那台机快一倍，也不如一台能干这活的慢机器。
+## 这条是"分工"能成立的前提，也是 S5 需求表的地基。
+@export var required_tags: PackedStringArray = PackedStringArray()
+## 干不了这件活时，报酬还剩多少。
+##
+## 0.25 的取法：必须**低于**任何"能干但慢"的情形，否则玩家会拿快机器硬吃。
+## 具体对照见 `printer_niche_sim.py --verify` 的输出。
+const OFF_SPEC_PAY_RATIO := 0.25
+
+
+## 这台机能不能干这件活。
+##
+## `printer_tags` 用 PackedStringArray 而不是读机型：
+## 这里只需要一组字符串，让订单不必认识 PrinterDef。
+## 空 required_tags = 任何机器都能干（三类现有订单在 S1 之前就是这种）。
+func accepts(printer_tags: PackedStringArray) -> bool:
+	for need in required_tags:
+		if not printer_tags.has(need):
+			return false
+	return true
+
+
+## 报酬系数：能干 = 1.0，干不了 = OFF_SPEC_PAY_RATIO。
+func pay_ratio(printer_tags: PackedStringArray) -> float:
+	return 1.0 if accepts(printer_tags) else OFF_SPEC_PAY_RATIO
 
 
 static func client_type_name(t: ClientType) -> String:
@@ -40,6 +78,7 @@ static func client_type_name(t: ClientType) -> String:
 		ClientType.TRADE: return "散客"
 		ClientType.ENTERPRISE: return "企业"
 		ClientType.EXPO: return "展会"
+		ClientType.CRAFTSMAN: return "精细活"
 	return "?"
 
 
@@ -82,6 +121,45 @@ static func presets() -> Array[OrderDef]:
 	expo.penalty = 260
 	expo.early_bonus_per_hour = 0.20
 	out.append(expo)
+
+	# == S1：第四单"精细件"，让"机型分工"第一次成立 ==
+	#
+	# 前三单都不限工艺，于是只有"谁快"有意义。这一单要求 `bronze` 工艺——
+	# 只有入门机（tags 含 bronze）能干满价，另外两台接了只拿 25%。
+	#
+	# ⚠ 为什么不是"精细件只有树脂机能干"：
+	# 实测过那条路（`printer_niche_sim.py --verify`）。若要求的是树脂机独有能力，
+	# 那么剩下三张无要求的单会被**中型机全吃**——因为按 83.5% 判据反解后，
+	# 中型机又快又不脆，对入门机是严格上位（扫过 speed 1.00—1.30，全是 9:0）。
+	# 结果是"入门机一次都赢不了"：它从数据上就不该存在。
+	#
+	# 所以入门机必须有**自己独有**的活。它的定位本来就是"便宜、能干的粗活用它"，
+	# 于是给它 `bronze`：老款黄铜摆件，公差松、客户不挑，但只有入门机在产。
+	var bronze := OrderDef.new()
+	bronze.id = &"bronze_ornament"
+	bronze.display_name = "黄铜小摆件"
+	bronze.client_type = ClientType.CRAFTSMAN
+	bronze.deadline_h = 5.0
+	bronze.reward_base = 420
+	bronze.penalty = 180
+	bronze.early_bonus_per_hour = 0.12
+	bronze.required_tags = PackedStringArray(["bronze"])
+	out.append(bronze)
+
+	# == S1：第五单"精细件"——树脂机的主场 ==
+	# 要求 `fine`，只有树脂机能干满价。时限给得很松（6.5h），
+	# 因为它本来就慢（0.85×，标准档整单 3.53h）；限时太紧就变成"只有过载档能接"，
+	# 那测的就不是机型分工而是档位了。
+	var resin := OrderDef.new()
+	resin.id = &"fine_detail"
+	resin.display_name = "精细树脂件"
+	resin.client_type = ClientType.CRAFTSMAN
+	resin.deadline_h = 6.5
+	resin.reward_base = 620
+	resin.penalty = 240
+	resin.early_bonus_per_hour = 0.10
+	resin.required_tags = PackedStringArray(["fine"])
+	out.append(resin)
 
 	return out
 

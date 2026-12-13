@@ -21,6 +21,16 @@ var id: StringName = &""
 var display_name: String = ""
 var kind: Kind = Kind.BUY_PRINTER
 var price: int = 0
+## 买机器时这条商品对应**哪种机型**（S1）。
+## 空 = 沿用第一号机型 / 与机型无关的商品。
+##
+## == 为什么不复用 `price` 或 `id` 去推 ==
+## 商品 id 是商品 id（`printer_second`），机型 id 是机型 id（`p2_midrange`）。
+## 让 `Shop.buy` 从商品 id 里"猜"机型，等于把一张映射表藏进字符串前缀——
+## 改个商品名就静默买错机器。显式一个字段，读的人一眼看得出。
+##
+## 真源在 `data/printers.json`：这里只存 id，价格/速度/失效率都从表里取。
+var printer_id: StringName = &""
 ## 这件商品是否改变玩法（而非仅数值）。所有在售商品都必须为 true。
 var changes_play: bool = true
 ## 一句话说明它改变了什么决策
@@ -46,12 +56,39 @@ static func catalog() -> Array[ShopItem]:
 
 	var p2 := ShopItem.new()
 	p2.id = &"printer_second"
-	p2.display_name = "二手入门机 · 二号"
+	p2.display_name = "入门机 · 二号"
 	p2.kind = Kind.BUY_PRINTER
 	p2.price = 900
+	p2.printer_id = &"p1_benchtop"
 	p2.decision_change = "从「一单一次决策」变成「两条产线抢同一段时间」"
 	p2.effect_text = "多一条产线，两台机各自选档位、各自可能炒面"
 	out.append(p2)
+
+	# == S1：另外两种机型 ==
+	#
+	# 价格不是"越大越贵"的线性排序，而是**回本单数**：
+	#   中型机 ¥2400，快 20%、槽位 4，但失效率翻倍 → 适合冲量，炒面会更频繁
+	#   树脂机 ¥1800，慢 15%、槽位 1，但能干精细件 → 精细单只有它能拿满价
+	# 两者都不是"入门机的升级"，玩家得看着手头的单子挑。
+	var mid := ShopItem.new()
+	mid.id = &"printer_midrange"
+	mid.display_name = "中型机 · 主力"
+	mid.kind = Kind.BUY_PRINTER
+	mid.price = 2400
+	mid.printer_id = &"p2_midrange"
+	mid.decision_change = "机器快 20% 但失效率翻倍：赶时限的单交给它，慢工出细活的不行"
+	mid.effect_text = "多一条产线，速度 ×1.20、失效率 ×2.00；精细件只能拿 25% 报酬"
+	out.append(mid)
+
+	var resin := ShopItem.new()
+	resin.id = &"printer_resin"
+	resin.display_name = "树脂机 · 精细"
+	resin.kind = Kind.BUY_PRINTER
+	resin.price = 1800
+	resin.printer_id = &"p3_resin"
+	resin.decision_change = "慢但稳、且**只有它能接精细件**：精细单的活要不要专门养一台机"
+	resin.effect_text = "多一条产线，速度 ×0.85、失效率 ×0.60，可接精细件"
+	out.append(resin)
 
 	var nozzle := ShopItem.new()
 	nozzle.id = &"nozzle_hardened"

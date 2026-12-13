@@ -75,7 +75,34 @@ func _init(p_index: int, p_base_fail: float, p_tier: PrintSpeedTier, p_printer_i
 	tier = p_tier
 
 
-## 按机型 id 造一条产线（S0 起的正规入口）。
+## 用本机型的速度造一个任务（S1）。这是**任务构造从产线出发的唯一正路**。
+##
+## == 为什么速度必须在这里乘，而不是在外面改 seconds_per_layer ==
+## `advance()` 里已经乘过档位（`real_seconds = delta * tier.speed_multiplier`），
+## 失败判定也按该档位的单层时长算。若在外面把 `seconds_per_layer` 除以机型速度，
+## 层数推进变快了，但 `layer_hours` 也随之变短——**失效率被连带缩小**，
+## 快机器反而更不易炒面。那是把"快"和"稳"绑在了一起，S1 的分工就不成立了。
+##
+## 所以正确做法是：每层时长按机型速度缩放（打印更快），
+## 而 `base_fail_rate_per_hour` **原样传入**（每小时失败概率不随机型速度变）。
+## 快机器的代价因此真实存在：同样的活，它在更少的钟表时间里积累失败。
+##
+## `model_id` 给的是**这条产线上的模型**——S5 起不同产线可能打不同模型。
+static func for_line(line: ProductionLine, model_id: StringName) -> PrintJob:
+	var row := Balance.by_printer(line.printer_id)
+	var speed := maxf(float(row.get("base_speed", 1.0)), 0.01)
+	var job := PrintJob.new(
+			Balance.model_layers(model_id),
+			Balance.model_seconds_per_layer(model_id) / speed,
+			line.effective_fail_rate())
+	return job
+
+
+## 这台机型每层相对标准档的真实耗时倍率（1.0 = 与基准机相同）。
+## 用于 UI 展示"这台机快多少"，与 `for_line` 用同一个来源，不会两处走偏。
+func printer_speed() -> float:
+	return maxf(float(Balance.by_printer(printer_id).get("base_speed", 1.0)), 0.01)
+
 ##
 ## 表里找不到这个 id 时 `Balance.by_printer` 会告警并退回第一行；
 ## `printer_id` 会被改写成表里真实存在的那个，避免存档里落下一个
@@ -84,6 +111,22 @@ static func by_printer(p_index: int, p_printer_id: StringName, p_tier: PrintSpee
 	var row := Balance.by_printer(p_printer_id)
 	var line := ProductionLine.new(p_index, -1.0, p_tier, StringName(String(row.get("id", ""))))
 	return line
+
+
+## 这台机型的工艺标签（S1）。**是投影，不在这里存一份**。
+##
+## == 结算为什么需要它 ==
+## `OrderSettlement.deliver` 要判断"接这单的机器干不干得了这活"。
+## 判定依据是机型表里的 `tags`，产线只记 `printer_id`——
+## 把 tags 抄成产线字段，就会出现"表里改了标签、旧产线还是老一套"，
+## 与 `base_fail_rate` 当初那个问题一模一样（G8）。
+func tags() -> PackedStringArray:
+	var raw: Variant = Balance.by_printer(printer_id).get("tags", [])
+	var out := PackedStringArray()
+	if raw is Array:
+		for t in (raw as Array):
+			out.append(String(t))
+	return out
 
 
 ## 实际生效的失效率（/小时）
