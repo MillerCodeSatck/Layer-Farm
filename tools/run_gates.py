@@ -266,6 +266,11 @@ GATES = [
     ("hud",               "gate",   ["--verify-hud"]),
     ("orders",            "gate",   ["--verify-orders"]),
     ("fail-rate",         "gate",   ["--print-fail-rate"]),
+    # ⚠ S4 灰盒 spike（第 1 轮）：`--verify-postproc-bench` **暂时不接入**列表。
+    # 它现在会 FAIL（1 块 1 击的灰盒在难度 4/5 超 GDD §10.1 耗时线 + 超
+    # ROADMAP spike 的 ≤5 击线）。一个"故意红"的门禁留在 CI 里会破坏
+    # "全绿才有意义"的纪律；等第 2 轮交互模型改好、bench 通过后再加回来。
+    # 手动跑：godot --headless --path . -- --verify-postproc-bench
 ]
 
 

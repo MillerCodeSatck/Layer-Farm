@@ -82,6 +82,10 @@ func dispatch(args: PackedStringArray) -> void:
 		_verify_clock.call_deferred()
 	if args.has("--verify-filament-e2e"):
 		_verify_filament_e2e.call_deferred()
+	if args.has("--verify-postproc-bench"):
+		_verify_postproc_bench.call_deferred()
+	if args.has("--postproc-spike"):
+		_run_postproc_spike.call_deferred()
 	# 带 `=N` 的两个：命令行值要解析后当参数传进去，不能只判存在。
 	for a in args:
 		if a.begins_with("--verify-select="):
@@ -503,8 +507,15 @@ func _verify_lines_run() -> void:
 		return
 
 	# 跑 240 帧（约 4 秒现实时间 = 400 游戏秒）
-	for i in 240:
+	#
+	# ⚠ 不能按"帧数"等（踩过）：无头模式没有垂直同步，**帧率随机器负载漂移**
+	# （实测：同一台机 240 帧有时 2 秒、有时 120+ 秒 → 被 run_gates 超时杀掉）。
+	# 改成按**累计现实秒**等：目标仍是「约 4 秒现实时间」，
+	# 帧快时帧数多、帧慢时帧数少，墙钟时间恒定。
+	var waited_sec := 0.0
+	while waited_sec < 4.0:
 		await get_tree().process_frame
+		waited_sec += get_process_delta_time()
 
 	var last: Array = d._state.line_snapshots()
 	var ok := true
@@ -1376,8 +1387,13 @@ func _verify_repair_no_filament() -> void:
 	#
 	# 维修本身有恢复空窗（REPAIR_RECOVERY = 900 游戏秒），这段时间**本来就不该推进**。
 	# 所以不等它过去就断言"层数变了"会得到假失败。
-	for i in 60:
+	#
+	# ⚠ 按**累计现实秒**等（不是固定帧数）：无头模式帧率随机器负载漂移，
+	# 固定 60 帧在慢机上就是 60 × 0.9s = 54 秒（实测本门禁因此跑到 58.8s）。
+	var waited_sec := 0.0
+	while waited_sec < 0.9:
 		await get_tree().process_frame
+		waited_sec += get_process_delta_time()
 	var layer_resumed: int = d._job.current_layer() if d._job != null else -1
 	var recovery_at_resume: float = d._recovery_left
 	# 直接跳过恢复空窗（等价于玩家等着），比按真实时间跑 900 游戏秒快得多
@@ -1389,19 +1405,35 @@ func _verify_repair_no_filament() -> void:
 	# 机器快时 delta 只有 ~15ms → 60 帧才 90 游戏秒；而 S5 的模型
 	# `seconds_per_layer` 可高达 490 秒（22 层 / 3h 等价）→ 一层都走不了 →
 	# 门禁假红（实测：快机 1.9s 跑完 120 帧，层数 10 → 10）。
-	# 改为「跑到层数前进为止」，上限 2000 帧——帧快时自然会多跑，
-	# 帧慢时少跑，判据不再依赖机器速度。
+	#
+	# == 为什么也不能「跑 2000 帧」 ==
+	# 无头模式没垂直同步，**帧可以快到 delta ≈ 0**（实测过 0.5ms 一帧）。
+	# 那么 2000 帧只推进 100 游戏秒；而这次 `p2_gear_bracket` 是 27 秒/层，
+	# 2000 帧（耗时 120 秒墙钟）刚要跨一层 → 被 run_gates 的 120s 超时杀掉
+	# （实测：21/23，repair-no-filament 与 lines-run 双双超时）。
+	# **根因不是机器慢，是"按帧数计"这个口径本身依赖帧率**。
+	# 现在按**累计游戏秒**计：到 `seconds_per_layer × 1.2` 还没跨层才算失败。
+	# 帧数只留一个上限（防死循环），不参与判据。
 	var guard := 0
-	while guard < 2000:
+	var acc_real_sec := 0.0
+	# 跨一层需要 `seconds_per_layer` 游戏秒（档位不改钟速，见 `--verify-clock`）。
+	var need_real_sec := 0.0
+	if d._job != null:
+		# 乘 100 是 REAL_SECONDS_TO_GAME_SECONDS；×1.2 留余量
+		need_real_sec = d._job.seconds_per_layer * 1.2 / 100.0
+	while guard < 500000:
 		guard += 1
 		await get_tree().process_frame
+		acc_real_sec += get_process_delta_time()
 		if d._job == null:
 			break
 		if d._job.current_layer() > layer_resumed:
 			break
+		if acc_real_sec >= need_real_sec:
+			break
 	var layer_now: int = d._job.current_layer() if d._job != null else -1
-	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑了 %d 帧：第 %d -> %d 层"
-		% [recovery_at_resume, guard, layer_resumed, layer_now])
+	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑了 %d 帧 / %.1f 秒（要 %.1f 秒跨一层）：第 %d -> %d 层"
+		% [recovery_at_resume, guard, acc_real_sec, need_real_sec, layer_resumed, layer_now])
 	if layer_now <= layer_resumed:
 		print("[repair] 失败：维修后任务没有继续推进")
 		ok = false
@@ -1835,4 +1867,71 @@ func _verify_balance_parity() -> void:
 
 	print("[parity] 结论 = %s（不一致 %d 处）" % ["OK" if bad == 0 else "FAIL", bad])
 	get_tree().quit(0 if bad == 0 else 1)
+
+
+## --postproc-spike：S4 灰盒 spike 的**可玩**入口（窗口模式，手动点）。
+##
+## 它把 spike 面板挂到一个置顶的 CanvasLayer 上盖住主界面。
+## demo 的 `_process` 仍在跑（不暂停），但这不影响——spike 只读鼠标点击、
+## 自己计时，与玩法状态完全无关（可弃性）。
+func _run_postproc_spike() -> void:
+	if _demo == null:
+		return
+	# ⚠ 锚点陷阱（踩过）：`set_anchors_preset(PRESET_FULL_RECT)` **只改 anchors、
+	# 不改 offsets**，offsets 仍是 0 → size 还是 0×0。而 `Control._gui_input`
+	# 的鼠标命中测试就是按 `size` 算的，结果画面画得出来（`_draw` 用固定坐标）、
+	# 但**点上去没反应**。
+	# 正确做法：先入树，再用 `set_anchors_and_offsets_preset`（anchors + offsets 一起设）；
+	# 入树后设是因为入树前拿不到 viewport 的大小参考。
+	var layer := CanvasLayer.new()
+	layer.name = "PostProcSpikeLayer"
+	layer.layer = 100
+	_demo.add_child(layer)
+	# 放一个半透明黑底，压住主界面
+	var bg := ColorRect.new()
+	bg.color = Color(0, 0, 0, 0.92)
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE   # 黑底不抢点击
+	layer.add_child(bg)
+	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var spike := PostProcSpike.new()
+	spike.name = "PostProcSpike"
+	layer.add_child(spike)
+	spike.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+
+## --verify-postproc-bench：S4 灰盒 spike 的 200 次 bench（ROADMAP 第 0—3 天）。
+##
+## == 两条判据，出处不同 ==
+##   · 单件耗时 **3—8 秒** —— **GDD §10.1** 的「后处理单件耗时」
+##   · 每件点击数 **≤ 5** —— **ROADMAP S4 spike 指标表**（不是 GDD 判据）
+## 这里用参数模型（每块支撑 1 次点击 × 人工反应时间）跑 200 次，看分布。
+##
+## == 它不是什么 ==
+## 不是手感测试，也不验证"质检/分拣"。手感只能人连做 50 次自己判断。
+## 它抓的是"参数定得太离谱"——例如 1 块 1 击的灰盒在难度 5 下要 16 击，
+## 那就超出 spike 指标，得在投入 15 天之前改灰盒设计（或砍）。
+##
+## ⚠ 这个结论**对 `ms_per_click` 敏感**（默认 700ms 是自己拍的，不是实测）。
+## 真人试玩量出来的值用 `--bench-ms-per-click=N` 覆盖。
+func _verify_postproc_bench() -> void:
+	var ms := PostProc.MS_PER_CLICK
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--bench-ms-per-click="):
+			ms = max(1.0, float(a.get_slice("=", 1)))
+	var res: Array = PostProcSpike.run_bench(200, ms)
+	var stats: Dictionary = res[0]
+	var judge: Array = res[1]
+	print("[bench] n=%d  ms/click=%.0f  base=%.0fms" % [
+		int(stats.get("n", 0)), ms, PostProc.MS_PER_ITEM_BASE])
+	print("[bench] 难度分布(1..5)=%s" % str(stats.get("difficulty_counts", [])))
+	print("[bench] min=%.0fms  median=%.0fms  mean=%.0fms  p90=%.0fms  max=%.0fms" % [
+		float(stats.get("min", 0.0)), float(stats.get("median", 0.0)),
+		float(stats.get("mean", 0.0)), float(stats.get("p90", 0.0)),
+		float(stats.get("max", 0.0))])
+	print("[bench] 每件点击数上限=%d（ROADMAP S4 spike 指标要求 ≤ %d）" % [
+		int(stats.get("clicks_max", 0)), PostProc.TARGET_CLICKS_MAX])
+	var ok: bool = bool(judge[0])
+	print("[bench] 结论=%s %s" % ["OK" if ok else "FAIL", str(judge[1])])
+	get_tree().quit(0 if ok else 1)
+
 

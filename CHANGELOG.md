@@ -5,6 +5,61 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S4 · 灰盒 spike 第 1 轮：拆支撑「不腻」，但交互模型要改
+
+**做了什么**：按 ROADMAP S4 的「第 0—3 天灰盒 spike」，只做「拆支撑」一个动作
+（`ColorRect` 方块代替美术），录 200 次 bench + 一次真人试玩。
+
+| 新增 | 说明 |
+|-|-|
+| `src/core/post_proc.gd` | 纯逻辑：`supports_removal`(1—5) → 支撑块数（3/5/8/12/16）、单件耗时参数模型、200 次 bench 统计与判据 |
+| `src/ui/post_proc_spike.gd` | 灰盒可玩面板：点掉全部支撑 = 拆完一件 |
+| `p1_verify.gd` | `--postproc-spike`（可玩入口）、`--verify-postproc-bench`（无头 bench） |
+| `run_gates.py` | **暂不接入** `postproc-bench`（故意红；第 2 轮修好后再接，手动跑 `--verify-postproc-bench`） |
+
+**bench 实测**（默认 `ms/click=700`、`base=500ms` —— **估值不是实测**）
+
+```
+难度分布(1..5)=[41, 34, 33, 44, 48]
+min=2600ms  median=6100ms  mean=6986ms  p90=11700ms  max=11700ms
+每件点击数上限=16（ROADMAP spike 指标要求 ≤ 5）
+结论=FAIL  P90 超过 8 秒：11700ms（GDD §10.1 判据）
+```
+
+| 指标 | 判据 | 出处 | 实测 | 判定 |
+|-|-|-|-|-|
+| 单件耗时 | 3—8 秒 | **GDD §10.1** | median 6.1s ✓ / P90 11.7s ✗ | ✗ |
+| 每件点击数 | ≤ 5 次 | **ROADMAP spike 指标**（不是 GDD） | 难度 4/5 = 12/16 击 | ✗ |
+
+**真人试玩：「不腻」**（2026-12-15）——连点拆支撑这个动作本身不烦。
+
+**结论不是简单 Go/No-Go**：
+
+- 「重复 200 次烦不烦」→ **不烦**（GDD 风险 3 的担忧没兑现）
+- 「参数是否合规」→ **不合规**（1 块 1 击在难度 4/5 超 GDD 耗时线 + 超 spike 击数线）
+- → **方向 Go，但灰盒交互模型要改**：难度只影响「每组块数/时间窗」，
+  不影响到「点击数」。方案候选：「一次点击拆一组」（每件固定 ≤3 击）
+  或「拖拽拆除一片」。改完再 bench，落进 3—8 秒 + ≤5 击才算通过。
+
+**踩到的坑**
+
+1. **`set_anchors_preset(PRESET_FULL_RECT)` 只改 anchors、不改 offsets** →
+   `size` 0×0 → `_draw` 照画但 `_gui_input` 命中测试落空 → **点方块没反应**。
+   要用 `set_anchors_and_offsets_preset`，且**先入树再设**。
+2. **新 `class_name` 不会被 `--headless` 自动注册**（`Identifier "PostProc" not
+   declared`）→ 跑一次 `godot --headless --path . --editor --quit` 重扫。
+3. **判据出处别混**：GDD §10.1 只有「后处理单件耗时 3—8 秒」；「每件点击数 ≤ 5」
+   是 ROADMAP S4 spike 指标表里的话。代码注释一度把两者都标成 "GDD §10.1"，已改。
+4. **bench 对 `ms_per_click` 敏感**（700ms 是估的）→ 真人数值用
+   `--bench-ms-per-click=N` 覆盖后再算。
+5. **两条门禁按「帧数」等 → 慢机上双双超时**（`repair-no-filament`、
+   `lines-run` 120s 超时，21/23）。无头模式没有垂直同步，帧率随负载漂移：
+   240 帧有时 2 秒、有时 120+ 秒。改为**按累计现实秒**等（`while waited < X:
+   await process_frame; waited += get_process_delta_time()`）。
+   `repair-no-filament` 从 120s 超时 → 13.9s，`lines-run` 120s → 6.6s。
+
+---
+
 ### S5 完成：10 个模型 + 需求表 + G4 订单选择（候选池 Q/W/E）
 
 **做了什么**：`data/models.json` 从 1 行扩到 10 行（含全部新字段），

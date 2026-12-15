@@ -896,6 +896,71 @@ parity 管一致性，模拟器管判据。
 
 **砍什么**：质检 / 分拣两道工序降级为"拆支撑后一步附加判定"，完整三工序留到 EA。
 
+
+#### 实际落地（2026-12-15）· 灰盒 spike 第 1 轮
+
+**代码**（可弃，不粘主流程）
+
+| 文件 | 作用 |
+|-|-|
+| `src/core/post_proc.gd` | 纯逻辑：`supports_removal`(1—5) → 支撑块数、单件耗时参数模型、200 次 bench 统计与判据 |
+| `src/ui/post_proc_spike.gd` | 灰盒可玩面板（`ColorRect` 方块代替美术）：点掉全部支撑 = 拆完一件 |
+| `p1_verify.gd` | `--postproc-spike`（可玩入口，置顶 CanvasLayer）、`--verify-postproc-bench`（无头 200 次 bench） |
+| `run_gates.py` | **暂不接入** `postproc-bench`：它现在故意是红的（见下），红门禁留在 CI 里会破坏"全绿才有意义"的纪律；第 2 轮修好后接入。手动跑：`godot --headless --path . -- --verify-postproc-bench` |
+
+**bench 实测**（`--verify-postproc-bench`，200 次，`ms/click=700`、`base=500ms` 均为**估值不是实测**）
+
+```
+难度分布(1..5)=[41, 34, 33, 44, 48]
+min=2600ms  median=6100ms  mean=6986ms  p90=11700ms  max=11700ms
+每件点击数上限=16（ROADMAP spike 指标要求 ≤ 5）
+结论=FAIL  P90 超过 8 秒：11700ms（GDD §10.1 判据）
+```
+
+**结论：FAIL，两条判据各挂一条**——
+
+| 指标 | 判据 | 出处 | 实测 | 判定 |
+|-|-|-|-|-|
+| 单件耗时 | 3—8 秒 | **GDD §10.1** | median 6.1s ✓ / **P90 11.7s ✗** | ✗ |
+| 每件点击数 | ≤ 5 次 | **ROADMAP spike 指标**（不是 GDD） | 难度 4/5 = 12/16 击 | ✗ |
+
+**根因**：灰盒的「1 块支撑 = 1 次点击」模型在难度 4/5 下 12—16 击，
+单件 8.9—11.7 秒。**这不是 bug，是 spike 的价值**——在投入 15 天之前挑明。
+
+**主观疲劳**：真人试玩 **「不腻」**（2026-12-15）——
+连点拆支撑这个动作本身**不烦**；与上面两条客观判据**结论相反**。
+
+**因此这个 spike 的结论不是简单的 Go / No-Go**，而是：
+
+- 「重复 200 次烦不烦」→ **不烦**（GDD 风险 3 的担忧在「拆支撑」这个动作上没兑现）
+- 「参数是否合规」→ **不合规**（1 块 1 击在难度 4/5 超 GDD 耗时线 + 超 spike 击数线）
+- → **方向是 Go，但灰盒的交互模型要改**（把点击次数压到 ≤5、耗时落进 3—8 秒）
+
+**下一轮要改的（待做）**：让难度只影响「每组块数 / 时间窗」而不是「点击数」——
+例如「一次点击拆一组」（每件固定 ≤3 击）或「拖拽拆除一片」（1 次拖拽 = 1 击）。
+改完再跑 bench，落在 3—8 秒 + ≤5 击之后才算 spike 通过。
+
+**踩到的坑（值得记）**
+
+1. **`set_anchors_preset(PRESET_FULL_RECT)` 只改 anchors、不改 offsets** →
+   `size` 仍是 0×0。`_draw` 用固定坐标照画不误，但 `_gui_input` 的命中测试
+   按 `size` 算 → **点方块没反应**（试玩第一句话就是"点黄色块没反应"）。
+   必须用 `set_anchors_and_offsets_preset`，且**先入树再设**。
+2. **新 `class_name` 不会被 `--headless` 自动注册**：`Identifier "PostProc"
+   not declared in the current scope`。要跑一次 `godot --headless --path .
+   --editor --quit` 让它重扫项目、写进 `.godot/global_script_class_cache.cfg`。
+3. **判据出处别混**：`GDD §10.1` 只有「后处理单件耗时 3—8 秒」一条；
+   「每件点击数 ≤ 5」是 **ROADMAP S4 spike 指标表**里的话。写代码注释时
+   一度把两者都标成了 "GDD §10.1"，已改。
+4. **bench 对 `ms_per_click` 敏感**：700ms 是估的。真人数值要用
+   `--bench-ms-per-click=N` 覆盖后再算——否则结论只是"参数选得差"。
+5. **两条门禁按「帧数」等 → 慢机上双双超时**（`repair-no-filament`、`lines-run`
+   120s 超时，全量掉到 21/23）。无头模式没有垂直同步，帧率随负载漂移：
+   240 帧有时 2 秒、有时 120+ 秒。改成**按累计现实秒**等
+   （`while waited < X: await process_frame; waited += get_process_delta_time()`）。
+   修完 `repair-no-filament` 120s → 13.9s、`lines-run` 120s → 6.6s。
+
+
 ---
 ### S2 · 6 个改造模组 · 8—10 天
 
