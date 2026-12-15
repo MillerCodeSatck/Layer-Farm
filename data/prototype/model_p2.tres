@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="ModelDef" format=3 uid="uid://b2lf0modelp2"]
+
+[ext_resource type="Script" path="res://src/core/model_def.gd" id="1_model"]
+
+; layers / seconds_per_layer / supports_removal 的**真源在 data/models.json**（S0 / G9）。
+; 本文件只持有演出字段——它们模拟器不需要，而游戏每帧要读。
+;
+; S5 起 `p2_*` 共用这一个 .tres（ModelDef.tres_candidates 的第二候选：
+; 完整 id 找不到 → 按「第一个下划线之前」的原型段找）。
+; S7 给每个模型各自画 area_curve 时，拆成 model_<完整id>.tres 即可，
+; 候选列表已经优先匹配完整 id，不需要改任何代码。
+[resource]
+script = ExtResource("1_model")
+id = &"p2_whale_mascot"
+display_name = "鲸鱼娘叠色"
+area_curve = PackedFloat32Array(0.6, 0.6, 0.6, 0.6, 0.58, 0.56, 0.54, 0.52, 0.5, 0.48, 0.46, 0.44, 0.42, 0.4, 0.38, 0.36, 0.34, 0.32, 0.3, 0.28, 0.26, 0.24, 0.22, 0.2, 0.18, 0.16, 0.14, 0.12, 0.1, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02)
+supports_from = 0.18
+supports_to = 0.86
+material_kg = 0.21

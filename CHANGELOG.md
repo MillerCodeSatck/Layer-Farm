@@ -5,6 +5,95 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S5 进行中：10 个模型 + 需求表（数据 + 门禁已落，G4 订单选择未做）
+
+**做了什么**：`data/models.json` 从 1 行扩到 10 行（含全部新字段），
+新增门禁 `--verify-demand-matrix` 并接进 `run_gates.py`（23 项）。
+
+| 模型 | 层数 | 秒/层 | 工艺标签 | 报酬 | 时限 | 主场相位 |
+|-|-|-|-|-|-|-|
+| p1_dragon_figurine | 180 | 60.0 | — | 180 | 4.0h | p0 |
+| p1_delta_badge | 22 | 490.9 | — | 90 | 4.5h | p1 |
+| p1_star_fidget | 483 | 22.4 | `fdm` | 260 | 3.0h | p2 |
+| p1_nunchaku | 727 | 14.9 | `fdm bulk` | 340 | 3.2h | p3 |
+| p1_slider_gadget | 915 | 11.8 | `fdm` | 300 | 2.6h | p0 |
+| p2_whale_mascot | 329 | 32.8 | `resin fine` | 420 | 2.0h | p1 |
+| p3_goddess_figure | 1226 | 8.8 | `resin fine` | 620 | 1.8h | p2 |
+| p2_bronze_medal | 200 | 54.0 | `bronze` | 150 | 4.0h | p3 |
+| p2_gear_bracket | 400 | 27.0 | `bulk` | 320 | 3.0h | p0 |
+| p3_mini_portrait | 600 | 18.0 | `fine` | 480 | 2.4h | p1 |
+
+**层数来自真文件**（`data/modles/*.3mf`，用 `tools/balance_sim/probe_geom.py`
+按 3mf 的 `<item>/<component>` 两级 transform 叠加量出变换后包围盒 → 层数）；
+后 4 个是补位（S5 要求 10 行）。
+
+---
+
+**开工前先证否了一条口径：原 `demand_matrix_sim.py` 的相位判据在数学上不可能成立**
+
+原来把 `base_demand` 当**全局标量**乘在收益上：
+
+```python
+best = max(models, key=lambda m: value(m) * ph)   # ph = 0.6/1.0/1.6/2.4
+```
+
+`ph` 对所有模型是同一个正数 → `argmax` 恒定。**「需求轮转后最优模型发生变化」
+不是一个没调好的数，是一条永远为假的条件句**——和 S1 的「收益只有一个变量」
+是同一类病。
+
+修法：`base_demand` 改成**模型自己**的 4 相位热度 `demand_by_phase`，
+让各模型的峰落在不同相位。这样两个判据才是可成立的。
+
+---
+
+**硬约束：10 个模型的 `layers × seconds_per_layer` 必须都 = 10800（3.0h 等价）**
+
+`base_fail_rate` 是**机型级**的（只有 3 个数字），而 `p1_tier_sim.py` 对每个
+「机型 × 模型」组合都断言标准档完成率 ≈ 83.5%（`exp(-fail_rate × hours)`）。
+`hours` 若随模型变，83.5% 就是空话。所以：
+
+| | 值 |
+|-|-|
+| layers | 22 — 1226（3mf 真实层数） |
+| seconds_per_layer | `10800 / layers`（8.81 — 490.91） |
+| layers × seconds_per_layer | **恒为 10800** |
+
+实测：`p1_tier_sim.py` **3 × 10 = 30 个组合全部 PASS**。
+`seconds_per_layer` 跨 55 倍是这条约束的代价，已记进 `models.json` 的 `_doc`。
+
+---
+
+**`.tres` 缺口**：新 id 的「原型段」是 `p2_` / `p3_`，而 `data/prototype/` 只有
+`model_p1.tres` → `--verify-balance-parity` 报 5 处「找不到任何 .tres」。
+补了 `model_p2.tres` / `model_p3.tres`（`ModelDef.tres_candidates` 的第二候选，
+本来就是给「原型期共用一个文件」留的）。S7 给每模型单独画 `area_curve` 时
+拆成 `model_<完整id>.tres` 即可——候选列表优先匹配完整 id，不需要改代码。
+
+**验证**
+
+```
+run_gates.py              23/23 通过（新增 demand-matrix）
+p1_tier_sim.py            3 机型 × 10 模型 = 30/30 组合 PASS
+verify-balance-parity     0 处不一致（新增 10 行逐行可读 + .tres 结构）
+demand_matrix_sim.py      非支配对 38（要求 ≥3）；4 相位最优全不同
+变异 ①demand 全改 [1,1,1,1]   非支配对 0、不翻转 → 退出码 1
+变异 ②nunchaku reward 5000    不翻转 → 退出码 1
+```
+
+**发现但未修的既有问题（与本片无关）**
+
+`--verify-repair-no-filament` 是**非确定**的：`p1_demo` 的 `_rng.randomize()`
+每次启动不同 seed，门禁在「维修后跑 60 帧」那段可能掷中新的失败 → 进程
+以 `0xC000013A` 退出且不打结论行。**在 HEAD 干净状态下复现过**（`git stash`
+后跑 4 次，一次 PASS、三次 FAIL），与本片改动无关。修法应是把验收模式的
+RNG 固定种子（`--verify-*` 一律 `_rng.seed = 固定值`），但那是原型期遗留的
+纪律问题，单列一条欠账，不在 S5 里顺手改。
+
+**还没做的（S5 剩余）**
+
+- **G4 订单选择**：同时挂 3 个候选单、玩家选一个接——**玩法本体，未做**。
+- `demand_by_phase` 目前只有模拟器在读，**游戏里还没有"需求相位"这个概念**。
+
 ### S1 完成：3 种机型，靠"工艺标签"让分工真正成立（方案 A）
 
 **做了什么**：机型表扩到 3 行，订单新增 `required_tags`，商店能买三种机型。

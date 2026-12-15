@@ -249,6 +249,7 @@ GATES = [
     ("docs-anchors",      "py",     ["tools/docs_check/check_anchors.py"]),
     ("balance-parity",    "gate",   ["--verify-balance-parity"]),
     ("printer-niche",     "py",     ["tools/balance_sim/printer_niche_sim.py", "--verify"]),
+    ("demand-matrix",     "py",     ["tools/balance_sim/demand_matrix_sim.py", "--verify"]),
     ("save-roundtrip",    "gate",   ["--verify-save-roundtrip"]),
     ("filament-e2e",      "gate",   ["--verify-filament-e2e"]),
     ("repair-no-filament", "gate",  ["--verify-repair-no-filament"]),
