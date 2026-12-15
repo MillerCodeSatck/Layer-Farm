@@ -5,7 +5,7 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
-### S5 进行中：10 个模型 + 需求表（数据 + 门禁已落，G4 订单选择未做）
+### S5 完成：10 个模型 + 需求表 + G4 订单选择（候选池 Q/W/E）
 
 **做了什么**：`data/models.json` 从 1 行扩到 10 行（含全部新字段），
 新增门禁 `--verify-demand-matrix` 并接进 `run_gates.py`（23 项）。
@@ -89,10 +89,51 @@ demand_matrix_sim.py      非支配对 38（要求 ≥3）；4 相位最优全�
 RNG 固定种子（`--verify-*` 一律 `_rng.seed = 固定值`），但那是原型期遗留的
 纪律问题，单列一条欠账，不在 S5 里顺手改。
 
-**还没做的（S5 剩余）**
+---
 
-- **G4 订单选择**：同时挂 3 个候选单、玩家选一个接——**玩法本体，未做**。
-- `demand_by_phase` 目前只有模拟器在读，**游戏里还没有"需求相位"这个概念**。
+#### S5 第二批（2026-12-15）：G4 订单选择 —— 候选池三选一（Q/W/E）
+
+**做了什么**：开局 / 每交一单后不再自动轮转下一张单——`FarmRunState` 里
+有 3 个候选模型（`candidates`），玩家按 **Q / W / E** 选一张接，主产线才开工。
+
+| 项 | 做法 |
+|-|-|
+| 候选池 | `candidates: Array[StringName]` + `demand_phase: int`（`FarmRunState`） |
+| 抽样 | `roll_candidates(rng)` 按 `demand_by_phase` 加权**无放回**抽 3 个（Efraimidis-Spirakis `u^(1/w)` 取最大 N 个） |
+| 接单 | `accept_candidate(line, model_id)` → 写 `line.model_id` + `line.order = OrderDef.from_model(model_id)`，并从候选池移除 |
+| 相位 | **只在交付一单时** +1（`_settle_order` 末尾）。放 `_advance_order` 会被"没有在打的单"分支重复调用 → 开局白推一格、每单推两格 |
+| 订单来源 | 不再索引 `OrderDef.presets()`：`OrderDef.from_model(model_id)` 从 `models.json` 现造（`reward_base` / `deadline_h` / `early_bonus_per_hour` / `required_tags` / `demand_by_phase`） |
+| UI | 没有在打的单时 `_hint` 让位给候选选单（3 行，带 Q/W/E）；`project.godot` 增 `p1_pick_1/2/3` |
+| 弃单 | 先清 `lines[0].order` 再 `_start_job` → 回到候选 |
+| 空机调档 | `_switch_tier` 从「要 `job.is_active()`」改为「只要 `recovery_left <= 0`」 |
+| 存档 | 存 `candidates` / `demand_phase`；老档缺字段 → 空/0，用 `ensure_candidates` 现抽（**加字段 + 默认值 → `SAVE_VERSION` 不升**） |
+| 验收兼容 | `_is_clean_start()`（`--` 后有参数）自动接第一张候选——**所有门禁一行不用改** |
+
+**验证**：`run_gates.py` **23/23**、`tests/run_tests.gd` **661/661**、
+`printer_niche_sim.py --verify` OK（3/3 机型有专属场合）。
+
+**踩到的坑（值得记）**
+
+1. **相位被推了两次**：一开始把 `advance_demand_phase()` 写在 `_advance_order()`
+   里，而 `_advance_order()` 在 `_start_job()` 的「没有在打的单」分支也会被调 →
+   开局就白推一格、每次交单连推两格。修法：相位推进只在 `_settle_order` 一处。
+2. **`_switch_tier` 把门禁 tier 弄红了**：G4 之后开局 `job == null` 成了常态，
+   而它本来要求 `line.job.is_active()` → 1/2/3 按了没反应。改为只挡维修中的机器。
+3. **`printer_niche_sim.py` 的 `parse_orders()` 被新代码干扰**：正则扫全文时
+   命中了新加的 `OrderDef.from_model()` 块。收窄到 `presets()` 函数体。
+4. **排查"门禁卡死"的乌龙**：`filament-e2e` 120s 超时其实是**残留 godot.exe
+   占满 CPU**（先前反复短超时启动没杀干净）——`_process` 实测只花 1—4 ms/帧，
+   帧间隔却 1—4.5 s。清理进程后 23/23 全绿、83.8 s。
+5. **两条门禁的「固定帧数」假设会随机器速度翻车**（`p1_verify.gd`，与 G4 逻辑无关）：
+   - `filament-e2e` 原先 `for i in 40: await process_frame`；机器慢时 delta 4.5s
+     → 40 帧 = 180 秒 > 120s 超时；机器快时 40 帧只有 60 游戏秒。
+   - `repair-no-filament` 原先 `for i in 60: await process_frame`；机器快时
+     delta 15ms → 60 帧才 90 游戏秒，而 S5 模型 `seconds_per_layer` 可高达
+     490 秒（22 层 / 3h 等价）→ 一层都走不了 → **假红**（实测 10→10 层）。
+   - 都改成「跑到条件满足为止」+ 上限（filament 用 `orders_delivered` 增量；
+     repair 用层数前进），判据不再依赖帧时长。
+   - 顺带：`filament-e2e` 的判据不能拿 `money > money_before`——`money_before`
+     是开工前读的，开工本身扣了 1 卷料钱，交付后可能仍低于它。
 
 ### S1 完成：3 种机型，靠"工艺标签"让分工真正成立（方案 A）
 

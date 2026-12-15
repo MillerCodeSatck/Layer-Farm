@@ -198,6 +198,115 @@ func record_purchase(item_id: StringName) -> void:
 	purchase_counts[item_id] = int(purchase_counts.get(item_id, 0)) + 1
 
 
+## == S5（G4）：候选订单池 ==
+##
+## 当前可接的几个模型（= 几张候选单）。空 = 还没生成。
+##
+## == 为什么存 id 而不是 OrderDef ==
+## `OrderDef` 是「模型表 + 相位热度」的**快照**：相位变了，同一条模型
+## 的订单内容（占比/报酬）会变。存 id 的话每次读都重新从表算，
+## 相位一改立刻生效；存 OrderDef 就得手工刷新，忘了就是"数据改了没反应"。
+##
+## == 为什么是 3 ==
+## 2 个太少（选不起来），5 个太多（读不过来）。3 是"一眼看完"的上限。
+const CANDIDATE_COUNT := 3
+
+## 当前候选（模型 id）。由 `roll_candidates()` 生成。
+var candidates: Array[StringName] = []
+## 当前需求相位（0..3）。每交付一单 +1 循环。
+##
+## == 为什么相位在**交单**时推进而不是按时间 ==
+## 按时间推进的话，玩家挂机 10 分钟回来相位转了几圈，同一个模型今天划算
+## 明天不划算，而"为什么变了"没有任何线索。按交单推进则是可数的：
+## 你打了 4 单，相位转了一圈。玩家能自己心算。
+var demand_phase: int = 0
+
+
+## 按当前相位热度抽出 N 个候选模型。
+##
+## 加权抽样（Efraimidis-Spirakis）：每个模型算 `u^(1/w)` 取最大的 N 个，
+## 等价于按 w 加权无放回抽样。
+##
+## == 为什么不是"直接取热度最高的 3 个" ==
+## 那会让候选池**永远不变**——热度是 4 个相位轮转的，而玩家只会在相位里
+## 看到"同样的 3 个模型反复出现"，看不出需求在变。抽样保证高热度更常出现，
+## 但不独占；轮转看起来才像"市场"而不是"固定菜单"。
+##
+## `rng` 必须传进来（而不是内部 new 一个）：同一档重进两次候选必须相同，
+## 否则"同一存档两次不同"会让任何可复现性讨论失效。
+func roll_candidates(rng: RandomNumberGenerator, count: int = CANDIDATE_COUNT) -> Array[StringName]:
+	var models := Balance.models()
+	if models.is_empty():
+		candidates = []
+		return candidates
+	var scored: Array = []
+	for row in models:
+		if not (row is Dictionary):
+			continue
+		var d: Dictionary = row
+		var mid := String(d.get("id", ""))
+		if mid.is_empty():
+			continue
+		var w := demand_weight(mid)
+		# 权重 <= 0 的模型不进池（0 权重 = 这个相位没有需求）
+		if w <= 0.0:
+			continue
+		# u^(1/w)：w 越大越接近 1（越容易被选中）。u 取 (0,1]。
+		var u := maxf(rng.randf(), 1e-9)
+		scored.append([pow(u, 1.0 / w), mid])
+	# 按 score 降序取前 count 个
+	scored.sort_custom(func(a, b): return a[0] > b[0])
+	var out: Array[StringName] = []
+	for i in range(mini(count, scored.size())):
+		out.append(StringName(scored[i][1]))
+	candidates = out
+	return candidates
+
+
+## 某个模型在当前相位的需求热度（`demand_by_phase` 里本相位那一项）。
+##
+## 缺失字段时返回 1.0（= 不比别人更热也不更冷），而不是 0——
+## 0 会让那个模型**永远进不了候选池**，而那是个不会报错的静默消失。
+func demand_weight(model_id: String) -> float:
+	var row := Balance.by_model(StringName(model_id))
+	var arr: Variant = row.get("demand_by_phase", [])
+	if not (arr is Array):
+		return 1.0
+	var a: Array = arr
+	if a.is_empty():
+		return 1.0
+	var idx := demand_phase % a.size()
+	return maxf(0.0, float(a[idx]))
+
+
+## 相位推进（交单时调用）。
+func advance_demand_phase() -> void:
+	demand_phase += 1
+
+
+## 接单：把选中的模型变成 `line` 上的订单。
+##
+## 这里必须**同时**把 `line.model_id` 设过去——只设 `line.order` 而不设
+## `model_id` 的话，`ProductionLine.for_line` 会按 model_id 造任务，
+## 而界面显示的是 order 的模型名：**打印的不是你接的那件**。
+## 这个分裂在 S5 之前就存在过（model_id 永远停在默认第一号，
+## 而 order 在轮转），只是当时 1 个模型看不出来。
+func accept_candidate(line: ProductionLine, model_id: StringName) -> bool:
+	if line == null or not candidates.has(model_id):
+		return false
+	line.model_id = model_id
+	line.order = OrderDef.from_model(model_id)
+	line.elapsed_h = 0.0
+	candidates.erase(model_id)
+	return true
+
+
+## 首次生成候选（开局/读档缺候选时）。
+func ensure_candidates(rng: RandomNumberGenerator) -> void:
+	if candidates.is_empty():
+		roll_candidates(rng)
+
+
 func record_action(action: int) -> void:
 	action_counts[action] = int(action_counts.get(action, 0)) + 1
 
@@ -255,6 +364,11 @@ func reset() -> void:
 	orders_late = 0
 	orders_breached = 0
 	action_counts.clear()
+	# S5（G4）：候选池与相位也要复位。忘记清的话，`reset()` 后
+	# `ensure_candidates` 会觉得"已经有候选了"而不重抽，玩家重开一局
+	# 看到的还是上一局那 3 张。
+	candidates.clear()
+	demand_phase = 0
 
 
 # --- 存档（G2，GDD §13.3）-----------------------------------------------------
@@ -290,7 +404,29 @@ func to_dict() -> Dictionary:
 		# 字符串，回读时用 `int()` 转回枚举值，这里统一存成 "3" 这样的字符串键。
 		"purchase_counts": _counts_to_dict(purchase_counts),
 		"action_counts": _counts_to_dict(action_counts),
+		# S5（G4）：候选池与需求相位。**必须存**：
+		# 不存候选，读档后玩家会看到一轮全新的候选（"我昨天没选的那张去哪了"），
+		# 而候选是 `rng` 抽出来的——只要 seed 回灌就能重现，但前提是
+		# `demand_phase` 也在档里。两者缺一，读档的候选就是另一组。
+		"candidates": _sn_to_arr(candidates),
+		"demand_phase": demand_phase,
 	}
+
+
+## `Array[StringName]` 在 JSON 里直接写会变成字符串数组，回读要转回 StringName。
+static func _sn_to_arr(src: Array[StringName]) -> Array:
+	var out: Array = []
+	for x in src:
+		out.append(String(x))
+	return out
+
+
+static func _arr_to_sn(src: Variant) -> Array[StringName]:
+	var out: Array[StringName] = []
+	if src is Array:
+		for x in (src as Array):
+			out.append(StringName(String(x)))
+	return out
 
 
 ## 从存档恢复。**缺字段用默认值，绝不整体失败**（GDD §13.3.2 的写入门禁）。
@@ -313,6 +449,10 @@ func from_dict(d: Dictionary) -> void:
 	orders_breached = int(d.get("orders_breached", 0))
 	purchase_counts = _counts_from_dict(d.get("purchase_counts", {}))
 	action_counts = _counts_from_dict(d.get("action_counts", {}))
+	# S5（G4）：缺候选 = 老档（v1）→ 空数组，由 `ensure_candidates` 在用到时现抽。
+	# 这与"缺字段用默认值"一致：不崩，也不假装记得玩家昨天看到的是哪 3 张。
+	candidates = _arr_to_sn(d.get("candidates", []))
+	demand_phase = int(d.get("demand_phase", 0))
 	# lines 由调用方（SaveGame）恢复后再 append 进来；这里清空避免叠加。
 	lines.clear()
 

@@ -169,3 +169,60 @@ static func by_id(order_id: StringName) -> OrderDef:
 		if o.id == order_id:
 			return o
 	return presets()[0]
+
+
+## == S5（G4）：订单就是「某个模型的订单」 ==
+##
+## `models.json` 里每个模型一行带着 `reward_base` / `deadline_h` /
+## `early_bonus_per_hour` / `required_tags` / `demand_by_phase` ——
+## 这五项**本来就是订单口径**（GDD §6.1），S5 只是把它们和模型放同一行。
+##
+## == 为什么不再另建一份 orders.json ==
+## 另建一张订单表，就得给每条订单再写一遍"它是什么模型"——
+## 于是模型表说 `p1_dragon_figurine` 是 180 层，订单表说它是 200 层，
+## 两边都能改、都能错，而玩家看到的会是订单表的那个。
+## 现在只有一行，改一次两边都变。
+##
+## 订单的 `id` 用模型 id（`p1_dragon_figurine`），
+## 因为**一个模型在原型期只对应一种订单**；S6 之后若需要
+## "同一模型的急单/慢单"，再给 `OrderDef.id` 加后缀区分。
+static func from_model(model_id: StringName) -> OrderDef:
+	var row := Balance.by_model(model_id)
+	var o := OrderDef.new()
+	o.id = StringName(String(row.get("id", "")))
+	o.display_name = String(row.get("display_name", o.id))
+	# 客户类型：按工艺标签推断（下单界面要显示"这是精细活"）
+	var tags := _row_tags(row)
+	if tags.has("fine") or tags.has("bronze"):
+		o.client_type = ClientType.CRAFTSMAN
+	elif tags.has("bulk"):
+		o.client_type = ClientType.ENTERPRISE
+	else:
+		o.client_type = ClientType.TRADE
+	o.deadline_h = float(row.get("deadline_h", 4.0))
+	o.reward_base = int(row.get("reward_base", 200))
+	o.early_bonus_per_hour = float(row.get("early_bonus_per_hour", 0.10))
+	o.required_tags = tags
+	# 违约金：原型的 3 张预设单里是 reward_base 的 ~1/3（180→60 / 300→150 / 520→260），
+	# 这里沿用同一口径，免得模型表还要多一列"违约金"。
+	o.penalty = int(round(float(o.reward_base) / 3.0))
+	return o
+
+
+## 模型行的 `required_tags`（JSON 里是 Array，转成 PackedStringArray）。
+static func _row_tags(row: Dictionary) -> PackedStringArray:
+	var out := PackedStringArray()
+	var raw: Variant = row.get("required_tags", [])
+	if raw is Array:
+		for t in (raw as Array):
+			out.append(String(t))
+	return out
+
+
+## 全部模型的订单，按模型表顺序（S5 的"候选池"就取这个）。
+static func from_models() -> Array[OrderDef]:
+	var out: Array[OrderDef] = []
+	for row in Balance.models():
+		if row is Dictionary:
+			out.append(from_model(StringName(String((row as Dictionary).get("id", "")))))
+	return out

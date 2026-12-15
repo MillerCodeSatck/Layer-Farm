@@ -136,6 +136,8 @@ var _recovery_left: float:
 			_state.lines[0].recovery_left = value
 ## 轮转用的索引：序 → 散客 → 企业 → 展会 → 散客……
 var _order_index: int = -1
+## 上一次渲染候选提示时的候选快照（用于跳过无意义的每帧重建）。
+var _hint_candidates_cache: Array[StringName] = []
 ## 订单结算结果，显示在状态栏。存活时间有限，见 SETTLEMENT_TEXT_LIFETIME。
 var _last_settlement_text: String = ""
 ## 结算文字剩余显示时长（游戏秒）。到 0 自动清空。
@@ -216,7 +218,20 @@ func _ready() -> void:
 	# 读档成功就不开工：那件活还在，`_push_view_state` 会把进度画出来。
 	# 这里开工会让读档后的第一帧闪一下"第 0 层"，并且多扣一卷料。
 	if not loaded:
-		_start_job()
+		# == S5（G4）：新开局不再自动开工 ==
+		#
+		# 正常玩法下开局是"候选待选"（`_order == null`），玩家按 Q/W/E 接单。
+		# 但**所有验收门禁都假设开局就在打**（它们验的是"选中的档位/进度/结算"），
+		# 让它们每次先按一次 Q 是没必要耦合的——所以：
+		# 带任何 `--` 参数的运行（验收/截图模式）自动接第一张候选，
+		# 与 G4 之前的行为逐位一致，门禁一行都不用改。
+		#
+		# 判据与 `_is_clean_start()` 同一口径（`OS.get_cmdline_user_args()` 非空）。
+		if _is_clean_start():
+			_start_job()          # 洗候选
+			_pick_candidate(0)    # 验收模式自动接第一张 → 与 G4 之前行为一致
+		else:
+			_start_job()          # 普通玩法：只洗候选，等玩家按 Q/W/E
 	# 一次性打印布局信息，便于排查"模型跑到右下角/过小"的问题
 	if _view != null:
 		_view._debug_dump_layout()
@@ -255,11 +270,25 @@ func _ready() -> void:
 func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 	if _state.lines.is_empty():
 		return
-	# new_order 只由"弃单"和首单触发：换一件新活、重新计时。
-	# 调参重打（keep_ratio=0）是**同一单从头打**，订单与计时都不该重置——
-	# 否则玩家靠"调参重打"就能无限刷新交付时限，时限就不再是压力。
-	if new_order or _order == null:
+	# == S5（G4）：`new_order` 不再自动"轮转到下一张单" ==
+	#
+	# 以前这里 `if new_order or _order == null: _advance_order()`——
+	# 玩家**完全没有选择**，一轮一轮自动换。现在 `_advance_order()`
+	# 只负责洗候选池，`_order` 由玩家按 Q/W/E 决定（`_pick_candidate`）。
+	#
+	# 所以这里要区分三种调用：
+	#   · 首单 / 交单后：`_order == null` → **不开工**，显示候选
+	#   · 维修/换喷嘴/调参重打：`_order != null` → 照常开工（保留进度）
+	#   · 弃单：`_order` 被清空 → 回候选
+	#
+	# 注意 `_advance_order` 在这里**不再重复调**——它已经在交单/弃单时调过，
+	# 再调一次会把相位多推一格（交 4 单就转了两圈，玩家算不明白）。
+	if _order == null:
 		_advance_order()
+		_order_elapsed_h = 0.0
+		_refresh_candidates_hint()
+		_refresh_status()
+		return
 
 	# P6：没耗材就开不了工。主产线同样受约束，
 	# 否则"耗材"只卡后台产线、不卡玩家亲手操作的那台，逻辑就自相矛盾了。
@@ -306,14 +335,32 @@ func _effective_fail_rate() -> float:
 	return _state.effective_fail_rate(_base_fail_rate) * _debug_fail_mult
 
 
-## 换下一单。原型期按"散客 → 企业 → 展会"轮转，让一次试玩能碰到三类时限。
+## 换下一单。（S5 / G4：从「按索引轮转 5 张预设」改成「接候选池里的一张」）
+##
+## == 现在不再自己决定接什么单 ==
+## 以前这里直接 `all[_order_index]` —— 玩家**没有任何选择**，
+## 于是"这台机适合什么活"这件事在界面里根本不存在。
+##
+## 现在：候选池由 `_state.roll_candidates()` 生成（按需求相位加权），
+## 玩家点一张才 `accept_candidate()`。这里只负责**重新洗一轮候选**。
+##
+## == 相位谁来推 ==
+## 只在**交付一单**时推（`_settle_order` 末尾调 `_state.advance_demand_phase()`）。
+## 起初我把它写在 `_advance_order` 里，而 `_advance_order` 在 `_start_job`
+## 的"没有在打的单"分支也会被调——于是**开局就白推了一格**，
+## 且每次交单后会连推两格（`_settle_order` 一次 + `_start_job` 一次）。
+## 玩家算不明白相位，因为它不按交单次数走。
+##
+## == 为什么 `_order_index` 还留着 ==
+## 存档里有 `order_index` 字段（v1 档），读档时也要兼容。
+## 它现在只是"候选池的轮次"，不再索引 `OrderDef.presets()`。
 func _advance_order() -> void:
-	var all := OrderDef.presets()
-	_order_index = (_order_index + 1) % all.size()
-	_order = all[_order_index]
+	_state.roll_candidates(_rng)
+	_order_index += 1
 	_order_elapsed_h = 0.0
 	_last_settlement_text = ""
 	_settlement_ttl = 0.0
+	_last_outcome_text = ""
 
 
 ## 本单已耗游戏小时。炒面、恢复空窗、重打全算——这正是"失败会花钱"的路径。
@@ -380,6 +427,9 @@ func _settle_order() -> void:
 		% [r.order.display_name, r.delivered_h, r.order.deadline_h, paid, stats])
 	# 清掉已成交的订单，再开下一单（_advance_order 会清结算文字，所以文字最后写）
 	line.order = null
+	# S5（G4）：交付一单 = 需求相位前进一格。这是相位**唯一**的推进点，
+	# 写在 `_advance_order` 里会被"没有在打的单"分支重复调用（见那里的说明）。
+	_state.advance_demand_phase()
 	_start_job(0.0, true)
 	_last_settlement_text = text
 	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
@@ -464,9 +514,14 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 	if line.model_id.is_empty():
 		line.model_id = Balance.default_model_id()
 
+	# S5：订单**跟着模型走**。以前这里按 `(line.index-1) % 5` 取预设单，
+	# 于是订单和模型可以各说各话（订单叫"企业批量件"，实际在打龙形摆件）。
+	# 现在只有一条推导：`line.model_id` → `OrderDef.from_model()`。
+	# 玩家选的候选模型在 `accept_candidate()` 里已经设好 `line.order`；
+	# 这里补的是**那些没有经过选单的路径**（读老档、后台产线自动开工、
+	# 测试直接造线），它们不该凭空拿到一张和模型无关的单。
 	if line.order == null:
-		var all := OrderDef.presets()
-		line.order = all[(line.index - 1) % all.size()]
+		line.order = OrderDef.from_model(line.model_id)
 	if keep_ratio <= 0.0:
 		line.elapsed_h = 0.0
 
@@ -726,6 +781,13 @@ func _refresh_panel() -> void:
 func _refresh_hint() -> void:
 	if _hint == null:
 		return
+	# S5（G4）：没有在打的单时，这行**让位给候选选单**。
+	#
+	# 不能两边都写：候选单是"现在该按什么键"，按键说明也是——挤在一起
+	# 四行字盖住商店，玩家反而找不到该按哪个。有单在打时再回到常规提示。
+	if _order == null:
+		_refresh_candidates_hint()
+		return
 	var keys := "1 标准 · 2 过载 · 3 静默 · R 重打 · Esc 退出"
 	var shop_rows: Array[String] = []
 	var catalog := ShopItem.catalog()
@@ -759,7 +821,17 @@ func _filament_price() -> int:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event.is_action_pressed(&"p1_tier_standard"):
+	# S5（G4）：候选选单。Q/W/E 只在"没有在打的单"时有效。
+	if event.is_action_pressed(&"p1_pick_1"):
+		_pick_candidate(0)
+		return
+	elif event.is_action_pressed(&"p1_pick_2"):
+		_pick_candidate(1)
+		return
+	elif event.is_action_pressed(&"p1_pick_3"):
+		_pick_candidate(2)
+		return
+	elif event.is_action_pressed(&"p1_tier_standard"):
 		_switch_tier(&"standard")
 	elif event.is_action_pressed(&"p1_tier_overdrive"):
 		_switch_tier(&"overdrive")
@@ -815,6 +887,74 @@ func _debug_restart() -> void:
 	_start_job()
 
 
+## == S5（G4）：候选接单 ==
+##
+## 开局 / 每交一单后，`_state.candidates` 里有一批可接的模型（= 候选单）。
+## 玩家按 Q / W / E（`p1_pick_1..3`）选一张，主产线才开工。
+##
+## == 为什么 `_order != null` 时直接 return ==
+## 选单只在「等开工」时出现。已经有在打的活时按 Q/W/E 不该偷偷换单——
+## 那会让玩家以为自己只是"看了一下"，实际上把在打的活丢了（那单已经领料）。
+## 要换单只有两条路：打完自动进下一张候选，或四选一里「弃单」。
+func _pick_candidate(idx: int) -> void:
+	if _state.lines.is_empty():
+		return
+	if _order != null:
+		return
+	var line := _state.lines[0]
+	# 候选为空时先洗一轮（首次启动 / 读档后 / 上一张接完后）
+	_state.ensure_candidates(_rng)
+	if idx < 0 or idx >= _state.candidates.size():
+		return
+	var mid := _state.candidates[idx]
+	if not _state.accept_candidate(line, mid):
+		return
+	var picked := OrderDef.from_model(mid)
+	_last_settlement_text = "接了：%s（限 %.1fh，%d 元）" % [
+		picked.display_name, picked.deadline_h, picked.reward_base]
+	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+	_start_job(0.0, false)
+	_save_game()
+
+
+## 候选单的一行描述（给 hint 用）。
+func _candidate_line(n: int) -> String:
+	if n < 0 or n >= _state.candidates.size():
+		return ""
+	var mid := _state.candidates[n]
+	var o := OrderDef.from_model(mid)
+	var tags := ""
+	if o.required_tags.size() > 0:
+		tags = "  [%s]" % ",".join(o.required_tags)
+	return "%s  %s  限 %.1fh  %d 元%s" % [
+		"QWE"[n] if n < 3 else str(n + 1),
+		o.display_name, o.deadline_h, o.reward_base, tags]
+
+
+## 没有在打的单时，把候选单写进 hint 区。
+##
+## == 为什么用 hint 而不是新建 Label ==
+## `_hint` 在 `_refresh_hint()` 里本来就被"按键说明"占用，而候选单
+## 正是"现在该按什么键"——两者是同一类信息。新建一个控件反而要处理
+## 排版、缩放、遮挡，而这一版的目标只是"让玩家看见选项"。
+func _refresh_candidates_hint() -> void:
+	if _hint == null or _order != null:
+		return
+	# 每帧都要调的 —— 所以只做最小事：
+	# 候选没变（同一批 id）就直接复用上次拼好的文字。
+	# 变一次才去拼（`OrderDef.from_model` 会深拷贝模型表，每帧 3 次太浪费）。
+	if _hint_candidates_cache == _state.candidates:
+		return
+	_hint_candidates_cache = _state.candidates.duplicate()
+	_state.ensure_candidates(_rng)
+	var rows: Array[String] = ["可接的活（按 Q / W / E 选一张）："]
+	for i in range(_state.candidates.size()):
+		var row := _candidate_line(i)
+		if not row.is_empty():
+			rows.append("  " + row)
+	_hint.text = "\n".join(rows)
+
+
 ## 切换**选中那台机器**的打印档位。
 ##
 ## == 这里的坑 ==
@@ -832,9 +972,15 @@ func _switch_tier(tier_id: StringName) -> void:
 	var line := _selected_line_obj()
 	if line == null:
 		return
-	# 维修中/没开工的机器不接档：档位只影响"正在打的那件"，
-	# 空机改档没有意义，反而让玩家以为改完就会开工。
-	if line.job == null or not line.job.is_active():
+	# S5（G4）：**空机也允许调档**。
+	#
+	# 以前这里要求 `line.job.is_active()`——因为"没在打的活，调档没意义"。
+	# 但 G4 之后开局是"候选待选"，`job == null` 成了常态，
+	# 于是你点哪台机按 1/2/3 都没反应（门禁 tier 就是这么红的）。
+	#
+	# 玩家视角也站得住：先调好档位再开工是完全合理的操作。
+	# 真正"调档无意义"的只有维修中的机器（它连活都停了）。
+	if line.recovery_left > 0.0:
 		return
 	line.tier = PrintSpeedTier.by_id(tier_id)
 	_refresh_status()
@@ -1116,6 +1262,11 @@ func _choose_action(action: String) -> void:
 			_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 			print("[order] %s -> %+d 元（违约金），余额 %d" % [
 				r.order.display_name, paid, _state.money])
+		# S5（G4）：弃单 = 回候选池。必须先把 `_order` 清掉，
+		# 否则 `_start_job` 看到 `_order != null` 会当"继续打同一单"，
+		# 玩家就再也看不到候选了（被弃的单还在打）。
+		if not _state.lines.is_empty():
+			_state.lines[0].order = null
 		_start_job(0.0, true)
 	# 四选一做完立刻存：这是最容易"刚花完钱就关游戏"的时刻。
 	_save_game()

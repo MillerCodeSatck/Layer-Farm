@@ -823,9 +823,34 @@ func _verify_filament_e2e() -> void:
 			% [rolls_before, rolls_before - 1, rolls_at_start])
 		ok = false
 
-	# 推进足够的游戏秒让这单打完（2 层 × 1 秒，留足余量）
-	for i in 40:
+	# 推进足够的游戏秒让这单打完（2 层 × 1 秒，留足余量）。
+	#
+	# == 为什么是「跑到交付为止」而不是固定 40 帧 ==
+	# 每帧推进的游戏秒 = delta × 100；机器慢时 delta 可达 4.5s → 40 帧 = 180 秒
+	# → 门禁超过 120 秒超时（实测过多次）。机器快时 delta ~15ms → 40 帧
+	# 只有 60 游戏秒，够打这单（2 秒）但余量很小。
+	# 改成「跑到达成条件为止」（上限 600 帧），判据不再依赖机器速度。
+	# 注意：不能拿 `money > money_before` 当判据 —— `_start_job` 就在读
+	# `money_before` 之后**收了 1 卷料钱**，交付后很可能仍低于它。
+	# 用 `orders_delivered` 的增量（交付 = 计数 +1），它不受料钱干扰。
+	var delivered_before: int = d._state.orders_delivered
+	var guard := 0
+	var delivered := false
+	while guard < 600:
+		guard += 1
 		await get_tree().process_frame
+		if d._state.orders_delivered > delivered_before:
+			delivered = true
+			break
+		# 任务结束（DONE / FAILED）也可提前收手，后面断言会如实报错
+		if d._job == null:
+			break
+		if d._job.state != PrintJob.State.PRINTING:
+			delivered = true
+			break
+	if not delivered:
+		print("[filament] 提示：%d 帧内没等到交付（job.state=%s，后面的断言会如实报错）"
+			% [guard, str(d._job.state) if d._job != null else "null"])
 	var rolls_after: int = d._state.filament_rolls
 	print("[filament] 交付后：耗材 %d 卷，余额 %d" % [rolls_after, d._state.money])
 
@@ -1359,11 +1384,24 @@ func _verify_repair_no_filament() -> void:
 	d._recovery_left = 0.0
 	if d._state.lines.size() > 0:
 		d._state.lines[0].recovery_left = 0.0
-	for i in 60:
+	# == 为什么不再是「跑 60 帧」 ==
+	# 每帧推进的游戏秒 = delta × REAL_SECONDS_TO_GAME_SECONDS（100）。
+	# 机器快时 delta 只有 ~15ms → 60 帧才 90 游戏秒；而 S5 的模型
+	# `seconds_per_layer` 可高达 490 秒（22 层 / 3h 等价）→ 一层都走不了 →
+	# 门禁假红（实测：快机 1.9s 跑完 120 帧，层数 10 → 10）。
+	# 改为「跑到层数前进为止」，上限 2000 帧——帧快时自然会多跑，
+	# 帧慢时少跑，判据不再依赖机器速度。
+	var guard := 0
+	while guard < 2000:
+		guard += 1
 		await get_tree().process_frame
+		if d._job == null:
+			break
+		if d._job.current_layer() > layer_resumed:
+			break
 	var layer_now: int = d._job.current_layer() if d._job != null else -1
-	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑 60 帧：第 %d -> %d 层"
-		% [recovery_at_resume, layer_resumed, layer_now])
+	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑了 %d 帧：第 %d -> %d 层"
+		% [recovery_at_resume, guard, layer_resumed, layer_now])
 	if layer_now <= layer_resumed:
 		print("[repair] 失败：维修后任务没有继续推进")
 		ok = false

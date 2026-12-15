@@ -84,7 +84,20 @@ def parse_orders(path: pathlib.Path) -> list[dict]:
     if not path.exists():
         raise SystemExit(f"[niche] 找不到订单定义 {path}")
     src = path.read_text(encoding="utf-8")
-    blocks = re.split(r"var \w+ := OrderDef\.new\(\)", src)[1:]
+    # == 只在 `presets()` 里解析（S5）==
+    #
+    # 原版是对**整个文件**按 `var x := OrderDef.new()` 切块。
+    # S5 给 `order_def.gd` 加了 `OrderDef.from_model()`（订单=模型的订单），
+    # 里面同样写 `var o := OrderDef.new()` —— 那个块没有 .id/.display_name 等字段，
+    # 于是解析器报「订单块里解析不到 id」。
+    #
+    # 这里收窄到 `presets()` 的函数体：它才是"订单数值的真源"。
+    # 不收窄的话，以后每加一个造 OrderDef 的函数都会把这里弄红。
+    m = re.search(r"static func presets\(\)[^\n]*\n(.*?)\n\treturn out", src, re.S)
+    if not m:
+        raise SystemExit("[niche] 找不到 presets() 函数体，order_def.gd 结构可能变了")
+    body = m.group(1)
+    blocks = re.split(r"var \w+ := OrderDef\.new\(\)", body)[1:]
     out = []
     for b in blocks:
         row = {}
