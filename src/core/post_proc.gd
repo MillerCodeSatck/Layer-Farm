@@ -29,8 +29,12 @@ const GROUPS_BY_DIFFICULTY := {1: 2, 2: 3, 3: 4, 4: 5, 5: 5}
 const CELLS_PER_ITEM := 18
 
 ## == 报废规则（第 2 轮新增，用户定义）==
-## 误击率 = 误击次数 / 本件总点击次数。
+## 误击率 = 误击次数 / **本件总彩块数**（支撑组块的总数，即格板上彩块个数）。
 ## 当误击率 > 30% 时，本件有 50% 概率**报废**（= 整件重来）。
+##
+## ⚠ 口径变更（2026-12-16）：最初是 误击 ÷ 总点击数；用户改成 误击 ÷ 总彩块数。
+## 分母是**本件固定的彩块数**（开局就定死，不随拆组过程变化）——
+## 所以误击率是「这一件被点错的比例」，不是「点错占点击的比例」。
 const MISCLICK_RATIO_THRESHOLD := 0.30
 const SCRAP_PROBABILITY := 0.5
 
@@ -83,6 +87,20 @@ static func misclick_rate(supports_removal: int) -> float:
 	return 0.20 + 0.055 * float(k - 1)
 
 
+## 本件的**总彩块数**（支撑组块的总数 = 格板上彩色块的个数）。
+## = CELLS_PER_ITEM - 模型块数 = 18 - round(18 × misclick_rate(难度))。
+## 这是「误击率」的分母（用户口径：误击率 = 误击数 ÷ 总彩块数）。
+static func support_cells(supports_removal: int) -> int:
+	var total := CELLS_PER_ITEM
+	var model_cells := int(round(float(total) * misclick_rate(supports_removal)))
+	return clampi(total - model_cells, supports_groups(supports_removal), total)
+
+
+## 误击率 = 误击数 ÷ 本件总彩块数（0—1）。
+static func misclick_ratio(misclicks: int, supports_removal: int) -> float:
+	return float(misclicks) / float(maxi(1, support_cells(supports_removal)))
+
+
 ## 一次"拆一件"的参数模型耗时（毫秒）——**不含误击/报废**的基准值。
 static func item_ms(supports_removal: int, ms_per_group: float = MS_PER_GROUP) -> float:
 	return MS_PER_ITEM_BASE + float(supports_groups(supports_removal)) * ms_per_group
@@ -105,7 +123,7 @@ static func item_ms_with_misclick(supports_removal: int,
 ##   1. 按 weights 抽一个难度
 ##   2. 基准耗时 = BASE + 组数 × MS_PER_GROUP
 ##   3. 误击：每拆一组，按 `misclick_rate(难度)` 的概率误击一次 → 追加 MS_PER_MISCLICK
-##   4. 误击率 > 30% 时，50% 概率**报废** → 整件重来
+##   4. 误击率（误击 ÷ 总彩块数）> 30% 时，50% 概率**报废** → 整件重来
 ##   5. 样本 = **这一件（最后一次尝试）的耗时**
 ##
 ## == 「报废重来」为什么**不累加**之前的耗时 ==
@@ -151,9 +169,8 @@ static func bench_with(n: int, ms_per_group: float,
 				if rng.randf() < misclick_rate(difficulty):
 					misclicks += 1
 			ms += float(misclicks) * MS_PER_MISCLICK
-			# 误击率 = 误击 / (有效点击 + 误击) > 30% → 50% 报废
-			var total_clicks := int(groups) + misclicks
-			var ratio := float(misclicks) / float(maxi(1, total_clicks))
+			# 误击率 = 误击数 ÷ 本件总彩块数（用户口径）> 30% → 50% 报废
+			var ratio := misclick_ratio(misclicks, difficulty)
 			misclick_ratio_sum += ratio
 			var scrapped := false
 			if ratio > MISCLICK_RATIO_THRESHOLD and attempt < 3:

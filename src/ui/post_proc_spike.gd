@@ -11,7 +11,8 @@
 ##   · **支撑组**（彩色块）—— 每组是一串同色块，**点组内任意一块 → 整组消失**
 ##   · **模型块**（暗色）—— 点到 = **误击**（也算 1 击，但没有东西被拆掉）
 ## **拆完全部组** = 拆完一件。
-## 如果这一件的**误击率 > 30%**（误击 ÷ 总点击），有 **50% 概率报废** → 整件重来。
+## 如果这一件的**误击率 > 30%**（误击 ÷ **总彩块数**，即本件支撑块总数），有
+## **50% 概率报废** → 整件重来。
 ## 屏幕上只留几个数字：第几件、点击、误击率、耗时、报废次数。
 ##
 ## == 怎么跑 ==
@@ -138,7 +139,7 @@ func _draw() -> void:
 	for i in _blocks.size():
 		draw_rect(_blocks[i], _cell_color(i))
 	var font := ThemeDB.fallback_font
-	var ratio := float(_misclicks) / float(maxi(1, _clicks))
+	var ratio := PostProc.misclick_ratio(_misclicks, _difficulty)
 	var status := "第 %d 件   难度 %d   点击 %d   误击 %d(%.0f%%)   %.0fms   报废 %d" % [
 		_item_index, _difficulty, _clicks, _misclicks, ratio * 100.0,
 		_elapsed_ms, _done_scrap]
@@ -190,10 +191,11 @@ func _click_at(pos: Vector2) -> void:
 				_cell_removed[i] = true
 		_groups_left -= 1
 	# 拆完全部组 → 完成；否则检查误击率是否触发报废
+	# 误击率 = 误击数 ÷ 本件总彩块数（用户口径，不随点击过程变分母）
 	if _groups_left <= 0:
 		_item_done = true
 	else:
-		var ratio := float(_misclicks) / float(maxi(1, _clicks))
+		var ratio := PostProc.misclick_ratio(_misclicks, _difficulty)
 		if ratio > PostProc.MISCLICK_RATIO_THRESHOLD:
 			var rng := RandomNumberGenerator.new()
 			rng.randomize()

@@ -30,7 +30,7 @@
 ## == 退出码 ==
 ## 每条门禁都**必须**给出正确的退出码。历史上这里有 4 条只 `print FAIL`
 ## 然后裸 `quit()`（= 0），流水线里它们永远是绿的——详见 CHANGELOG。
-## 	ools/run_gates.py` 现在会同时看退出码和汇总行，但退出码才是第一判据。
+## `tools/run_gates.py` 现在会同时看退出码和汇总行，但退出码才是第一判据。
 extends Node
 
 ## 宿主。类型标注成 `Node2D` 而不是 `p1_demo`：本文件不 `preload` 宿主，
@@ -512,10 +512,21 @@ func _verify_lines_run() -> void:
 	# （实测：同一台机 240 帧有时 2 秒、有时 120+ 秒 → 被 run_gates 超时杀掉）。
 	# 改成按**累计现实秒**等：目标仍是「约 4 秒现实时间」，
 	# 帧快时帧数多、帧慢时帧数少，墙钟时间恒定。
+	#
+	# ⚠ 用 **SceneTree** 的 `get_process_delta_time()`，不是 `self.` 的：
+	# p1_verify 这个 Node **没有 `_process`**，`self.get_process_delta_time()`
+	# 在无头模式下会恒返回 0 → `while waited < N` 永不退出 → run_gates 120s 超时
+	# （实测：全量门禁 23/24，repair-no-filament 退出码 -1）。
+	# `get_tree().get_process_delta_time()` 在 Godot 4 里**不存在**（它只有
+	# `get_frame_delta()` / `get_process_delta_time()` 在 Node 上才有）。
+	# 这里改成用墙钟计时，最稳。
 	var waited_sec := 0.0
-	while waited_sec < 4.0:
+	var wait_frames := 0
+	var t0 := Time.get_ticks_msec()
+	while waited_sec < 4.0 and wait_frames < 100000:
+		wait_frames += 1
 		await get_tree().process_frame
-		waited_sec += get_process_delta_time()
+		waited_sec = float(Time.get_ticks_msec() - t0) / 1000.0
 
 	var last: Array = d._state.line_snapshots()
 	var ok := true
@@ -1388,12 +1399,24 @@ func _verify_repair_no_filament() -> void:
 	# 维修本身有恢复空窗（REPAIR_RECOVERY = 900 游戏秒），这段时间**本来就不该推进**。
 	# 所以不等它过去就断言"层数变了"会得到假失败。
 	#
-	# ⚠ 按**累计现实秒**等（不是固定帧数）：无头模式帧率随机器负载漂移，
-	# 固定 60 帧在慢机上就是 60 × 0.9s = 54 秒（实测本门禁因此跑到 58.8s）。
+	# ⚠ 按**帧 delta** 等 0.9 秒（不是固定帧数，也不是 `self.get_process_delta_time()`）：
+	#  · 固定帧数 → 无头模式帧率随机器负载漂移，固定 60 帧在慢机上就是 54 秒
+	#    （实测本门禁因此跑到 58.8s）。
+	#  · `self.get_process_delta_time()` → p1_verify 这个 Node **没有 `_process`**，
+	#    该值在无头模式下会恒为 0 → 循环永不退出 → run_gates 120s 超时杀掉
+	#    （实测：全量门禁 23/24，repair-no-filament 退出码 -1）。
+	# ⚠️ `get_tree().get_process_delta_time()` **不存在**（Godot 4 里 SceneTree
+	# 没有这个方法 → "Nonexistent function" → 协程**当场断掉**，不再 `await`，
+	# 门禁永远跑不到最后一行 → 跑满超时被杀。实测：全量门禁 23/24，
+	# repair-no-filament 挂了 150 秒）。
+	# 改成用墙钟计时（Time.get_ticks_msec），最稳、与帧率无关。
 	var waited_sec := 0.0
-	while waited_sec < 0.9:
+	var wait_frames := 0
+	var tw0 := Time.get_ticks_msec()
+	while waited_sec < 0.9 and wait_frames < 100000:
+		wait_frames += 1
 		await get_tree().process_frame
-		waited_sec += get_process_delta_time()
+		waited_sec = float(Time.get_ticks_msec() - tw0) / 1000.0
 	var layer_resumed: int = d._job.current_layer() if d._job != null else -1
 	var recovery_at_resume: float = d._recovery_left
 	# 直接跳过恢复空窗（等价于玩家等着），比按真实时间跑 900 游戏秒快得多
@@ -1412,7 +1435,7 @@ func _verify_repair_no_filament() -> void:
 	# 2000 帧（耗时 120 秒墙钟）刚要跨一层 → 被 run_gates 的 120s 超时杀掉
 	# （实测：21/23，repair-no-filament 与 lines-run 双双超时）。
 	# **根因不是机器慢，是"按帧数计"这个口径本身依赖帧率**。
-	# 现在按**累计游戏秒**计：到 `seconds_per_layer × 1.2` 还没跨层才算失败。
+	# 现在按**墙钟**计：到 `seconds_per_layer × 1.2` 对应墙钟还没跨层才算失败。
 	# 帧数只留一个上限（防死循环），不参与判据。
 	var guard := 0
 	var acc_real_sec := 0.0
@@ -1421,20 +1444,35 @@ func _verify_repair_no_filament() -> void:
 	if d._job != null:
 		# 乘 100 是 REAL_SECONDS_TO_GAME_SECONDS；×1.2 留余量
 		need_real_sec = d._job.seconds_per_layer * 1.2 / 100.0
+	# ⚠ 用墙钟（Time.get_ticks_msec），不用任何 delta 接口。
+	#
+	# ⚠️ 还有一条更隐蔽的坑：**不能拿「这一帧的 delta」累加**——
+	# 无头模式一帧可以长达 0.7 秒，那一帧里游戏时间推进了 70 游戏秒，
+	# 但第一次采样时 `acc_real_sec` 就已经超过 `need_real_sec` → 提前 break
+	# （实测：第 86 -> 86 层，假失败）。
+	# 另外 `current_layer()` 是 `int(layer_progress)`，`layer_progress = 86.0001`
+	# 时 `current_layer() == 86`，要等跨过 87 才会变大。
+	# 所以判据改用**浮点进度**（`layer_progress`）而不是 `current_layer()`。
+	var progress_resumed: float = d._job.layer_progress if d._job != null else 0.0
+	var t_start := Time.get_ticks_msec()
+	# 跨一层要 `seconds_per_layer` 游戏秒 → 现实秒 ×100（REAL_SECONDS_TO_GAME_SECONDS）
+	# 再多给一个 1.5 倍余量 + 3 秒硬夹，防止时钟抖动造成假失败。
+	var hard_deadline_ms := int(ceil(need_real_sec * 1500.0)) + 3000
 	while guard < 500000:
 		guard += 1
 		await get_tree().process_frame
-		acc_real_sec += get_process_delta_time()
+		acc_real_sec = float(Time.get_ticks_msec() - t_start) / 1000.0
 		if d._job == null:
 			break
-		if d._job.current_layer() > layer_resumed:
+		if d._job.layer_progress > progress_resumed + 0.5:
 			break
-		if acc_real_sec >= need_real_sec:
+		if Time.get_ticks_msec() - t_start >= hard_deadline_ms:
 			break
+	var progress_now: float = d._job.layer_progress if d._job != null else 0.0
 	var layer_now: int = d._job.current_layer() if d._job != null else -1
-	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑了 %d 帧 / %.1f 秒（要 %.1f 秒跨一层）：第 %d -> %d 层"
-		% [recovery_at_resume, guard, acc_real_sec, need_real_sec, layer_resumed, layer_now])
-	if layer_now <= layer_resumed:
+	print("[repair] 恢复空窗 %.0f 游戏秒结束后跑了 %d 帧 / %.1f 秒（要 %.1f 秒跨一层）：进度 %.1f -> %.1f（层 %d -> %d）"
+		% [recovery_at_resume, guard, acc_real_sec, need_real_sec, progress_resumed, progress_now, layer_resumed, layer_now])
+	if progress_now <= progress_resumed + 0.01:
 		print("[repair] 失败：维修后任务没有继续推进")
 		ok = false
 
@@ -1933,7 +1971,7 @@ func _verify_postproc_bench() -> void:
 	print("[bench] 组数(1..5)=%s  点击上限=%d（ROADMAP S4 spike 指标要求 ≤ %d）" % [
 		str([2, 3, 4, 5, 5]), int(stats.get("clicks_max", 0)),
 		PostProc.TARGET_CLICKS_MAX])
-	print("[bench] 误击率阈值=%.0f%%  报废概率=%.0f%%  实测报废率=%.1f%%  平均误击率=%.0f%%" % [
+	print("[bench] 误击率=误击÷总彩块数  阈值=%.0f%%  报废概率=%.0f%%  实测报废率=%.1f%%  平均误击率=%.0f%%" % [
 		PostProc.MISCLICK_RATIO_THRESHOLD * 100.0,
 		PostProc.SCRAP_PROBABILITY * 100.0,
 		float(stats.get("scrap_rate", 0.0)) * 100.0,
