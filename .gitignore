@@ -44,6 +44,10 @@ __pycache__/
 .tmp/
 _scratch/
 _*.log
+# 门禁临时输出（tools/run_gates.py 与手动验证时写的 _xxx.txt / _xxx.err）
+# 只匹配仓库根目录下的下划线前缀文本，避免误伤源码/文档
+/_*.txt
+/_*.err
 
 #.3D模型
 *.3mf
