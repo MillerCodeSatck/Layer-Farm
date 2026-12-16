@@ -1904,32 +1904,47 @@ func _run_postproc_spike() -> void:
 ## == 两条判据，出处不同 ==
 ##   · 单件耗时 **3—8 秒** —— **GDD §10.1** 的「后处理单件耗时」
 ##   · 每件点击数 **≤ 5** —— **ROADMAP S4 spike 指标表**（不是 GDD 判据）
-## 这里用参数模型（每块支撑 1 次点击 × 人工反应时间）跑 200 次，看分布。
+## 这里用参数模型（**每拆一组 1 次有效点击** × 人工反应时间 + 误击 + 50% 报废）跑 200 次。
+##
+## == 第 2 轮改了什么 ==
+## 第 1 轮「1 块 1 击」难度 5 = 16 击 → clicks_max 爆表。第 2 轮改成
+## **一次点击拆一个同色组**：点击数恒等于组数（2—5），难度改由「误击风险」体现；
+## 误击率 > 30% → 50% 概率报废（整件重来，耗时累加）。
 ##
 ## == 它不是什么 ==
 ## 不是手感测试，也不验证"质检/分拣"。手感只能人连做 50 次自己判断。
-## 它抓的是"参数定得太离谱"——例如 1 块 1 击的灰盒在难度 5 下要 16 击，
-## 那就超出 spike 指标，得在投入 15 天之前改灰盒设计（或砍）。
 ##
-## ⚠ 这个结论**对 `ms_per_click` 敏感**（默认 700ms 是自己拍的，不是实测）。
-## 真人试玩量出来的值用 `--bench-ms-per-click=N` 覆盖。
+## ⚠ 这个结论**对 `ms_per_group` 敏感**（默认 900ms 是自己拍的，不是实测）。
+## 真人试玩量出来的值用 `--bench-ms-per-group=N` 覆盖。
 func _verify_postproc_bench() -> void:
-	var ms := PostProc.MS_PER_CLICK
+	var ms := PostProc.MS_PER_GROUP
 	for a in OS.get_cmdline_user_args():
-		if a.begins_with("--bench-ms-per-click="):
+		if a.begins_with("--bench-ms-per-group="):
+			ms = max(1.0, float(a.get_slice("=", 1)))
+		elif a.begins_with("--bench-ms-per-click="):
 			ms = max(1.0, float(a.get_slice("=", 1)))
 	var res: Array = PostProcSpike.run_bench(200, ms)
 	var stats: Dictionary = res[0]
 	var judge: Array = res[1]
-	print("[bench] n=%d  ms/click=%.0f  base=%.0fms" % [
-		int(stats.get("n", 0)), ms, PostProc.MS_PER_ITEM_BASE])
+	print("[bench] n=%d  ms/group=%.0f  base=%.0fms  misclick=%.0fms" % [
+		int(stats.get("n", 0)), ms, PostProc.MS_PER_ITEM_BASE,
+		PostProc.MS_PER_MISCLICK])
 	print("[bench] 难度分布(1..5)=%s" % str(stats.get("difficulty_counts", [])))
+	print("[bench] 组数(1..5)=%s  点击上限=%d（ROADMAP S4 spike 指标要求 ≤ %d）" % [
+		str([2, 3, 4, 5, 5]), int(stats.get("clicks_max", 0)),
+		PostProc.TARGET_CLICKS_MAX])
+	print("[bench] 误击率阈值=%.0f%%  报废概率=%.0f%%  实测报废率=%.1f%%  平均误击率=%.0f%%" % [
+		PostProc.MISCLICK_RATIO_THRESHOLD * 100.0,
+		PostProc.SCRAP_PROBABILITY * 100.0,
+		float(stats.get("scrap_rate", 0.0)) * 100.0,
+		float(stats.get("misclick_ratio_mean", 0.0)) * 100.0])
+	print("[bench] 报废浪费总时长=%.0fms（%d 次报废，不进 P90）" % [
+		float(stats.get("wasted_ms_total", 0.0)),
+		int(round(float(stats.get("scrap_rate", 0.0)) * float(stats.get("n", 0))))])
 	print("[bench] min=%.0fms  median=%.0fms  mean=%.0fms  p90=%.0fms  max=%.0fms" % [
 		float(stats.get("min", 0.0)), float(stats.get("median", 0.0)),
 		float(stats.get("mean", 0.0)), float(stats.get("p90", 0.0)),
 		float(stats.get("max", 0.0))])
-	print("[bench] 每件点击数上限=%d（ROADMAP S4 spike 指标要求 ≤ %d）" % [
-		int(stats.get("clicks_max", 0)), PostProc.TARGET_CLICKS_MAX])
 	var ok: bool = bool(judge[0])
 	print("[bench] 结论=%s %s" % ["OK" if ok else "FAIL", str(judge[1])])
 	get_tree().quit(0 if ok else 1)

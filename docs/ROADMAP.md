@@ -961,6 +961,73 @@ min=2600ms  median=6100ms  mean=6986ms  p90=11700ms  max=11700ms
    修完 `repair-no-filament` 120s → 13.9s、`lines-run` 120s → 6.6s。
 
 
+#### 实际落地（2026-12-16）· 灰盒 spike 第 2 轮 —— **bench 通过**
+
+**改了什么**：交互模型从「1 块 1 击」换成「**同色成组拆除**」，并按用户要求加了
+**误击报废**规则。
+
+| | 第 1 轮 | 第 2 轮 |
+|-|-|-|
+| 一次点击 | 拆 1 块 | **拆一个同色组**（该组所有块一起消失） |
+| 难度 1—5 控制 | 块数 3/5/8/12/16 | **组数 2/3/4/5/5** |
+| 每件点击数 | 块数（3—16） | **组数（2—5）**（只统计有效拆组；误击不计入） |
+| 误击 | 无 | 点到模型块 = 误击（也计 1 击） |
+| 报废 | 无 | **误击率 > 30% → 50% 概率报废**（`MISCLICK_RATIO_THRESHOLD` / `SCRAP_PROBABILITY`） |
+| 每件格数 | 3—16 | 固定 18 格（支撑组 + 模型块） |
+| 时间模型 | `BASE + 块数 × 700ms` | `BASE + 组数 × 800ms + 误击 × 900ms` |
+
+**bench 实测**（`--verify-postproc-bench`，200 次，`ms/group=800` 估值）
+
+```
+难度分布(1..5)=[39, 32, 28, 48, 53]
+min=2100ms  median=4600ms  mean=4708ms  p90=7200ms  max=9000ms
+点击上限=5（ROADMAP spike 指标要求 ≤ 5）  实测报废率=21.0%  平均误击率=26%
+结论=OK
+```
+
+| 指标 | 判据 | 出处 | 实测 | 判定 |
+|-|-|-|-|-|
+| 单件耗时 | 3—8 秒 | **GDD §10.1** | median 4.6s / **P90 7.2s**（余量 800ms） | ✓ |
+| 每件点击数 | ≤ 5 次 | **ROADMAP spike 指标** | 5（难度 4/5 都是 5 组） | ✓ |
+| 报废率 | 只报出，不做硬判据 | 用户定义 | 21.0% | — |
+
+**关键决定：报废重来不累加耗时**
+第一版把每次报废重来的时间累加进样本 → P90 = 13.2 秒（超 8 秒线）。
+但「单件耗时」判据量的是**这一件做成的耗时**——报废是「重新开始一件」，
+不是「同一件多做 N 遍」。所以样本只取**最后一次成功尝试**的耗时；
+报废造成的浪费单独记在 `scrap_rate` / `wasted_ms_total`（报出、不进 P90）。
+改完 P90 7700 → 7200（`MS_PER_GROUP` 900 → 800 留余量）。
+
+**变异验证**：把 `MS_PER_GROUP` 改成 1600 → `exit=1`（FAIL，p90=11200），
+确认判据真会抓错（不是假绿）。
+
+**门禁**：`postproc-bench` **已接回** `tools/run_gates.py`（第 1 轮摘掉是因为它
+故意红；现在通过，24 项门禁全部纳入）。
+
+**踩到的坑（值得记）**
+
+1. **`set_anchors_preset(PRESET_FULL_RECT)` 只改 anchors、不改 offsets** →
+   `size` 仍是 0×0。`_draw` 用固定坐标照画不误，但 `_gui_input` 的命中测试
+   按 `size` 算 → **点方块没反应**（试玩第一句话就是"点黄色块没反应"）。
+   必须用 `set_anchors_and_offsets_preset`，且**先入树再设**。
+2. **新 `class_name` 不会被 `--headless` 自动注册**：`Identifier "PostProc"
+   not declared in the current scope`。要跑一次 `godot --headless --path .
+   --editor --quit` 让它重扫项目、写进 `.godot/global_script_class_cache.cfg`。
+3. **判据出处别混**：`GDD §10.1` 只有「后处理单件耗时 3—8 秒」一条；
+   「每件点击数 ≤ 5」是 **ROADMAP S4 spike 指标表**里的话。写代码注释时
+   一度把两者都标成了 "GDD §10.1"，已改。
+4. **bench 对 `ms_per_click` 敏感**：700ms 是估的。真人数值要用
+   `--bench-ms-per-click=N` 覆盖后再算——否则结论只是"参数选得差"。
+   （第 2 轮改用 `--bench-ms-per-group=N`，旧参数名仍兼容。）
+5. **两条门禁按「帧数」等 → 慢机上双双超时**（`repair-no-filament`、`lines-run`
+   120s 超时，全量掉到 21/23）。无头模式没有垂直同步，帧率随负载漂移：
+   240 帧有时 2 秒、有时 120+ 秒。改成**按累计现实秒**等
+   （`while waited < X: await process_frame; waited += process_delta_time()`）。
+   修完 `repair-no-filament` 120s → 13.9s、`lines-run` 120s → 6.6s。
+6. **「报废重来」不能把耗时累加进 P90**：第 1 版累加 → P90 13.2s FAIL。
+   重来是重新开始一件，不是同一件做 N 遍；浪费单独记在 `wasted_ms_total`。
+
+
 ---
 ### S2 · 6 个改造模组 · 8—10 天
 

@@ -6,10 +6,13 @@
 ## 整片 S4 降级或砍掉——所以这个文件必须**便宜、可弃、不粘在主流程上**。
 ## 全部用 `ColorRect`/`_draw()` 的矩形块代替美术；无音效、无计分、无失败。
 ##
-## == 怎么玩 ==
-## 一块面板上铺着"模型"（暗色格子）与"支撑"（亮色小块）。
-## **点掉所有支撑** = 拆完一件。之后立刻换下一件（随机难度），
-## 屏幕上只留三个数字：第几件、这一件点了几次、这一件花了多久。
+## == 怎么玩（第 2 轮：同色成组拆除 + 误击报废）==
+## 一块格板上铺着 18 格：
+##   · **支撑组**（彩色块）—— 每组是一串同色块，**点组内任意一块 → 整组消失**
+##   · **模型块**（暗色）—— 点到 = **误击**（也算 1 击，但没有东西被拆掉）
+## **拆完全部组** = 拆完一件。
+## 如果这一件的**误击率 > 30%**（误击 ÷ 总点击），有 **50% 概率报废** → 整件重来。
+## 屏幕上只留几个数字：第几件、点击、误击率、耗时、报废次数。
 ##
 ## == 怎么跑 ==
 ##   · 可玩：`godot --path . -- --postproc-spike`（窗口模式，手动点）
@@ -27,27 +30,39 @@ const PANEL_H := 420.0
 ## 格子边长与间距
 const CELL := 46.0
 const GAP := 6.0
-## 颜色：模型 / 支撑 / 已拆 / 背景
+## 颜色：模型 / 已拆 / 背景
 const COLOR_MODEL := Color(0.35, 0.38, 0.42)
-const COLOR_SUPPORT := Color(0.95, 0.78, 0.25)
 const COLOR_REMOVED := Color(0.16, 0.18, 0.20)
 const COLOR_BG := Color(0.10, 0.11, 0.13)
+## 支撑组的调色板（组数 ≤ 5，所以 5 色够用；难度 5 故意用相近色）
+const GROUP_COLORS := [
+	Color(0.95, 0.78, 0.25),   # 黄
+	Color(0.30, 0.75, 0.95),   # 青
+	Color(0.95, 0.45, 0.40),   # 红
+	Color(0.55, 0.90, 0.45),   # 绿
+	Color(0.80, 0.55, 0.95),   # 紫
+]
 ## 面板在窗口中的左上角（居中摆放，由 _ready 算）
 var _origin := Vector2(20.0, 60.0)
 
-## 这一件：哪些格子是支撑（true=还没拆的支撑）
+## 每一格：它的组号（-1 = 模型块）
+var _cell_group: Array[int] = []
+var _cell_removed: Array[bool] = []
 var _blocks: Array[Rect2] = []
-var _support_flags: Array[bool] = []
-var _support_removed: Array[bool] = []
+## 这一件：还有几个组没拆
+var _groups_left: int = 0
 ## 本件的状态
 var _difficulty: int = 3
 var _clicks: int = 0
+var _misclicks: int = 0
 var _elapsed_ms: float = 0.0
 var _item_done: bool = false
+var _item_scrapped: bool = false
 var _item_index: int = 0
 ## 累计记录（供手工试玩时看）
 var _done_ms: Array[float] = []
 var _done_clicks: Array[int] = []
+var _done_scrap: int = 0
 ## bench 模式：不开窗口循环，由 `run_bench()` 驱动
 var _bench_mode: bool = false
 
@@ -69,55 +84,74 @@ func _start_item() -> void:
 	_difficulty = rng.randi_range(1, 5)
 	_build_layout(_difficulty)
 	_clicks = 0
+	_misclicks = 0
 	_elapsed_ms = 0.0
 	_item_done = false
+	_item_scrapped = false
 	_item_index += 1
 	queue_redraw()
 
 
-## 按难度摆格子：在 12×6 的网格里随机挑 n 个位置当支撑。
+## 按难度摆格子：18 格，先分给 `groups` 个组（每组尽量等分），
+## 剩下的格子当模型块（误击区）。
 func _build_layout(difficulty: int) -> void:
+	_cell_group.clear()
+	_cell_removed.clear()
 	_blocks.clear()
-	_support_flags.clear()
-	_support_removed.clear()
-	var n := PostProc.supports_blocks(difficulty)
+	var groups := PostProc.supports_groups(difficulty)
+	_groups_left = groups
 	var cols := int(minf(12.0, floor((PANEL_W - GAP) / (CELL + GAP))))
 	var rows := int(minf(6.0, floor((PANEL_H - GAP) / (CELL + GAP))))
+	var total := mini(cols * rows, PostProc.CELLS_PER_ITEM)
 	var cells: Array[Vector2i] = []
 	for r in rows:
 		for c in cols:
 			cells.append(Vector2i(c, r))
 	cells.shuffle()
-	for i in cells.size():
+	# 先把格子铺满（前 total 个），组号按 round-robin 分配，剩余 = 模型块
+	var support_cells := total - int(round(float(total) * PostProc.misclick_rate(difficulty)))
+	support_cells = clampi(support_cells, groups, total)
+	for i in total:
 		var p: Vector2i = cells[i]
 		var rect := Rect2(_origin + Vector2(p.x * (CELL + GAP), p.y * (CELL + GAP)),
 				Vector2(CELL, CELL))
 		_blocks.append(rect)
-		_support_flags.append(i < n)
-		_support_removed.append(false)
+		if i < support_cells:
+			_cell_group.append(i % groups)
+		else:
+			_cell_group.append(-1)
+		_cell_removed.append(false)
+
+
+## 这一格的颜色（组色 / 模型色 / 已拆）。
+func _cell_color(i: int) -> Color:
+	if _cell_removed[i]:
+		return COLOR_REMOVED
+	var g := _cell_group[i]
+	if g < 0:
+		return COLOR_MODEL
+	return GROUP_COLORS[g % GROUP_COLORS.size()]
 
 
 func _draw() -> void:
 	draw_rect(Rect2(Vector2.ZERO, size), COLOR_BG)
 	for i in _blocks.size():
-		var rect: Rect2 = _blocks[i]
-		if _support_flags[i]:
-			if _support_removed[i]:
-				draw_rect(rect, COLOR_REMOVED)
-			else:
-				draw_rect(rect, COLOR_SUPPORT)
-		else:
-			draw_rect(rect, COLOR_MODEL)
-	# 文字：第几件 / 点击 / 耗时
+		draw_rect(_blocks[i], _cell_color(i))
 	var font := ThemeDB.fallback_font
-	var status := "第 %d 件   难度 %d   点击 %d   %.0fms" % [
-		_item_index, _difficulty, _clicks, _elapsed_ms]
+	var ratio := float(_misclicks) / float(maxi(1, _clicks))
+	var status := "第 %d 件   难度 %d   点击 %d   误击 %d(%.0f%%)   %.0fms   报废 %d" % [
+		_item_index, _difficulty, _clicks, _misclicks, ratio * 100.0,
+		_elapsed_ms, _done_scrap]
 	draw_string(font, Vector2(_origin.x, _origin.y - 18.0), status,
-			HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color.WHITE)
-	if _item_done:
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color.WHITE)
+	if _item_done or _item_scrapped:
+		var msg := "拆完！点一下继续下一件"
+		var col := Color(0.6, 0.95, 0.6)
+		if _item_scrapped:
+			msg = "误击率 %.0f%% > 30%% → 50%% 概率报废！点一下重来" % (ratio * 100.0)
+			col = Color(0.95, 0.45, 0.40)
 		draw_string(font, Vector2(_origin.x, _origin.y + PANEL_H + 28.0),
-				"拆完！点一下继续下一件", HORIZONTAL_ALIGNMENT_LEFT, -1, 18,
-				Color(0.6, 0.95, 0.6))
+				msg, HORIZONTAL_ALIGNMENT_LEFT, -1, 18, col)
 
 
 func _gui_input(event: InputEvent) -> void:
@@ -127,30 +161,49 @@ func _gui_input(event: InputEvent) -> void:
 		_click_at((event as InputEventMouseButton).position)
 
 
-## 一次点击的落点处理。**拆支撑的唯一动作**。
+## 一次点击的落点处理。
 func _click_at(pos: Vector2) -> void:
-	if _item_done:
+	if _item_done or _item_scrapped:
 		# 结算这一件
 		_done_ms.append(_elapsed_ms)
 		_done_clicks.append(_clicks)
+		if _item_scrapped:
+			_done_scrap += 1
 		_start_item()
 		return
 	_clicks += 1
+	var hit_group := -2  # -2 = 没点到任何格子
 	for i in _blocks.size():
-		if _support_flags[i] and not _support_removed[i] and _blocks[i].has_point(pos):
-			_support_removed[i] = true
+		if _cell_removed[i]:
+			continue
+		if _blocks[i].has_point(pos):
+			hit_group = _cell_group[i]
 			break
-	var remain := 0
-	for i in _blocks.size():
-		if _support_flags[i] and not _support_removed[i]:
-			remain += 1
-	if remain == 0:
+	if hit_group == -2:
+		_misclicks += 1  # 点到空白
+	elif hit_group == -1:
+		_misclicks += 1  # 点到模型块（误击）
+	else:
+		# 点到某一组 → 整组消失
+		for i in _cell_group.size():
+			if _cell_group[i] == hit_group:
+				_cell_removed[i] = true
+		_groups_left -= 1
+	# 拆完全部组 → 完成；否则检查误击率是否触发报废
+	if _groups_left <= 0:
 		_item_done = true
+	else:
+		var ratio := float(_misclicks) / float(maxi(1, _clicks))
+		if ratio > PostProc.MISCLICK_RATIO_THRESHOLD:
+			var rng := RandomNumberGenerator.new()
+			rng.randomize()
+			if rng.randf() < PostProc.SCRAP_PROBABILITY:
+				_item_scrapped = true
 	queue_redraw()
 
 
 func _process(delta: float) -> void:
-	if _bench_mode or _item_done:
+	if _bench_mode or _item_done or _item_scrapped:
 		return
 	_elapsed_ms += delta * 1000.0
 	queue_redraw()
@@ -159,8 +212,8 @@ func _process(delta: float) -> void:
 ## PR：把 bench 的 200 次结果跑出来。返回 [stats, [通过,理由]]。
 ## 由 `p1_verify._verify_postproc_bench()` 调用。
 ##
-## `ms_per_click` 可覆盖——真人试玩时用秒表量一次"点一下要多久"填进来，
-## 得到的分布比默认 700ms 更可信（spike 的结论就靠这个数字）。
-static func run_bench(n: int = 200, ms_per_click: float = PostProc.MS_PER_CLICK) -> Array:
-	var stats := PostProc.bench_with(n, ms_per_click, [1, 1, 1, 1, 1], 20261215)
+## `ms_per_group` 可覆盖——真人试玩时用秒表量一次"拆一组要多久"填进来，
+## 得到的分布比默认 900ms 更可信（spike 的结论就靠这个数字）。
+static func run_bench(n: int = 200, ms_per_group: float = PostProc.MS_PER_GROUP) -> Array:
+	var stats := PostProc.bench_with(n, ms_per_group, [1, 1, 1, 1, 1], 20261215)
 	return [stats, PostProc.bench_judge(stats)]

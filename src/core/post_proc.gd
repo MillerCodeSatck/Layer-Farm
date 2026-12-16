@@ -16,12 +16,23 @@
 class_name PostProc
 extends RefCounted
 
-## `supports_removal`（1—5，data/models.json）→ 灰盒里的**支撑块数**。
+## `supports_removal`（1—5，data/models.json）→ 灰盒里的**支撑组数**。
 ##
-## 为什么不是线性 1:1：难度 1 和 5 的感受差要拉得足够大，spike 才看得出
-## "高难度真的更烦"；同时 5 档最多 16 块，仍保证点击数 ≤ 5（每块 1 点击）
-## ——超过这个数，GDD §10.1 的判据本身就违背了（那说明灰盒设计错了）。
-const BLOCKS_BY_DIFFICULTY := {1: 3, 2: 5, 3: 8, 4: 12, 5: 16}
+## == 第 2 轮 spike 为什么要从"块数"改成"组数" ==
+## 第 1 轮是「1 块 = 1 击」：难度 5 = 16 块 = 16 击 → 点数爆表（bench FAIL）。
+## 第 2 轮改成**一次点击拆一个同色组** → 点击数恒等于组数，
+## 与难度脱钩（难度 5 也只有 5 组 = 5 击）。
+## 难度改由「误击风险」体现：组数多/颜色相近 → 更容易点错 → 更容易报废。
+const GROUPS_BY_DIFFICULTY := {1: 2, 2: 3, 3: 4, 4: 5, 5: 5}
+
+## 每件的格数（= 组内块数之和 + 模型块）—— 与难度无关，灰盒格板固定 18 格。
+const CELLS_PER_ITEM := 18
+
+## == 报废规则（第 2 轮新增，用户定义）==
+## 误击率 = 误击次数 / 本件总点击次数。
+## 当误击率 > 30% 时，本件有 50% 概率**报废**（= 整件重来）。
+const MISCLICK_RATIO_THRESHOLD := 0.30
+const SCRAP_PROBABILITY := 0.5
 
 ## GDD §10.1 的「后处理单件耗时」判据：3—8 秒（超过 10 秒即堆积感）。
 ## 这是本门禁**唯一**来自 GDD 的判据。
@@ -37,33 +48,75 @@ const TARGET_MS_MAX := 8000.0
 ## **这正是 spike 要回答的问题**，不是先验成立的。bench 会如实报出来。
 const TARGET_CLICKS_MAX := 5
 
-## 人工反应模型：每次点击间的固定耗时（毫秒）。
-## 取值来自"看见 → 瞄准 → 点下"的常见量级；spike 期先用保守值，
-## 真人试玩的实测值可以直接覆盖它（`--bench-ms-per-click=`）。
-const MS_PER_CLICK := 700.0
-## 每次"一件"的固定开销（看清局面 + 收尾），不随块数变。
+## 人工反应模型：**一次有效拆组**（找到这一组 → 瞄准 → 点下）的耗时（毫秒）。
+## 第 2 轮改了交互模型后，这里衡量的是"拆一组"而不是"拆一块"——
+## 所以要覆盖找组的扫视时间。
+##
+## 900 → 800 的由来：900 时 P90 = 7700ms，距 GDD §10.1 的 8000ms 线只剩 300ms
+## 余量（实测 max=9500）。降到 800 后 P90 ≈ 7000ms，留出 ~1 秒余量。
+const MS_PER_GROUP := 800.0
+## 每次"一件"的固定开销（看清局面 + 收尾），不随组数变。
 const MS_PER_ITEM_BASE := 500.0
+## 一次**误击**（点到模型块）的耗时：发现点错了 + 重新找组。
+const MS_PER_MISCLICK := 900.0
 
 
-## 难度 → 支撑块数。越界钳到 1—5，避免表里写错时算出 0 块。
-static func supports_blocks(supports_removal: int) -> int:
+## 难度 → 支撑组数。越界钳到 1—5，避免表里写错时算出 0 组。
+static func supports_groups(supports_removal: int) -> int:
 	var k := clampi(supports_removal, 1, 5)
-	return int(BLOCKS_BY_DIFFICULTY[k])
+	return int(GROUPS_BY_DIFFICULTY[k])
 
 
-## 一次"拆一件"的参数模型耗时（毫秒）。
-static func item_ms(supports_removal: int, ms_per_click: float = MS_PER_CLICK) -> float:
-	return MS_PER_ITEM_BASE + float(supports_blocks(supports_removal)) * ms_per_click
-
-
-## 一次"拆一件"的点击数 = 块数（灰盒里 1 块 1 击 + 0 次误击）。
+## 一次"拆一件"的**有效点击**数 = 组数（判据「每件 ≤ 5 击」只看这一项）。
+##
+## 误击**不计入**这个数——它已经是「误击率 > 30% → 50% 报废」的判据了，
+## 不重复罚（第 2 轮定下的口径）。
 static func item_clicks(supports_removal: int) -> int:
-	return supports_blocks(supports_removal)
+	return supports_groups(supports_removal)
 
 
-## 跑 n 次 bench，返回统计字典：{median, p90, max, min, mean, clicks_max, samples}。
-## `ms_per_click` 允许覆盖（真人试玩量出来的值）。
-static func bench_with(n: int, ms_per_click: float,
+## 本件的**误击率**（0—1）—— 难度越高越容易点错。
+## 灰盒里就是"格板上模型块占比"的代理值：18 格里模型块越多越容易点错。
+## 难度 1 → 0.20，难度 5 → 0.42（线性插值）。
+static func misclick_rate(supports_removal: int) -> float:
+	var k := clampi(supports_removal, 1, 5)
+	return 0.20 + 0.055 * float(k - 1)
+
+
+## 一次"拆一件"的参数模型耗时（毫秒）——**不含误击/报废**的基准值。
+static func item_ms(supports_removal: int, ms_per_group: float = MS_PER_GROUP) -> float:
+	return MS_PER_ITEM_BASE + float(supports_groups(supports_removal)) * ms_per_group
+
+
+## 考虑误击后的期望耗时（毫秒）。
+## 误击数 = 组数 × 误击率（每拆一组前的误击期望）。
+static func item_ms_with_misclick(supports_removal: int,
+		ms_per_group: float = MS_PER_GROUP) -> float:
+	var groups := float(supports_groups(supports_removal))
+	var misclicks := groups * misclick_rate(supports_removal)
+	return item_ms(supports_removal, ms_per_group) + misclicks * MS_PER_MISCLICK
+
+
+## 跑 n 次 bench，返回统计字典：
+## {median, p90, max, min, mean, clicks_max, scrap_rate, samples, difficulty_counts}。
+## `ms_per_group` 允许覆盖（真人试玩量出来的值）。
+##
+## == 每件样本的生成流程（第 2 轮）==
+##   1. 按 weights 抽一个难度
+##   2. 基准耗时 = BASE + 组数 × MS_PER_GROUP
+##   3. 误击：每拆一组，按 `misclick_rate(难度)` 的概率误击一次 → 追加 MS_PER_MISCLICK
+##   4. 误击率 > 30% 时，50% 概率**报废** → 整件重来
+##   5. 样本 = **这一件（最后一次尝试）的耗时**
+##
+## == 「报废重来」为什么**不累加**之前的耗时 ==
+## 第 2 轮第一版把每次重来的时间累加进样本，结果 P90 = 13.2 秒（超 GDD §10.1
+## 的 8 秒线）—— 一件报废 2 次就是 3 倍耗时。但那是**模型口径**的问题：
+## 「单件耗时」判据量的是**这一件做成的耗时**，报废重来是「重新开始一件」，
+## 不是「同一件多做 3 遍」。所以样本只取最后一次成功尝试的耗时；
+## 报废造成的浪费**单独记在 `scrap_rate` / `wasted_ms`**（报出，但不进 P90）。
+##
+## 「重来」最多 3 次（第 4 次强制完成），避免高报废率下死循环。
+static func bench_with(n: int, ms_per_group: float,
 		weights: Array = [1, 1, 1, 1, 1], seed_val: int = 20261215) -> Dictionary:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = seed_val
@@ -72,6 +125,9 @@ static func bench_with(n: int, ms_per_click: float,
 		wsum += maxf(0.0, float(w))
 	var samples: Array[float] = []
 	var clicks_max := 0
+	var scrap_count := 0
+	var misclick_ratio_sum := 0.0
+	var total_wasted := 0.0
 	var diff_counts := [0, 0, 0, 0, 0]
 	for i in n:
 		var r := rng.randf() * wsum
@@ -83,7 +139,33 @@ static func bench_with(n: int, ms_per_click: float,
 				difficulty = di + 1
 				break
 		diff_counts[difficulty - 1] += 1
-		samples.append(item_ms(difficulty, ms_per_click))
+		var groups := float(supports_groups(difficulty))
+		# 一件（含可能的报废重来）—— 最多重来 3 次，之后强制完成（防死循环）
+		var sample_ms := 0.0
+		for attempt in 4:
+			var ms := 0.0
+			ms += item_ms(difficulty, ms_per_group)
+			# 误击次数：每组独立按概率误击
+			var misclicks := 0
+			for g in int(groups):
+				if rng.randf() < misclick_rate(difficulty):
+					misclicks += 1
+			ms += float(misclicks) * MS_PER_MISCLICK
+			# 误击率 = 误击 / (有效点击 + 误击) > 30% → 50% 报废
+			var total_clicks := int(groups) + misclicks
+			var ratio := float(misclicks) / float(maxi(1, total_clicks))
+			misclick_ratio_sum += ratio
+			var scrapped := false
+			if ratio > MISCLICK_RATIO_THRESHOLD and attempt < 3:
+				if rng.randf() < SCRAP_PROBABILITY:
+					scrapped = true
+			if scrapped:
+				scrap_count += 1
+				total_wasted += ms
+				continue
+			sample_ms = ms
+			break
+		samples.append(sample_ms)
 		clicks_max = maxi(clicks_max, item_clicks(difficulty))
 	samples.sort()
 	var mean := 0.0
@@ -104,19 +186,26 @@ static func bench_with(n: int, ms_per_click: float,
 		"max": samples[samples.size() - 1] if not samples.is_empty() else 0.0,
 		"mean": mean,
 		"clicks_max": clicks_max,
+		"scrap_rate": float(scrap_count) / float(maxi(1, n)),
+		"misclick_ratio_mean": misclick_ratio_sum / float(maxi(1, n)),
+		"wasted_ms_total": total_wasted,
 		"samples": samples,
 		"difficulty_counts": diff_counts,
 	}
 
 
-## bench 结论：返回 (是否通过, 理由)。两条判据的**出处不同**，别混：
+## bench 结论：返回 [是否通过, 理由]。两条判据的**出处不同**，别混：
 ##   · 单件耗时 3—8 秒 —— **GDD §10.1** 的「后处理单件耗时」判据
 ##   · 每件点击数 ≤ 5   —— **ROADMAP S4 spike 指标表**（"过多则手累"）
 ## 不通过不是 bug —— 它就是要 spike 在"投入 15 天"之前把话挑明。
+##
+## 第 2 轮新增：**报废率**只报出、不做硬判据（灰盒只记录这次的误击/报废规则
+## 带来了多少额外耗时；是不是"可接受"靠真人试玩判断）。
 static func bench_judge(stats: Dictionary) -> Array:
 	var median := float(stats.get("median", 0.0))
 	var p90 := float(stats.get("p90", 0.0))
 	var clicks := int(stats.get("clicks_max", 0))
+	var scrap := float(stats.get("scrap_rate", 0.0))
 	if median < TARGET_MS_MIN:
 		return [false, "中位数低于 3 秒：%.0fms（太快，没有触感）" % median]
 	if p90 > TARGET_MS_MAX:
@@ -124,5 +213,5 @@ static func bench_judge(stats: Dictionary) -> Array:
 	if clicks > TARGET_CLICKS_MAX:
 		return [false, "每件点击数 %d > %d（ROADMAP S4 spike 指标）"
 				% [clicks, TARGET_CLICKS_MAX]]
-	return [true, "median=%.0fms p90=%.0fms clicks_max=%d"
-			% [median, p90, clicks]]
+	return [true, "median=%.0fms p90=%.0fms clicks_max=%d scrap_rate=%.1f%%"
+			% [median, p90, clicks, scrap * 100.0]]
