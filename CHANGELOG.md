@@ -5,6 +5,34 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S4 · 后处理「一步附加判定」（质检）——ROADMAP 的降级条款落地
+
+**改了什么**：ROADMAP S4 原文「**质检 / 分拣两道工序降级为『拆支撑后一步附加判定』**，
+完整三工序留到 EA」。这一轮把这一步判定接上了：拆完支撑 → 判一次 → 过了全额、
+没过按 `POSTPROC_FAIL_PAY_RATIO` 压价。**不新增点击、不弹第二道小游戏**
+（每多一道要玩家点一遍的工序就多一份重复感，GDD 风险 3）。
+
+| 文件 | 改动 |
+|-|-|
+| `src/core/post_proc.gd` | 新增 `INSPECTION_BUDGET_FACTOR = 2.0`、`enum Inspection { PASS, MISC, SLOW }`、`inspection_budget_ms(难度)`、`inspection_verdict(误击数, 耗时, 难度)` |
+| `src/ui/p1_demo.gd` | `_on_postproc_item_finished` 里拆完支撑后跑质检；`_settle_order` 按结论压价（`_postproc_inspection_passed` / `_postproc_inspection_note`）；结算文字追加「质检不过的原因」；结论用完即弃（结算后复位）；新增 `_last_postproc_inspection_passed/note` 存档版供门禁可读 |
+| `src/ui/p1_verify.gd` | `--verify-postproc-flow` 扩到 7 条断言（新增 ⑤ 质检通过不压价、⑥ 质检不过压价且**照样结算**）；步骤⑥ 用 `OrderSettlement.deliver` 独立算一遍全额，断言「实得 == 全额 × 0.5」 |
+| `tests/run_tests.gd` | 新增 `_test_postproc_inspection`（9 条断言：过 / 误击超线 / 超时 / 预算随难度 / `auto_quality`） |
+
+**判据**（`PostProc.inspection_verdict`）
+- 误击率 ≤ `MISCLICK_RATIO_THRESHOLD`(30%) 且 耗时 ≤ `inspection_budget_ms(难度)`
+  （= `item_ms_with_misclick(难度) × 2.0`）→ 通过；
+- 先误击后耗时：两者都不过时报更硬的「误击」。
+- 2 倍余量是刻意的——这一步是「给玩家一个会被注意到的反馈」，不是制造挫败感。
+
+**验证**
+- `run_gates.py` **26/26 通过**（233.6s，RC=0；`postproc-flow` 90.9s）
+- 单元测试 **670/670**（+9）
+- **变异验证**：把 `_settle_order` 里那行压价 `if` 改成 `if false:` →
+  门禁报 `失败：质检不过却没打折（全额 171 × 0.50 应为 85，实得 171）`，`结论=FAIL`。
+
+---
+
 ### S4 · 后处理接进主流程（`--verify-postproc-flow`）
 
 **改了什么**：`PRINTING → DONE → [待后处理] → 拆支撑 → 结算` 这条链路

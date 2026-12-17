@@ -69,6 +69,24 @@ var _postproc_panel: PostProcSpike = null
 var _postproc_difficulty: int = 1
 ## S4：读档恢复出的「待后处理」标记（`_load_or_new_game` 设，`_ready` 用它开面板）。
 var _postproc_pending_on_load: bool = false
+## S4：拆支撑之后那**一步附加判定**（质检）的结果。
+##
+## == 为什么它是字段、不是 `_settle_order` 的入参 ==
+## 质检结论在 `_on_postproc_item_finished` 里算出，而结算在 `_settle_order` 里发生；
+## 两者之间隔着一次 `finish_postproc()` 与一次 `_settle_order()` 调用——
+## 把结论塞进参数会污染 `_settle_order` 的签名（它还从 `_choose_action` 的弃单
+## 与 `--verify-*` 的直调进来，那些路径**没有**质检这回事）。
+## 所以结论存成字段、并给 `_settle_order` 一个默认 `true` 的语义：
+## 没有后处理过的单（弃单 / 验收直调）当"质检已过"处理，不做任何压价。
+var _postproc_inspection_passed: bool = true
+## S4：质检不过时给玩家看的原因（"误击率 40% > 30%" / "拆支撑用了 17.3 秒 > 8.4 秒"）。
+var _postproc_inspection_note: String = ""
+## S4：**上一单**的质检结论（留给门禁 / 状态栏看）。
+## `_postproc_inspection_passed` 是「这一单还没结算的结论」——结算时用完即弃
+## （见 `_settle_order` 末尾的复位），所以结算后就查不到刚才那一单过没过。
+## 这两个字段是它的存档：结算后仍然可读。
+var _last_postproc_inspection_passed: bool = true
+var _last_postproc_inspection_note: String = ""
 
 var _state := FarmRunState.new()
 ## G3：机型定义。此前 `data/prototype/printer_p1.tres` 虽然写得很完整却**从未被加载**过
@@ -459,6 +477,9 @@ func _begin_postproc() -> void:
 	# 难度取**这份模型**的 supports_removal（不是随机）：玩家要能看出
 	# 「这件本来就难拆」而不是「我手抖」。S5 起模型是表里的一行。
 	_postproc_difficulty = Balance.model_supports_removal(line.model_id)
+	# 新一件开始 → 上一次的质检结论作废（否则上一件没过、这一件会被连坐压价）。
+	_postproc_inspection_passed = true
+	_postproc_inspection_note = ""
 	_open_postproc_panel(_postproc_difficulty)
 
 
@@ -482,7 +503,12 @@ func _open_postproc_panel(difficulty: int) -> void:
 	_refresh_status()
 
 
-## S4：拆完一件 → 收面板 → `finish_postproc()` → 才真正结算。
+## S4：拆完一件 → 收面板 → `finish_postproc()` → **一步附加判定（质检）** → 才真正结算。
+##
+## == 这一步是什么（ROADMAP S4 的降级条款） ==
+## 原文：「质检 / 分拣两道工序降级为『拆支撑后一步附加判定』，完整三工序留到 EA」。
+## 所以这里**不弹第二道小游戏、不新增点击**：拆完直接出判定结论
+## （`PostProc.inspection_verdict`），过了全额、没过按 `POSTPROC_FAIL_PAY_RATIO` 压价。
 func _on_postproc_item_finished(clicks: int, misclicks: int, elapsed_ms: float) -> void:
 	print("[postproc] 拆完：难度 %d，有效点击 %d，误击 %d，耗时 %.0fms"
 		% [_postproc_difficulty, clicks, misclicks, elapsed_ms])
@@ -490,6 +516,17 @@ func _on_postproc_item_finished(clicks: int, misclicks: int, elapsed_ms: float) 
 	var line := _state.lines[0]
 	line.finish_postproc()
 	_watching = false
+	# ---- 一步附加判定（质检）----
+	# 先判后结算：判据只用来决定"这一单的报酬打不打折"，
+	# 不改 `postproc_pending` 的语义（那条由 `finish_postproc()` 单独管）。
+	var verdict := PostProc.inspection_verdict(misclicks, elapsed_ms, _postproc_difficulty)
+	_postproc_inspection_passed = bool(verdict["passed"])
+	_postproc_inspection_note = str(verdict["summary"])
+	# 存档版（结算后仍可读，见字段说明）。
+	_last_postproc_inspection_passed = _postproc_inspection_passed
+	_last_postproc_inspection_note = _postproc_inspection_note
+	print("[postproc] 质检：%s（%s）" % [
+		"通过" if _postproc_inspection_passed else "不过", _postproc_inspection_note])
 	_last_outcome_text = ""
 	_settle_order()
 
@@ -512,6 +549,15 @@ func _settle_order() -> void:
 		return
 	var line := _state.lines[0]
 	var r := OrderSettlement.deliver(_order, _order_elapsed_h, line.tags())
+	# S4：**一步附加判定（质检）** 的后果 —— 没过就按 `POSTPROC_FAIL_PAY_RATIO` 压价。
+	# 只在「刚做过后处理」时生效（`_postproc_inspection_passed` 默认 true：
+	# 弃单 / 验收直调进来的单没有质检这回事，不做任何改动）。
+	# 与后台产线 `_settle_line` 里那条折算是**同一个常量、同一个口径**——
+	# 手动拆的那台按实际拆没拆好算，后台那几台按合格率折算。
+	if _postproc_enabled and not _postproc_inspection_passed:
+		r.payment = int(float(r.payment) * POSTPROC_FAIL_PAY_RATIO)
+		print("[postproc] 结算压价：%s → 报酬 ×%.2f = %d 元"
+			% [_postproc_inspection_note, POSTPROC_FAIL_PAY_RATIO, r.payment])
 	var paid := _state.apply_settlement(r)
 	# ⚠ G2 起**交付不再扣料**：那一卷在开工时就领掉了（Shop.start_job）。
 	# 曾经这里有一行 `Shop.consume_filament(_state)`，那是"只玩一台机耗材永远不减"
@@ -519,6 +565,9 @@ func _settle_order() -> void:
 	# 一单扣两卷，一条产线的产能在几单内就会被凭空吃掉。
 	# `_test_filament_charged_once_per_job` 会在交付路径上重复扣料时报红。
 	var text := "【%s】%s" % [_order.display_name, r.summary]
+	# S4：质检没过要让玩家**看见原因**，否则"这单怎么少了钱"只能靠猜。
+	if _postproc_enabled and not _postproc_inspection_passed:
+		text += "（%s）" % _postproc_inspection_note
 	var stats := "余额 %d，交付 %d 单（按期 %d / 超时 %d / 违约 %d）" % [
 		_state.money, _state.orders_delivered,
 		_state.orders_on_time, _state.orders_late, _state.orders_breached]
@@ -526,6 +575,10 @@ func _settle_order() -> void:
 		% [r.order.display_name, r.delivered_h, r.order.deadline_h, paid, stats])
 	# 清掉已成交的订单，再开下一单（_advance_order 会清结算文字，所以文字最后写）
 	line.order = null
+	# S4：质检结论**用完即弃**——它是「这一单」的结论，留着会污染下一单
+	# （`_postproc_inspection_passed` 默认 true 的语义就是"没有质检这回事"）。
+	_postproc_inspection_passed = true
+	_postproc_inspection_note = ""
 	# S5（G4）：交付一单 = 需求相位前进一格。这是相位**唯一**的推进点，
 	# 写在 `_advance_order` 里会被"没有在打的单"分支重复调用（见那里的说明）。
 	_state.advance_demand_phase()

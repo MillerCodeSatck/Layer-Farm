@@ -101,6 +101,8 @@ func _run_all() -> void:
 	_test_printer_speed_affects_job()
 	_test_line_bought_has_its_own_printer()
 	_test_niche_sim_matches_impl()
+	# S4：后处理「一步附加判定（质检）」的纯逻辑
+	_test_postproc_inspection()
 
 
 
@@ -1825,6 +1827,49 @@ func _test_save_tolerates_missing_fields() -> void:
 			st2, RandomNumberGenerator.new())
 	_eq(st2.filament_rolls, 7, "字符串数字应被转成整数")
 	_eq(st2.lines.size(), 1, "lines 类型错误时也要补一条产线")
+
+
+## S4：后处理「一步附加判定（质检）」的纯逻辑。
+##
+## == 为什么要测 ==
+## 这是**唯一**决定「这一单会不会被压价」的地方。它挂掉的表现是
+## "打得好好的、突然少收一半钱"——玩家只会觉得是 bug，而日志里看上去
+## 什么都没有（压价走的是 `_settle_order` 里的一个 if）。
+##
+## 三条断言钉住的是**方向**与**边界**，不是具体数值：
+##   ① 又快又准 → 过
+##   ② 误击率超线 → 不过（哪怕耗时很短）
+##   ③ 超时 → 不过（哪怕零误击）
+## 数值本身（`INSPECTION_BUDGET_FACTOR = 2.0`）是估值，不当判据。
+func _test_postproc_inspection() -> void:
+	# ① 过：0 误击 + 远低于预算的耗时
+	var v := PostProc.inspection_verdict(0, 1000.0, 3)
+	_check(bool(v["passed"]), "质检：零误击 + 1 秒 → 应通过")
+	_eq(v["code"], PostProc.Inspection.PASS, "质检：通过时 code 应为 PASS")
+
+	# ② 误击超线：难度 1 的彩块数 `support_cells(1)`，多点到超过 30%
+	var cells := PostProc.support_cells(1)
+	var too_many := int(float(cells) * PostProc.MISCLICK_RATIO_THRESHOLD) + 1
+	v = PostProc.inspection_verdict(too_many, 1000.0, 1)
+	_check(not bool(v["passed"]),
+		"质检：误击率 %.0f%% 超线 → 应不过"
+			% (PostProc.misclick_ratio(too_many, 1) * 100.0))
+	_eq(v["code"], PostProc.Inspection.MISC, "质检：误击超线时 code 应为 MISC")
+
+	# ③ 超时：零误击，但耗时 2 倍于预算
+	var budget := PostProc.inspection_budget_ms(3)
+	v = PostProc.inspection_verdict(0, budget * 2.0, 3)
+	_check(not bool(v["passed"]), "质检：耗时 2 倍于预算 → 应不过")
+	_eq(v["code"], PostProc.Inspection.SLOW, "质检：超时时 code 应为 SLOW")
+
+	# ④ 预算随难度走（难度 5 的格板本来就该多花时间）
+	_check(PostProc.inspection_budget_ms(5) > PostProc.inspection_budget_ms(1),
+		"质检：难度 5 的耗时预算应大于难度 1")
+
+	# ⑤ 后台产线的合格率：难度 1 必过、难度 5 打折
+	_eq(PostProc.auto_quality(1), 1.0, "自动后处理：难度 1 合格率应为 1.0")
+	_check(PostProc.auto_quality(5) < PostProc.auto_quality(1),
+		"自动后处理：难度 5 合格率应低于难度 1")
 
 
 func _report() -> void:

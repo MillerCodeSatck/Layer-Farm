@@ -230,6 +230,60 @@ static func auto_quality(supports_removal: int) -> float:
 	return 1.0 - 0.125 * float(k - 1)
 
 
+## == S4 · 切片版「质检 / 分拣」：拆支撑之后的**一步附加判定** ==
+##
+## ROADMAP S4 原文：「**质检 / 分拣两道工序降级为『拆支撑后一步附加判定』**，
+## 完整三工序留到 EA」。
+##
+## == 为什么不是两道小游戏 ==
+## GDD §4.2 把「支撑拆除 + 首层检查 + 合格品分拣」并列，但 ROADMAP 的工期与风险
+## 都压在"重复 200 次烦不烦"这一条上：每多一道要玩家点一遍的工序，就多一份
+## 重复感（GDD 风险 3）。所以切片只保留**一道**判定，且**不新增点击**——
+## 玩家拆完支撑，判定直接出结果（过 / 不过），不让他再点第二遍。
+##
+## == 判据 ==
+##   · 误击率 ≤ `MISCLICK_RATIO_THRESHOLD`（与报废同一条线）
+##   · 耗时 ≤ `inspection_budget_ms(难度)` = 期望耗时 × `INSPECTION_BUDGET_FACTOR`
+## 单独拎耗时是因为上一轮只有"误击"一维——手忙脚乱乱点会报废、
+## 慢悠悠拖 30 秒却不会被扣一分钱，**质检"不存在"**。
+## 给 2 倍余量是刻意的：这道判定目的是"给玩家一个会被注意到的反馈"，
+## 不是制造挫败感（GDD 风险 8：不能让玩家觉得在被随机惩罚）。
+const INSPECTION_BUDGET_FACTOR := 2.0
+## 质检判定结果（避免用裸 bool —— 状态栏要显示"为什么没过"）。
+enum Inspection { PASS, MISC, SLOW }
+
+
+## 本件拆完的**质检耗时上限**（毫秒）。随难度（组数）走，
+## 不写死数值：难度 5 的格板本来就该多花时间（见 `item_ms_with_misclick`）。
+static func inspection_budget_ms(supports_removal: int) -> float:
+	return item_ms_with_misclick(supports_removal) * INSPECTION_BUDGET_FACTOR
+
+
+## 拆支撑之后的一步附加判定（质检）。纯函数，返回能否过关 + 理由。
+##
+## 判据顺序**先误击后耗时**：误击是"点错了"的硬伤，耗时只是"手慢了"——
+## 两者都不过时告诉玩家更硬的那条（否则提示"太慢"会让人以为快去点就能过）。
+static func inspection_verdict(misclicks: int, elapsed_ms: float,
+		supports_removal: int) -> Dictionary:
+	var ratio := misclick_ratio(misclicks, supports_removal)
+	if ratio > MISCLICK_RATIO_THRESHOLD:
+		return {
+			"passed": false,
+			"code": Inspection.MISC,
+			"summary": "质检不过：误击率 %.0f%% > %.0f%%" % [
+				ratio * 100.0, MISCLICK_RATIO_THRESHOLD * 100.0],
+		}
+	var budget := inspection_budget_ms(supports_removal)
+	if elapsed_ms > budget:
+		return {
+			"passed": false,
+			"code": Inspection.SLOW,
+			"summary": "质检不过：拆支撑用了 %.1f 秒 > %.1f 秒" % [
+				elapsed_ms / 1000.0, budget / 1000.0],
+		}
+	return {"passed": true, "code": Inspection.PASS, "summary": "质检通过"}
+
+
 ## bench 结论：返回 [是否通过, 理由]。两条判据的**出处不同**，别混：
 ##   · 单件耗时 3—8 秒 —— **GDD §10.1** 的「后处理单件耗时」判据
 ##   · 每件点击数 ≤ 5   —— **ROADMAP S4 spike 指标表**（"过多则手累"）

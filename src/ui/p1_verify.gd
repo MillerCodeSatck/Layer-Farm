@@ -2122,7 +2122,9 @@ func _verify_postproc_state() -> void:
 ## ② 面板真的被建出来（`_postproc_panel != null`）；
 ## ③ 面板难度 == 模型表的 `supports_removal`（不是随机）；
 ## ④ 拆完（`_on_postproc_item_finished`）：钱变了、订单结算了、pending 清掉；
-## ⑤ 面板被收掉（`_postproc_panel == null`）。
+## ⑤ 面板被收掉（`_postproc_panel == null`）；
+## ⑥ **一步附加判定（质检）通过 → 不压价**；结算后结论清掉；
+## ⑦ 质检不过（耗时 3 倍于预算）→ 结论为不过、但**照样结算**（不能吞单）。
 ##
 ## == 它**不**验证什么 ==
 ## 不验证手感（那只能人试）；不验证 `auto_quality` 的数值合理性
@@ -2206,7 +2208,79 @@ func _verify_postproc_flow() -> void:
 		print("[postproc-flow] 失败：拆完后面板没有被收掉")
 		ok = false
 
-	# ---- ⑤ 回收（其它门禁还在后面跑，状态要干净）----
+	print("[postproc-flow] 步骤⑤：检查「质检通过」...")
+	# ---- ⑤ 一步附加判定（质检）· 通过 → 全额 ----
+	# 3 击 / 0 误击 / 2400ms 落在预算内，必须判「通过」且**不压价**。
+	# 读 `_last_*`（存档版）：`_postproc_inspection_passed` 在 `_settle_order`
+	# 末尾被复位成默认值，结完账就读不到了。
+	if not d._last_postproc_inspection_passed:
+		print("[postproc-flow] 失败：拆得又快又准，质检却判了不过（%s）"
+			% d._last_postproc_inspection_note)
+		ok = false
+	# 用完即弃：结算后「待结算结论」必须回到默认 true（没有质检这回事）——
+	# 不清的话下一单弃单 / 验收直调的结算会被上一单的结论连坐压价。
+	if not d._postproc_inspection_passed or d._postproc_inspection_note != "":
+		print("[postproc-flow] 失败：结算后质检结论没有清掉（passed=%s note=%s）"
+			% [str(d._postproc_inspection_passed), d._postproc_inspection_note])
+		ok = false
+
+	# ---- ⑥ 质检不过 → 压价 ----
+	# 造一件「慢得出奇」的：耗时远超 `inspection_budget_ms` → 判 SLOW → 报酬打折。
+	# 必须真的走一遍 `_settle_order`，否则测的只是 `inspection_verdict` 纯函数。
+	print("[postproc-flow] 步骤⑥：接第二单 ...")
+	d._pick_candidate(0)
+	print("[postproc-flow] 步骤⑥a：_pick_candidate 已返回，等待一帧 ...")
+	await get_tree().process_frame
+	print("[postproc-flow] 步骤⑥b：帧已过，job=%s" % str(d._job != null))
+	if d._job == null:
+		print("[postproc-flow] 失败：接单后没有开工（第二件造不出来）")
+		ok = false
+	else:
+		# 推到最后一层 → tick 到 finished → begin_postproc（同前）。
+		d._job.layer_progress = float(d._job.total_layers) - 0.01
+		d._watching = false
+		if not line.tick(d._job.seconds_per_layer * 2.0):
+			print("[postproc-flow] 失败：第二件 tick 没有 finished")
+			ok = false
+		d._begin_postproc()
+		await get_tree().process_frame
+		var money_before_slow: int = d._state.money
+		# 超时：把耗时给成预算的 3 倍（远超 SLOW 线）。
+		var budget := PostProc.inspection_budget_ms(d._postproc_difficulty)
+		# 为了验证「**真的打了折**」而不是只看 verdict 布尔：
+		# 先按同一份订单/耗时算一遍「全额应得」，结算后跟实得比。
+		# 不这么做的话，把 `_settle_order` 里那行压价 if 删掉，这条门禁照样绿——
+		# 那就是"测了纯函数、没测接线"，正是本门禁要防的那种假绿。
+		var order_slow: OrderDef = d._order
+		var elapsed_slow: float = line.elapsed_h
+		var tags_slow := line.tags()
+		# 误击给 0：只让 SLOW 这一条触发（否则 MISC 先命中，测的不是我们要的那条）。
+		d._on_postproc_item_finished(3, 0, budget * 3.0)
+		await get_tree().process_frame
+		var gained: int = d._state.money - money_before_slow
+		if d._last_postproc_inspection_passed:
+			print("[postproc-flow] 失败：超时 3 倍却判了质检通过")
+			ok = false
+		if gained <= 0:
+			print("[postproc-flow] 失败：质检不过也要结算（不能把整单吞掉），实得 %d" % gained)
+			ok = false
+		var full := OrderSettlement.deliver(order_slow, elapsed_slow, tags_slow)
+		var ratio: float = d.POSTPROC_FAIL_PAY_RATIO
+		var expect_disc := int(float(full.payment) * ratio)
+		if gained != expect_disc:
+			print("[postproc-flow] 失败：质检不过却没打折（全额 %d × %.2f 应为 %d，实得 %d）"
+				% [full.payment, ratio, expect_disc, gained])
+			ok = false
+			ok = false
+		print("[postproc-flow] 质检不过 → 实得 %d 元（%s）"
+			% [gained, d._last_postproc_inspection_note])
+		# 复位检查：结完账「待结算结论」应回到默认 true + 空 note。
+		if not d._postproc_inspection_passed or d._postproc_inspection_note != "":
+			print("[postproc-flow] 失败：结算后质检结论没有清掉（passed=%s note=%s）"
+				% [str(d._postproc_inspection_passed), d._postproc_inspection_note])
+			ok = false
+
+	# ---- ⑦ 回收（其它门禁还在后面跑，状态要干净）----
 	d._postproc_enabled = false
 	d._close_postproc_panel()
 	await get_tree().process_frame
