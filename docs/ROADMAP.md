@@ -1253,9 +1253,14 @@ S1（机型）/ S5（模型选择）/ S2（模组）都到位后，才有东西�
   后台线无条件）；改成只在「两条线这一帧都真的走了」的帧上比，并做变异验证
   （`差 1.75 倍` → 红）
 
-**还没做**：技能点**怎么来**（每交付一单 +1 只在 API 里，还没接进 `_settle_order`）、
-**怎么点**（没有技能 UI）、技能效果**没接进实际结算**（`skill_effects` 只在门禁与测试里用）。
-数值（2.5 / 3.0 / 1.5 / 1.2）是**估值**，没有真人数值。
+**还没做**（第二刀已补上前面三项）：
+- **第二刀（2026-12-17）**：技能点来源（按期交付 +1，`apply_settlement` 唯一发点）、
+  结算乘效果（`SkillDef.apply_to_result`，在 `_settle_order` / `_settle_line` 里调）、
+  技能按钮行（`.tscn` 的 `SkillBox` + `_build_skill_buttons` / `_refresh_skill_buttons` /
+  `_choose_skill`）、`fail_mult` 走 `ProductionLine.for_line(…, skill_fail_mult)`。
+- 仍缺：**没有技能树路径的可视化/说明**（只有 6 个按钮）、数值仍是估值、
+  没有真人数值验证；`--verify-skill-paths` 之外的「点了技能后最优打法真的变了」还没有
+  自动化门禁（门禁只验矩阵 argmax）。
 
 
 ---

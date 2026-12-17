@@ -133,3 +133,69 @@ static func path_effects(unlocked: Array, model_row: Dictionary,
 			if s.effect.has(k):
 				out[k] = float(out[k]) * float(s.effect[k])
 	return out
+
+
+## 结算侧的两个乘数（**唯一口径**，接进玩法时只有这一处换算）。
+##
+## 与 `skill_paths_sim.py: payoff()` 对齐：
+##   payment_mult = reward_mult * value_mult
+##     `value_mult` 在模拟器里乘的是「期望收益/小时」。工时 eh 不变时，
+##     乘 v 等价于乘 payoff —— 所以结算侧它就是第二个 reward_mult。
+##     （不乘到工时上：那是 S1 的错——快不该靠改时钟来「变快」。）
+##   early_mult   只放大**提前奖励**那一段（模拟器里 reward*early*early_mult*early_h）
+##
+## `fail_mult` 不在这里：它管的是打印失败率，走 `ProductionLine.for_line`。
+static func settlement_multipliers(unlocked: Array, model_row: Dictionary,
+		printer_row: Dictionary) -> Dictionary:
+	var e := path_effects(unlocked, model_row, printer_row)
+	var payment_mult := float(e["reward_mult"]) * float(e["value_mult"])
+	return {
+		"payment_mult": payment_mult,
+		"early_mult": float(e["early_mult"]),
+		"fail_mult": float(e["fail_mult"]),
+	}
+
+
+## 把一个 `OrderSettlement.Result` 按技能效果调整（**原地改**，返回是否改过）。
+##
+## == 违约不乘 ==
+## 违约金是惩罚，不该被技能放大（放大 = 玩家宁可弃单）。
+## 所以只有 `payment > 0` 的结算才乘。
+##
+## == early_bonus 单独乘 ==
+## `Result.early_bonus` 是「已含在 payment 里」的拆分字段（见 OrderSettlement）。
+## payment 整体乘 payment_mult，early_bonus 再补乘 early_mult——
+## 口径与模拟器 `reward*rm + reward*rm*early*em*(deadline-eh)` 完全一致。
+static func apply_to_result(r: OrderSettlement.Result, unlocked: Array,
+		model_row: Dictionary, printer_row: Dictionary) -> bool:
+	if r == null or r.payment <= 0:
+		return false
+	var m := settlement_multipliers(unlocked, model_row, printer_row)
+	var pm := float(m["payment_mult"])
+	var em := float(m["early_mult"])
+	if is_equal_approx(pm, 1.0) and is_equal_approx(em, 1.0):
+		return false
+	var before := r.payment
+	var base_before := float(before - r.early_bonus)
+	var early_before := float(r.early_bonus)
+	var base_after := base_before * pm
+	var early_after := early_before * pm * em
+	r.payment = int(round(base_after + early_after))
+	r.early_bonus = int(round(early_after))
+	var note := "（技能：%s）" % _mult_note(pm, em)
+	if not is_equal_approx(pm, 1.0):
+		note = "（技能：报酬 ×%.2f%s）" % [pm,
+			("，提前奖励 ×%.2f" % em) if not is_equal_approx(em, 1.0) else ""]
+	elif not is_equal_approx(em, 1.0):
+		note = "（技能：提前奖励 ×%.2f）" % em
+	r.summary += note
+	return true
+
+
+static func _mult_note(pm: float, em: float) -> String:
+	var parts: Array[String] = []
+	if not is_equal_approx(pm, 1.0):
+		parts.append("报酬 ×%.2f" % pm)
+	if not is_equal_approx(em, 1.0):
+		parts.append("提前奖励 ×%.2f" % em)
+	return "，".join(parts)

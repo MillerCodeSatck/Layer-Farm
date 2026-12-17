@@ -2024,6 +2024,74 @@ func _test_skill_def() -> void:
 	_eq(st.skill_points, 0, "reset() 应清空技能点")
 	_eq(st.unlocked_skills.size(), 0, "reset() 应清空 unlocked_skills")
 
+	# ⑨ 结算侧口径：payment_mult = reward_mult * value_mult，early_mult 单独放大
+	var m_fine := SkillDef.settlement_multipliers(
+		[&"artisan_high_margin"], Balance.by_model(&"p3_goddess_figure"),
+		Balance.by_printer(&"p3_resin"))
+	_check(is_equal_approx(float(m_fine["payment_mult"]), 2.5),
+		"fine 技能在 fine 模型上应给出 payment_mult=2.5，实得 %.3f" % m_fine["payment_mult"])
+	_check(is_equal_approx(float(m_fine["early_mult"]), 1.0),
+		"fine 技能不该改 early_mult，实得 %.3f" % m_fine["early_mult"])
+	var m_auto := SkillDef.settlement_multipliers(
+		[&"automation_line_speed", &"automation_auto_postproc"],
+		Balance.by_model(&"p1_slider_gadget"), Balance.by_printer(&"p1_benchtop"))
+	_check(is_equal_approx(float(m_auto["payment_mult"]), 1.5 * 1.2),
+		"自动化两节点在入门机上 payment_mult 应为 1.5×1.2=1.8，实得 %.3f" % m_auto["payment_mult"])
+	var m_bronze := SkillDef.settlement_multipliers(
+		[&"merchant_quick_turnover", &"merchant_early_bird"],
+		Balance.by_model(&"p2_bronze_medal"), Balance.by_printer(&"p1_benchtop"))
+	_check(is_equal_approx(float(m_bronze["payment_mult"]), 2.5),
+		"merchant 两节点 payment_mult 应为 2.5")
+	_check(is_equal_approx(float(m_bronze["early_mult"]), 3.0),
+		"merchant early_bird 应给出 early_mult=3.0，实得 %.3f" % m_bronze["early_mult"])
+	# 作用域不命中 → 全是 1.0（技能不生效）
+	var m_none := SkillDef.settlement_multipliers(
+		[&"artisan_high_margin"], Balance.by_model(&"p1_slider_gadget"),
+		Balance.by_printer(&"p1_benchtop"))
+	_check(is_equal_approx(float(m_none["payment_mult"]), 1.0),
+		"fine 技能对非 fine 模型应不生效，得 %.3f" % m_none["payment_mult"])
+
+	# ⑩ apply_to_result：按期 = base×pm + early×pm×em；违约不乘
+	var order := OrderDef.from_model(&"p3_goddess_figure")
+	var r_plain := OrderSettlement.deliver(order, 1.0, Balance.by_printer(&"p3_resin").get("tags", []))
+	var r_skill := OrderSettlement.deliver(order, 1.0, Balance.by_printer(&"p3_resin").get("tags", []))
+	var changed := SkillDef.apply_to_result(r_skill, [&"artisan_high_margin"],
+		Balance.by_model(&"p3_goddess_figure"), Balance.by_printer(&"p3_resin"))
+	_check(changed, "fine 技能应对 fine 结算返回 true（改过）")
+	_check(r_skill.payment == int(round(float(r_plain.payment) * 2.5)),
+		"按期结算 payment 应为 plain×2.5（%d vs %d）" % [r_skill.payment, int(round(r_plain.payment * 2.5))])
+	var r_breach := OrderSettlement.breach(order)
+	var r_breach_before := r_breach.payment
+	_check(not SkillDef.apply_to_result(r_breach, [&"artisan_high_margin"],
+		Balance.by_model(&"p3_goddess_figure"), Balance.by_printer(&"p3_resin")),
+		"违约（负收益）不该被技能放大")
+	_eq(r_breach.payment, r_breach_before, "违约 payment 应不变")
+	# early_mult 只放大提前奖励那一段
+	var r_b := OrderSettlement.deliver(order, 1.0, Balance.by_printer(&"p3_resin").get("tags", []))
+	var r_b2 := OrderSettlement.deliver(order, 1.0, Balance.by_printer(&"p3_resin").get("tags", []))
+	SkillDef.apply_to_result(r_b2, [&"artisan_high_margin"],
+		Balance.by_model(&"p3_goddess_figure"), Balance.by_printer(&"p3_resin"))
+	var e_before := r_b.early_bonus
+	_check(r_b2.early_bonus == int(round(e_before * 2.5 * 1.0)),
+		"early_bonus 应乘 payment_mult（%d vs %d）" % [r_b2.early_bonus, int(round(e_before * 2.5))])
+
+	# ⑪ 按期交付发 1 技能点，违约 / 超时不给
+	var st2 := FarmRunState.new()
+	st2.apply_settlement(OrderSettlement.deliver(OrderDef.by_id(&"trade_bench"), 2.0))
+	_eq(st2.skill_points, 1, "按期交付应 +1 技能点")
+	st2.apply_settlement(OrderSettlement.breach(OrderDef.by_id(&"trade_bench")))
+	_eq(st2.skill_points, 1, "违约不该给技能点")
+	st2.apply_settlement(OrderSettlement.deliver(OrderDef.by_id(&"trade_bench"), 99.0))
+	_eq(st2.skill_points, 1, "超时交付不该给技能点")
+
+	# ⑫ for_line 的 skill_fail_mult 把技能失效率乘进任务
+	var line := ProductionLine.new(1, 0.06, PrintSpeedTier.by_id(&"standard"), &"p3_resin")
+	var j_plain := ProductionLine.for_line(line, &"p3_goddess_figure")
+	var j_skill := ProductionLine.for_line(line, &"p3_goddess_figure", 0.8)
+	_check(is_equal_approx(j_skill.base_fail_rate_per_hour, j_plain.base_fail_rate_per_hour * 0.8),
+		"skill_fail_mult 应把任务失效率乘 0.8（%.4f vs %.4f）"
+			% [j_skill.base_fail_rate_per_hour, j_plain.base_fail_rate_per_hour * 0.8])
+
 
 func _report() -> void:
 	print("\n===== 测试结果 =====")

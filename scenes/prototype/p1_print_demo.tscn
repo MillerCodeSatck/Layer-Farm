@@ -83,6 +83,10 @@ theme_override_constants/separation = 8
 layout_mode = 2
 theme_override_constants/separation = 8
 
+[node name="SkillBox" type="HBoxContainer" parent="UI/Root"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
 [node name="ActionBox" type="HBoxContainer" parent="UI/Root"]
 visible = false
 layout_mode = 2

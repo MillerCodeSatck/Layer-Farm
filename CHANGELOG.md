@@ -5,6 +5,32 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S3 · 技能树第二刀：技能接进玩法（技能点来源 + 结算乘效果 + 技能按钮）
+
+**改了什么**：上一刀只落了「数据 + 门禁」——技能点没人发、没有入口、效果不参与结算。
+这一刀把三件缺口接上，让技能树**真的能玩**。
+
+| 文件 | 改动 |
+|-|-|
+| `src/core/skill_def.gd` | 新增 `settlement_multipliers(unlocked, model_row, printer_row)` 与 `apply_to_result(r, unlocked, model_row, printer_row)`（**唯一结算口径**） |
+| `src/core/production_line.gd` | `for_line(line, model_id, skill_fail_mult = 1.0)`：可选参数，`fail_mult` 在此落地（与 `mod_fail_multiplier` 同纪律：造 job 时生效，旧调用方行为不变） |
+| `src/core/farm_run_state.gd` | `apply_settlement()` 里：**按期交付 +1 技能点**（唯一发点；违约 / 超时不给） |
+| `src/ui/p1_demo.gd` | `_settle_order` / `_settle_line` 在质检压价之后调 `SkillDef.apply_to_result`；`_start_job_on` 把 `skill_fail_mult` 传进 `for_line`；新增技能按钮行 `_build_skill_buttons` / `_refresh_skill_buttons` / `_choose_skill` |
+| `scenes/prototype/p1_print_demo.tscn` | 新增 `UI/Root/SkillBox` 节点 |
+| `tests/run_tests.gd` | `_test_skill_def` 追加 ⑨–⑫（15 条断言）：结算乘数口径 / `apply_to_result` / 按期发点 / `for_line` 失效率 |
+
+**口径（与 `skill_paths_sim.py` 对齐）**
+- `payment_mult = reward_mult * value_mult`（`value_mult` 在模拟器里乘期望收益/h，工时不变 ⇒ 等价于乘 payoff）
+- `early_mult` 只放大提前奖励那一段（`base×pm + early×pm×em`）
+- `fail_mult` 走 `for_line`（下一单生效，不原地改正在打的这单）
+- **违约不乘**（违约金是惩罚，放大 = 玩家宁可弃单）
+
+**验证**
+- 单元测试 **765/765**（+15）
+- `run_gates.py` **28/28 通过**（173.7s，RC=0）
+
+---
+
 ### S3 · 技能树雏形（第一刀：数据表 + 作用域化效果 + `--verify-skill-paths`）
 
 **改了什么**：ROADMAP S3「3 路径 × 2 节点 + `--verify-skill-paths`」。

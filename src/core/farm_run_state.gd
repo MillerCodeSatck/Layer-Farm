@@ -371,6 +371,9 @@ func apply_settlement(r: OrderSettlement.Result) -> int:
 		orders_delivered += 1
 		if r.on_time:
 			orders_on_time += 1
+			# S3：按期交付 = +1 技能点。**唯一发点**（违约 / 超时不给——
+			# 否则玩家可以靠超时或弃单刷技能点）。
+			grant_skill_point(1)
 		else:
 			orders_late += 1
 	return r.payment

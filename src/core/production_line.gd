@@ -111,13 +111,19 @@ func _init(p_index: int, p_base_fail: float, p_tier: PrintSpeedTier, p_printer_i
 ## 快机器的代价因此真实存在：同样的活，它在更少的钟表时间里积累失败。
 ##
 ## `model_id` 给的是**这条产线上的模型**——S5 起不同产线可能打不同模型。
-static func for_line(line: ProductionLine, model_id: StringName) -> PrintJob:
+##
+## `skill_fail_mult`（S3）：已解锁技能里 `fail_mult` 的累计乘数
+## （`SkillDef.settlement_multipliers(...).fail_mult`，缺省 1.0 = 没点技能）。
+## 与 `mod_fail_multiplier()` 同一条纪律：**效果在造 job 时落地**，不原地改正在打的这单。
+## 它是**可选的**——旧调用方（测试、验收）不传就是 1.0，行为一位不变。
+static func for_line(line: ProductionLine, model_id: StringName,
+		skill_fail_mult: float = 1.0) -> PrintJob:
 	var row := Balance.by_printer(line.printer_id)
 	var speed := maxf(float(row.get("base_speed", 1.0)), 0.01)
 	var job := PrintJob.new(
 			Balance.model_layers(model_id),
 			Balance.model_seconds_per_layer(model_id) / speed,
-			line.effective_fail_rate())
+			maxf(0.0, line.effective_fail_rate() * skill_fail_mult))
 	return job
 
 

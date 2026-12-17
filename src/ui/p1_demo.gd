@@ -46,6 +46,8 @@ const POSTPROC_FAIL_PAY_RATIO := 0.5
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
 ## S2：改造模组的按钮行（选中那台机的槽位）。
 @onready var _mod_box: HBoxContainer = $UI/Root/ModBox
+## S3：技能树按钮行（点技能用技能点，不花钱）。
+@onready var _skill_box: HBoxContainer = $UI/Root/SkillBox
 @onready var _action_box: HBoxContainer = $UI/Root/ActionBox
 
 var _rng: RandomNumberGenerator
@@ -257,6 +259,7 @@ func _ready() -> void:
 
 	_build_tier_buttons()
 	_build_mod_buttons()
+	_build_skill_buttons()
 	# 点某一列 → 右侧渲染区换成那台机
 	if _panel != null:
 		_panel.line_selected.connect(_on_line_selected)
@@ -561,6 +564,10 @@ func _settle_order() -> void:
 		r.payment = int(float(r.payment) * POSTPROC_FAIL_PAY_RATIO)
 		print("[postproc] 结算压价：%s → 报酬 ×%.2f = %d 元"
 			% [_postproc_inspection_note, POSTPROC_FAIL_PAY_RATIO, r.payment])
+	# S3：技能效果**在最终金额上乘**（唯一口径在 `SkillDef.apply_to_result`）。
+	# 放在质检压价**之后**：技能是玩家加成，不该把「这单没做好」也一起放大。
+	SkillDef.apply_to_result(r, _state.unlocked_skills,
+		Balance.by_model(line.model_id), Balance.by_printer(line.printer_id))
 	var paid := _state.apply_settlement(r)
 	# ⚠ G2 起**交付不再扣料**：那一卷在开工时就领掉了（Shop.start_job）。
 	# 曾经这里有一行 `Shop.consume_filament(_state)`，那是"只玩一台机耗材永远不减"
@@ -685,12 +692,24 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 	# 所有机型共用同一份每层秒数——于是"买了快机器"在画面上只是名号变了。
 	# 现在每层秒数按机型 base_speed 缩放，而失效率原样传入：
 	# 快机器的代价是"同样的活在更少的钟表时间里积累失败"。
-	var job := ProductionLine.for_line(line, line.model_id)
+	var job := ProductionLine.for_line(line, line.model_id, _skill_fail_mult_for(line))
 	job.set_rng(_rng)
 	job.start()
 	if keep_ratio > 0.0:
 		job.layer_progress = clampf(keep_ratio, 0.0, 0.99) * float(job.total_layers)
 	line.job = job
+
+
+## 这条线当前吃到的技能失效率乘数（S3）。
+##
+## 查表口径与结算侧同一个函数（`SkillDef.settlement_multipliers`），
+## 这里只取 `fail_mult`。没点技能 / 作用域不命中时返回 1.0。
+func _skill_fail_mult_for(line: ProductionLine) -> float:
+	var m := SkillDef.settlement_multipliers(
+		_state.unlocked_skills,
+		Balance.by_model(line.model_id),
+		Balance.by_printer(line.printer_id))
+	return float(m["fail_mult"])
 
 
 ## 额外产线交付一单。只结算，不抢玩家焦点。
@@ -720,6 +739,9 @@ func _settle_line(line: ProductionLine) -> void:
 			r.payment = int(float(r.payment) * postproc_penalty)
 			print("[postproc] L%d 自动后处理未过关（难度 %d，合格率 %.0f%%）→ 报酬 ×%.2f"
 				% [line.index, diff, q * 100.0, postproc_penalty])
+	# S3：技能效果（与主产线同一口径，唯一实现 `SkillDef.apply_to_result`）
+	SkillDef.apply_to_result(r, _state.unlocked_skills,
+		Balance.by_model(line.model_id), Balance.by_printer(line.printer_id))
 	var paid := _state.apply_settlement(r)
 	# 同上：交付不扣料，料在 _start_job_on 领过了。
 	print("[order] L%d %s 用时 %.2fh / 时限 %.1fh -> %+d 元，余额 %d，耗材 %d"
@@ -1242,6 +1264,8 @@ func _refresh_status() -> void:
 	_refresh_tier_buttons()
 	# S2：模组按钮跟着选中那台走（槽位/已装/可买都是这台机的状态）
 	_refresh_mod_buttons()
+	# S3：技能按钮的可用状态跟着技能点/前置走
+	_refresh_skill_buttons()
 
 	if _status == null:
 		return
@@ -1435,6 +1459,54 @@ func _choose_mod(mod_id: StringName) -> void:
 	if item == null:
 		return
 	_try_buy(item)
+
+
+## S3：技能树按钮行。6 个节点（3 路径 × 2），按钮文字带技能点成本。
+## 与模组按钮同形：按钮不是装饰，disabled 直接反映「点不了」。
+func _build_skill_buttons() -> void:
+	if _skill_box == null:
+		return
+	for c in _skill_box.get_children():
+		c.queue_free()
+	for s in SkillDef.all():
+		var b := Button.new()
+		b.text = "%s (%d)" % [s.display_name, s.cost]
+		b.tooltip_text = s.effect_text
+		b.pressed.connect(_choose_skill.bind(s.id))
+		_skill_box.add_child(b)
+	_refresh_skill_buttons()
+
+
+## S3：按技能点 / 前置 / 已解锁状态刷技能按钮。
+## 唯一判据是 `FarmRunState.can_unlock_skill`（不在这里重复写规则）。
+func _refresh_skill_buttons() -> void:
+	if _skill_box == null:
+		return
+	var skills := SkillDef.all()
+	var kids := _skill_box.get_children()
+	for i in mini(kids.size(), skills.size()):
+		var b := kids[i] as Button
+		if b == null:
+			continue
+		var s := skills[i]
+		var owned := _state.unlocked_skills.has(s.id)
+		b.disabled = owned or not _state.can_unlock_skill(s.id)
+		b.text = "%s %s" % [s.display_name,
+			"✓" if owned else "(%d)" % s.cost]
+
+
+## S3：点技能。成功就刷新 + 存盘（技能点与解锁状态都是局内事实）。
+func _choose_skill(skill_id: StringName) -> void:
+	if not _state.unlock_skill(skill_id):
+		_last_settlement_text = "技能点不够 / 前置未满足"
+		_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+		_refresh_status()
+		return
+	var s := SkillDef.by_id(skill_id)
+	_last_settlement_text = "已解锁技能：%s（%s）" % [s.display_name, s.effect_text]
+	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+	_refresh_status()
+	_save_game()
 
 
 func _show_actions() -> void:
