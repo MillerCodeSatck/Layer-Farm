@@ -1,0 +1,75 @@
+{
+  "_doc": "改造模组表（S2 / GDD §5.1）。表内每一行是**某个模组数值的唯一出处**。GDD §5.1 的设计意图是「调校一台属于自己的机器」——若没有协同/冲突，模组就退化成纯数值升级，那是 GDD 明确反对的。真实效果必须落在 ProductionLine 上（`mod_fail_multiplier()`），不要在 UI 里算。",
+  "_doc_fields": "slot_cost = 占这台机几个槽（机型 .tres 的 slot_count：入门机 2 / 中型机 4 / 树脂机 1，见 data/prototype/printer_*.tres）；fail_mult = 单装时本机失效率乘数（<1 更好）；price = 购买价；synergy = 协同的模组 id；conflict = 冲突的模组 id。",
+  "_doc_synergy_rule": "== 协同 / 冲突怎么算（`ModDef.oracle_multiplier(id, 已装列表)` 是唯一实现）==  单装 = fail_mult。  同装时若存在协同对 → 再乘 SYNERGY_BONUS（<1，更好）；若存在冲突对 → 再乘 CONFLICT_PENALTY（>1，更差）。  判定「一对」只看 synergy / conflict 字段的**互相指向**：A.synergy == B.id 且 B.synergy == A.id 才算一对，单向不算（单向声明的那个字段是「我想要谁」，不是一个已经成立的关系）。  ⚠ 一个模组可以既被别人当协同、又被别人当冲突；处理顺序是**先协同后冲突**（冲突要能抵消协同的收益，否则一个冲突对就等于没做）。",
+  "_doc_gate": "--verify-mod-synergy 枚举所有模组组合，断言**存在**协同对（组合收益优于两者单装之和）与**冲突对**（组合收益劣于任一单装）——这两条是 GDD §5.1 的意图的直接检验。若没有协同/冲突，门禁会红。",
+  "_doc_slot_rule": "槽位校验放在 Shop（`Shop.reject_reason` → `Reject.NO_SLOT`），不在 UI 算。机型自己的 slot_count 是上限：入门机 2 槽装不下「断电续打」（slot_cost 2）+ 任何别的；树脂机 1 槽一次只能装一个。",
+  "mods": [
+    {
+      "id": "first_layer",
+      "display_name": "首层检测",
+      "slot_cost": 1,
+      "fail_mult": 0.88,
+      "price": 480,
+      "synergy": "alarm_light",
+      "conflict": "silent_kit",
+      "effect_text": "早期发现翘边：失效率 ×0.88",
+      "decision_change": "把有限的槽位留给「稳」，还是留给「快」"
+    },
+    {
+      "id": "alarm_light",
+      "display_name": "报警灯",
+      "slot_cost": 1,
+      "fail_mult": 0.97,
+      "price": 200,
+      "synergy": "first_layer",
+      "conflict": "",
+      "effect_text": "失败/完成时界面外提示：失效率 ×0.97",
+      "decision_change": "多台机同时跑时，先盯哪一台"
+    },
+    {
+      "id": "silent_kit",
+      "display_name": "静音套件",
+      "slot_cost": 1,
+      "fail_mult": 0.94,
+      "price": 320,
+      "synergy": "",
+      "conflict": "first_layer",
+      "effect_text": "可夜间运行：失效率 ×0.94（与首层检测冲突）",
+      "decision_change": "为了夜间时段，可与首层检测二选一"
+    },
+    {
+      "id": "resin_support",
+      "display_name": "特殊耗材支持",
+      "slot_cost": 1,
+      "fail_mult": 0.95,
+      "price": 380,
+      "synergy": "",
+      "conflict": "",
+      "effect_text": "解锁 resin 订单：失效率 ×0.95",
+      "decision_change": "要不要专门为精细件养一台机"
+    },
+    {
+      "id": "scrap_belt",
+      "display_name": "废料传送带",
+      "slot_cost": 1,
+      "fail_mult": 0.96,
+      "price": 360,
+      "synergy": "",
+      "conflict": "",
+      "effect_text": "自动清理、省人工：失效率 ×0.96",
+      "decision_change": "省下的手，值不值这个槽"
+    },
+    {
+      "id": "resume_power",
+      "display_name": "断电续打",
+      "slot_cost": 2,
+      "fail_mult": 0.92,
+      "price": 520,
+      "synergy": "",
+      "conflict": "",
+      "effect_text": "断电可恢复：失效率 ×0.92",
+      "decision_change": "两槽换一次保险：长时模型才回本"
+    }
+  ]
+}

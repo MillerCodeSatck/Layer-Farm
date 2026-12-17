@@ -103,6 +103,8 @@ func _run_all() -> void:
 	_test_niche_sim_matches_impl()
 	# S4：后处理「一步附加判定（质检）」的纯逻辑
 	_test_postproc_inspection()
+	# S2：改造模组（协同 / 冲突 / 槽位）
+	_test_mod_def()
 
 
 
@@ -1870,6 +1872,58 @@ func _test_postproc_inspection() -> void:
 	_eq(PostProc.auto_quality(1), 1.0, "自动后处理：难度 1 合格率应为 1.0")
 	_check(PostProc.auto_quality(5) < PostProc.auto_quality(1),
 		"自动后处理：难度 5 合格率应低于难度 1")
+
+
+## S2：改造模组的纯逻辑（GDD §5.1）。
+##
+## == 为什么必须测 ==
+## 协同/冲突的乘数是 `ModDef.oracle_multiplier` 算的，而它只在
+## 「装了几个模组」时起作用——**错了的表现是"装了之后数值还是对不上"**，
+## 日志里会看着像平衡调参的问题。门禁 `--verify-mod-synergy` 验的是
+## "存在协同/冲突对"，这里钉住的是**具体的乘数口径**（单装 / 协同 / 冲突 / 顺序）。
+func _test_mod_def() -> void:
+	var mods := ModDef.all()
+	_check(mods.size() >= 4, "模组表应至少 4 行（ROADMAP 可砍到 4），实得 %d" % mods.size())
+
+	# ① 单装 = fail_mult
+	var fl := ModDef.by_id(&"first_layer")
+	_check(fl != null, "模组表里应有 first_layer")
+	if fl != null:
+		_check(is_equal_approx(ModDef.oracle_multiplier([&"first_layer"]), fl.fail_mult),
+			"单装乘数应等于 fail_mult")
+
+	# ② 协同：组合乘数 = A×B×SYNERGY_BONUS
+	var al := ModDef.by_id(&"alarm_light")
+	if fl != null and al != null:
+		var want_syn := fl.fail_mult * al.fail_mult * ModDef.SYNERGY_BONUS
+		_check(is_equal_approx(ModDef.oracle_multiplier([&"first_layer", &"alarm_light"]), want_syn),
+			"协同对乘数应为 A×B×SYNERGY_BONUS")
+		_check(ModDef.has_pair([&"first_layer", &"alarm_light"], "synergy"),
+			"first_layer + alarm_light 应被识别为协同对")
+
+	# ③ 冲突：组合乘数 = A×B×CONFLICT_PENALTY
+	var sk := ModDef.by_id(&"silent_kit")
+	if fl != null and sk != null:
+		var want_conf := fl.fail_mult * sk.fail_mult * ModDef.CONFLICT_PENALTY
+		_check(is_equal_approx(ModDef.oracle_multiplier([&"first_layer", &"silent_kit"]), want_conf),
+			"冲突对乘数应为 A×B×CONFLICT_PENALTY")
+		_check(ModDef.has_pair([&"first_layer", &"silent_kit"], "conflict"),
+			"first_layer + silent_kit 应被识别为冲突对")
+
+	# ④ 单向声明不算一对：只有 first_layer 声明了 synergy=alarm_light，
+	# 若 alarm_light 没有指回去，就**不该**算协同。这里验 has_pair 的口径：
+	# 用两个不互指的 id 组合（first_layer + resin_support，二者都没有互相声明）
+	_check(not ModDef.has_pair([&"first_layer", &"resin_support"], "synergy"),
+		"两个没互相声明的模组不应算协同对")
+
+	# ⑤ 空数组 / 未知 id 不应崩，乘数应为 1
+	_check(is_equal_approx(ModDef.oracle_multiplier([]), 1.0), "空模组列表乘数应为 1.0")
+	_check(is_equal_approx(ModDef.oracle_multiplier([&"no_such_mod"]), 1.0),
+		"未知模组 id 应被忽略（乘数 1.0）")
+
+	# ⑥ 槽位合计
+	_check(ModDef.slots_used([&"first_layer", &"resume_power"]) ==
+		(fl.slot_cost if fl != null else 1) + 2, "槽位合计应为各模组 slot_cost 之和")
 
 
 func _report() -> void:

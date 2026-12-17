@@ -44,6 +44,8 @@ const PATH := "res://data/balance/balance_p1.json"
 ## 从"补一个缺失的标量"变成"补一整张表的缺行"——后者没有合理的默认行为。
 const PRINTERS_PATH := "res://data/printers.json"
 const MODELS_PATH := "res://data/models.json"
+## 改造模组表（S2 / GDD §5.1）。与机型/模型表同一套读法。
+const MODS_PATH := "res://data/mods.json"
 
 ## 全局部分的兜底（机型/模型**不在这里**，见上面的说明）
 const _FALLBACK := {
@@ -71,6 +73,7 @@ const _MODEL_FALLBACK := {
 static var _cache: Dictionary = {}
 static var _printers: Array = []
 static var _models: Array = []
+static var _mods: Array = []
 
 
 ## 整份平衡数据。返回**副本**：调用方改了也不会污染缓存。
@@ -204,6 +207,7 @@ static func reload() -> void:
 	_cache = {}
 	_printers = []
 	_models = []
+	_mods = []
 
 
 ## 是否真的读到了文件（false = 正在用兜底值）。
@@ -227,14 +231,29 @@ static func is_models_from_file() -> bool:
 	return bool(_cache.get("_models_from_file", false))
 
 
+## 改造模组表全部行（S2）。读不到表时返回**空数组**——这里不设单行兜底：
+## 模组是"可选的增强"，表缺失时退化成"没有模组可装"是安全的行为
+## （不像机型/模型缺失会让整局起不来）。
+static func mods() -> Array:
+	_ensure()
+	return _mods.duplicate(true)
+
+
+static func is_mods_from_file() -> bool:
+	_ensure()
+	return bool(_cache.get("_mods_from_file", false))
+
+
 static func _ensure() -> void:
 	if not _cache.is_empty():
 		return
 	_cache = _read_json(PATH)
 	_printers = _read_table(PRINTERS_PATH, "printers")
 	_models = _read_table(MODELS_PATH, "models")
+	_mods = _read_table(MODS_PATH, "mods")
 	_cache["_printers_from_file"] = not _printers.is_empty()
 	_cache["_models_from_file"] = not _models.is_empty()
+	_cache["_mods_from_file"] = not _mods.is_empty()
 
 
 ## 读一张表。**读不到返回空数组**，让 `printers()` / `models()` 走单行兜底。

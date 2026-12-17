@@ -88,6 +88,8 @@ func dispatch(args: PackedStringArray) -> void:
 		_verify_postproc_state.call_deferred()
 	if args.has("--verify-postproc-flow"):
 		_verify_postproc_flow.call_deferred()
+	if args.has("--verify-mod-synergy"):
+		_verify_mod_synergy.call_deferred()
 	if args.has("--postproc-spike"):
 		_run_postproc_spike.call_deferred()
 	# 带 `=N` 的两个：命令行值要解析后当参数传进去，不能只判存在。
@@ -2297,5 +2299,119 @@ func _postproc_cmp(ok: bool, label: String, expect: Variant, got: Variant) -> bo
 		return ok
 	print("[postproc-state] ✗ %s：期望 %s，实际 %s" % [label, str(expect), str(got)])
 	return false
+
+
+## 门禁 `--verify-mod-synergy`（S2 · 改造模组）：**存在协同对与冲突对**。
+##
+## == 它抓的是什么 ==
+## ROADMAP S2 原文：「枚举所有组合，断言**存在**协同对（收益 > 两者单装之和）
+## 与冲突对（收益 < 任一单装）……GDD §5.1 的设计意图是"调校一台属于自己的机器"，
+## 若没有协同/冲突，模组就退化成纯数值升级——那正是 GDD 明确反对的」。
+##
+## == 判定口径 ==
+## 收益 = 失效率下降量 = 1 − `ModDef.oracle_multiplier(组合)`。
+## 枚举**所有两两组合**：
+##   · 至少存在一对 (A,B)：benefit(A,B) > benefit(A) + benefit(B)  → 协同对
+##   · 至少存在一对 (A,B)：benefit(A,B) < min(benefit(A), benefit(B)) → 冲突对
+## 两条都「存在」就过。**不规定哪一对**——那是平衡调参的自由，门禁只钉"有"。
+##
+## == 它还验什么（同一片的三条硬约束都不在 UI 里）==
+##   · 槽位校验在 `Shop`：1 槽的树脂机装过 1 个 1 槽模组后再买 → `Reject.NO_SLOT`
+##   · 效果落在 `ProductionLine`：装模组后 `effective_fail_rate()` 真的变了
+##   · 同模组不能装两次（`can_add_mod` 拒绝）
+func _verify_mod_synergy() -> void:
+	var ok := true
+	var mods := ModDef.all()
+	print("[mods] 模组表 %d 行：%s" % [mods.size(), ", ".join(mods.map(func(m): return String(m.id)))])
+	if mods.size() < 4:
+		print("[mods] ✗ 模组只有 %d 个（ROADMAP 可砍到 4，再少就测不出协同/冲突）" % mods.size())
+		ok = false
+
+	# ---- ① 表字段健全：slot_cost ≥ 1、fail_mult > 0、price > 0 ----
+	# ⚠ 不要求 fail_mult ≤ 1.0：一个模组**可以**是"代价型"（失效率变差换别的收益）。
+	# 要求它 ≤1 会把"冲突/取舍"这类设计也一起禁掉——而那正是 GDD §5.1 想要的。
+	for m in mods:
+		if m.slot_cost < 1 or m.fail_mult <= 0.0 or m.price <= 0:
+			print("[mods] ✗ 模组 %s 字段越界：slot_cost=%d fail_mult=%.3f price=%d"
+				% [m.id, m.slot_cost, m.fail_mult, m.price])
+			ok = false
+
+	# ---- ② 枚举所有两两组合，找协同对 / 冲突对 ----
+	var found_synergy := ""
+	var found_conflict := ""
+	var ids: Array = []
+	for m in mods:
+		ids.append(m.id)
+	for i in mods.size():
+		for j in range(i + 1, mods.size()):
+			var a: StringName = mods[i].id
+			var b: StringName = mods[j].id
+			var ba := ModDef.benefit([a])
+			var bb := ModDef.benefit([b])
+			var bab := ModDef.benefit([a, b])
+			if bab > ba + bb + 1e-9 and found_synergy.is_empty():
+				found_synergy = "%s + %s（组合收益 %.3f > 单装之和 %.3f）" % [a, b, bab, ba + bb]
+			if bab < minf(ba, bb) - 1e-9 and found_conflict.is_empty():
+				found_conflict = "%s + %s（组合收益 %.3f < 任一单装 %.3f）" % [a, b, bab, minf(ba, bb)]
+	if found_synergy.is_empty():
+		print("[mods] ✗ 没有任何协同对：模组退化成纯数值升级（GDD §5.1 反对）")
+		ok = false
+	else:
+		print("[mods] ✓ 协同对：%s" % found_synergy)
+	if found_conflict.is_empty():
+		print("[mods] ✗ 没有任何冲突对：装什么都不会变差，选哪些没有代价")
+		ok = false
+	else:
+		print("[mods] ✓ 冲突对：%s" % found_conflict)
+
+	# ---- ③ 效果落在 ProductionLine（不是只活在表里）----
+	var st := FarmRunState.new()
+	var std_tier := PrintSpeedTier.by_id(&"standard")
+	st.init_first_line(0.06, std_tier)
+	var line0: ProductionLine = st.lines[0]
+	var before_rate := line0.effective_fail_rate()
+	var first := ShopItem.by_id(&"mod_first_layer")
+	var bought := Shop.buy(st, first, std_tier, line0)
+	var after_rate := line0.effective_fail_rate()
+	print("[mods] 装 %s：余额 -> %d，失效率 %.4f -> %.4f（×%.3f），槽 %d/%d"
+		% [first.display_name, st.money, before_rate, after_rate,
+		   line0.mod_fail_multiplier(), line0.mod_slots_used(), line0.mod_slots()])
+	if not bought or after_rate >= before_rate - 1e-9:
+		print("[mods] ✗ 装了模组但 effective_fail_rate() 没降（效果没落到产线上）")
+		ok = false
+	if not line0.mods.has(&"first_layer"):
+		print("[mods] ✗ 买了模组但 ProductionLine.mods 里没有它")
+		ok = false
+
+	# ---- ④ 槽位校验在 Shop：树脂机只有 1 槽，装 1 个 1 槽模组后不能再装 ----
+	var resin := ProductionLine.by_printer(2, &"p3_resin", std_tier)
+	var resin_slots := resin.mod_slots()
+	var resin_item := ShopItem.by_id(&"mod_first_layer")
+	st.money = 99999
+	var first_buy := Shop.buy(st, resin_item, std_tier, resin)
+	var second_buy := Shop.buy(st, resin_item, std_tier, resin)
+	var second_reject := Shop.reject_reason(st, resin_item, resin)
+	print("[mods] 树脂机 %d 槽：第 1 次买=%s，第 2 次买=%s（拒绝原因 %s）"
+		% [resin_slots, str(first_buy), str(second_buy), Shop.reject_text(second_reject)])
+	if resin_slots != 1:
+		print("[mods] ✗ 预期树脂机 1 槽（data/prototype/printer_p3.tres），实得 %d" % resin_slots)
+		ok = false
+	if not first_buy or second_buy:
+		print("[mods] ✗ 槽位校验没生效：1 槽机装了两个模组")
+		ok = false
+	if second_reject != Shop.Reject.NO_SLOT:
+		print("[mods] ✗ 槽位不足时拒绝原因应是 NO_SLOT，实得 %d" % second_reject)
+		ok = false
+	# 同模组重复买（换一台有多槽的机来试）：拒绝原因也应是 NO_SLOT
+	var wide := ProductionLine.by_printer(3, &"p2_midrange", std_tier)
+	st.money = 99999
+	Shop.buy(st, resin_item, std_tier, wide)
+	var dup_ok := Shop.buy(st, resin_item, std_tier, wide)
+	if dup_ok:
+		print("[mods] ✗ 同一个模组在一台机上被装了两次")
+		ok = false
+
+	print("[mods] 结论=%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
 
 

@@ -277,6 +277,9 @@ GATES = [
     # `postproc-state` 钉存档语义；这条钉**接线**（`_process` 的 finished 分支
     # 真的走 `_begin_postproc()` 而不是直接结算）。
     ("postproc-flow",     "gate",   ["--verify-postproc-flow"]),
+    # S2 改造模组：枚举所有组合，断言**存在**协同对（收益 > 两者单装之和）
+    # 与冲突对（收益 < 任一单装）——GDD §5.1 的设计意图，没有就成了纯数值升级。
+    ("mod-synergy",       "gate",   ["--verify-mod-synergy"]),
 ]
 
 

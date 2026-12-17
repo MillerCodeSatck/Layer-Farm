@@ -636,7 +636,7 @@ godot --path . -- --print-fail-rate       # 只打印当前生效失败率，便
 | S1 | 3 种机型，差异可感 | S0 | 7—9 | ✅ 已完成 2026-12-13（方案 A） |
 | S5 | 10 个模型 + 需求表 + **订单选择（G4）** | S0、S1 | 10—12 | ✅ **已完成**（2026-12-15）：数据/需求表 + G4 订单选择（Q/W/E 候选池） |
 | S4 | 后处理小游戏（拆支撑 / 质检 / 分拣） | S5 | 12—15 | ⏳ **进行中**：灰盒 spike 第 2 轮 bench 通过（2026-12-16）；待后处理态 + 存档 v2 + `postproc-state` 门禁（2026-12-16）；后处理接进主流程 + `postproc-flow` 门禁（2026-12-17）；**质检降级为一步附加判定**（2026-12-17）；分拣与完整三工序留到 EA |
-| S2 | 6 个改造模组 + 协同/冲突 | S1 | 8—10 | 装首层检测 → 失效率数字当场下降 |
+| S2 | 6 个改造模组 + 协同/冲突 | S1 | 8—10 | ⏳ **进行中**：数据表 + 逻辑 + 槽位校验 + `mod-synergy` 门禁（2026-12-17）；**协同/冲突数值仍是估值，待真人数值** |
 | S3 | 技能树雏形（每路径 2 节点） | S1、S5、S2 | 8—10 | 点完一个节点 → 最优打法变了 |
 | S6 | 农场 AI 助手（规则 + 模板文本） | S1 | 5—7（可与 S2/S3 并行） | 新手不看文档也能打出第一单 |
 | S7 | 美术风格指南落地 | — | 5—7（可与 S6 并行） | 截图风格一致 |
@@ -1151,6 +1151,39 @@ GDD 风险 3）。
 **存档影响**：`lines[i].mods`（兼容改动）。
 
 **砍什么**：模组 6 → 4（保留首层检测 / 报警灯 / 静音 / 特殊耗材），验证目标只需 2 组组合。
+
+
+#### 实际落地（2026-12-17）· 改造模组（第一刀）
+
+**做到哪了**：模组本体落地——`data/mods.json` 六行、效果落 `ProductionLine`、
+槽位校验落 `Shop`、存档 `lines[i].mods`、门禁 `--verify-mod-synergy`。
+
+| 项 | 实际做法 / 原因 |
+|-|-|
+| 数据 | `data/mods.json`：`slot_cost` / `fail_mult` / `price` / `synergy` / `conflict`（与 `models.json` 同一套 `_doc` 风格） |
+| 类 | `ModDef`（`class_name`）：`all()` / `by_id()` / `oracle_multiplier(ids)` / `benefit(ids)` / `has_pair(ids, field)` / `slots_used(ids)` |
+| 协同/冲突 | 收益 = `1 − oracle_multiplier`；一对同装再乘 `SYNERGY_BONUS=0.90` / `CONFLICT_PENALTY=1.15`；**要求互相指向**（单向不算）；**先协同后冲突** |
+| 效果落点 | `ProductionLine.effective_fail_rate()` 乘 `mod_fail_multiplier()` → `ModDef.oracle_multiplier(mods)`（唯一实现；产线只转发） |
+| 槽位 | `ProductionLine.mod_slots()` 读机型 .tres 的 `slot_count`（入门机 2 / 中型机 4 / 树脂机 1）；校验在 `Shop.reject_reason` → `Reject.NO_SLOT` |
+| 购买 | `ShopItem.Kind.MOD` + `mod_id`；`catalog()` 末尾从 `ModDef.all()` 现读 6 件（**不抄数值**）；`_try_buy` 把 `target` 传给 `reject_reason` |
+| UI | 新 `ModBox` 按钮行（照 `TierBox` 的写法，`_build_mod_buttons` / `_refresh_mod_buttons`）；`_refresh_hint` 的商店行**跳过模组**（模组没有数字键） |
+| 存档 | `to_dict` / `from_dict` 存 `mods`；**加字段给默认（空数组）→ `SAVE_VERSION` 不升** |
+| 门禁 | `--verify-mod-synergy`：枚举所有两两组合断言存在协同对 + 冲突对；顺带验「效果落 ProductionLine」「槽位校验在 Shop」「同模组不能重复装」 |
+
+**协同/冲突的判定口径**（门禁只钉「有」，不规定「哪一对」）：
+- 协同对：存在 (A,B) 使 `benefit(A,B) > benefit(A) + benefit(B)`
+- 冲突对：存在 (A,B) 使 `benefit(A,B) < min(benefit(A), benefit(B))`
+- 实际的两对：`first_layer + alarm_light`（0.232 > 0.150）、`first_layer + silent_kit`（0.049 < 0.060）
+
+**验证**：`run_gates.py` **27/27 通过**（198.2s，RC=0；`mod-synergy` 2.0s）；
+单元测试 **717/717**（`_test_mod_def` +11）；
+**变异验证**：清掉 `first_layer.synergy`（破坏互指）→
+`✗ 没有任何协同对：模组退化成纯数值升级（GDD §5.1 反对）`、`结论=FAIL`、RC=1。
+
+**还没做**：`fail_mult` / `SYNERGY_BONUS` / `CONFLICT_PENALTY` 都是**估值**（没有真人数值）；
+模组目前只作用于失效率，`effect` 的其它维度（报警灯提示类 / 静音夜间时段 / 废料传送带
+省人工）还是文案，没接实际玩法；S3 技能树未动。
+
 
 ---
 

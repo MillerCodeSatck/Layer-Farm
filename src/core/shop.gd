@@ -13,6 +13,7 @@ enum Reject {
 	NO_MONEY,
 	ALREADY_OWNED,
 	MAX_LINES,
+	NO_SLOT,       ## S2：模组槽位不够（或这台机已经装过同一个模组）
 }
 
 ## 产线上限。UI 是 4 列并排面板（设计稿），因此上限对齐 4——
@@ -21,18 +22,26 @@ enum Reject {
 const MAX_LINES := 4
 
 
-static func reject_reason(state: FarmRunState, item: ShopItem) -> Reject:
+static func reject_reason(state: FarmRunState, item: ShopItem,
+		target_line: ProductionLine = null) -> Reject:
 	if item == null:
 		return Reject.ALREADY_OWNED
 	if item.kind == ShopItem.Kind.BUY_PRINTER and state.line_count() >= MAX_LINES:
 		return Reject.MAX_LINES
+	# S2：模组的槽位校验**放在 Shop**（ROADMAP S2 原文：「不要在 UI 里算」）。
+	# 没传 target_line 时退回主产线——与 `buy` 的兜底口径一致（测试/旧调用方）。
+	if item.kind == ShopItem.Kind.MOD:
+		var mod_line := target_line if target_line != null else _first_line(state)
+		if mod_line != null and not mod_line.can_add_mod(item.mod_id):
+			return Reject.NO_SLOT
 	if state.money < item.price:
 		return Reject.NO_MONEY
 	return Reject.NONE
 
 
-static func can_buy(state: FarmRunState, item: ShopItem) -> bool:
-	return reject_reason(state, item) == Reject.NONE
+static func can_buy(state: FarmRunState, item: ShopItem,
+		target_line: ProductionLine = null) -> bool:
+	return reject_reason(state, item, target_line) == Reject.NONE
 
 
 static func reject_text(r: Reject) -> String:
@@ -40,6 +49,7 @@ static func reject_text(r: Reject) -> String:
 		Reject.NO_MONEY: return "余额不足"
 		Reject.ALREADY_OWNED: return "已拥有"
 		Reject.MAX_LINES: return "已达产线上限"
+		Reject.NO_SLOT: return "槽位不足（或这台机已装过该模组）"
 	return ""
 
 
@@ -55,7 +65,10 @@ static func reject_text(r: Reject) -> String:
 ## 只是玩家做不到他想做的事。
 static func buy(state: FarmRunState, item: ShopItem, tier_for_new_line: PrintSpeedTier,
 		target_line: ProductionLine = null) -> bool:
-	if not can_buy(state, item):
+	# ⚠ 槽位校验要带上 `target_line`：模组是「装到这台机上」的，
+	# 槽位是**这台机**的。忘了传就会用主产线去判，玩家给 2 号买会被判成
+	# "1 号还有槽"或"1 号没槽"——两种都错，而且不会报错。
+	if not can_buy(state, item, target_line):
 		return false
 
 	state.money -= item.price
@@ -81,6 +94,12 @@ static func buy(state: FarmRunState, item: ShopItem, tier_for_new_line: PrintSpe
 				line.multiply_fail_rate(0.75)
 		ShopItem.Kind.BUY_FILAMENT:
 			state.filament_rolls += 1
+		ShopItem.Kind.MOD:
+			# S2：装到被指定的那台机上。槽位在 `can_buy` 里已经验过
+			# （`ProductionLine.can_add_mod`），这里再调一次只是走唯一入口。
+			var mod_line := target_line if target_line != null else _first_line(state)
+			if mod_line != null:
+				mod_line.add_mod(item.mod_id)
 	return true
 
 

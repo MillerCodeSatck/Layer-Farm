@@ -60,6 +60,18 @@ var recovery_left: float = 0.0
 ## 挂在产线上只有一处代价：`is_idle()` 必须同时看这个标记，
 ## 否则「打完待处理」会被当成"空闲"，自动开工逻辑立刻把下一单顶掉。
 var postproc_pending: bool = false
+## S2：这台机装着的改造模组（`data/mods.json` 的 id）。
+##
+## == 为什么是 id 数组、不是直接存乘数 ==
+## 与机型/模型同一条纪律（G8/G9）：**数值真源永远是表**。
+## 存乘数的话，`mods.json` 里调了 fail_mult，旧档还是旧数字；
+## 而"这台机装了哪些模组"是局内事实，才应该存档。
+##
+## 有副作用的地方只有一个：`effective_fail_rate()` 会乘上
+## `ModDef.oracle_multiplier(mods)`。所以**装了模组之后必须重建 job**
+## 才生效——不过 `for_line()` 每次都读 `effective_fail_rate()`，
+## 新开的单自然带上；正在打的那件保持旧值（见 `from_dict` 里那条注释）。
+var mods: Array[StringName] = []
 
 
 ## 显式覆盖值。< 0 表示"不覆盖，按 id 查表"。
@@ -142,7 +154,48 @@ func tags() -> PackedStringArray:
 
 ## 实际生效的失效率（/小时）
 func effective_fail_rate(debug_mult: float = 1.0) -> float:
-	return maxf(0.0, base_fail_rate * fail_rate_multiplier * debug_mult)
+	# S2：模组的失效率乘数也算进来。**唯一实现在 `ModDef.oracle_multiplier`**——
+	# 这里只转发，不在产线上再算一遍（协同要按整组算，单看一个模组算不出来）。
+	return maxf(0.0, base_fail_rate * fail_rate_multiplier * mod_fail_multiplier() * debug_mult)
+
+
+## S2：这台机装的模组带来的失效率乘数（1.0 = 没装 / 抵消到 1）。
+func mod_fail_multiplier() -> float:
+	if mods.is_empty():
+		return 1.0
+	return ModDef.oracle_multiplier(mods)
+
+
+## S2：这台机有多少个模组槽。上限来自机型 .tres 的 `slot_count`
+## （入门机 2 / 中型机 4 / 树脂机 1）。没有机型 .tres 时退回 2（入门机）。
+func mod_slots() -> int:
+	var row := Balance.by_printer(printer_id)
+	var pid := StringName(String(row.get("id", "")))
+	var def := PrinterDef.from_table(pid)
+	return maxi(1, def.slot_count)
+
+
+## S2：已占用的模组槽数。
+func mod_slots_used() -> int:
+	return ModDef.slots_used(mods)
+
+
+## S2：还能不能装这个模组（槽位够 + 没装过同一个）。
+func can_add_mod(mod_id: StringName) -> bool:
+	if mods.has(mod_id):
+		return false
+	var m := ModDef.by_id(mod_id)
+	if m == null:
+		return false
+	return mod_slots_used() + m.slot_cost <= mod_slots()
+
+
+## S2：装一个模组。成功返回 true（不改 job —— 下一单自然带上）。
+func add_mod(mod_id: StringName) -> bool:
+	if not can_add_mod(mod_id):
+		return false
+	mods.append(mod_id)
+	return true
 
 
 func is_idle() -> bool:
@@ -280,6 +333,9 @@ func to_dict() -> Dictionary:
 		# 回来发现那件活已经「可结算」了，后处理小游戏凭空跳过。
 		# ROADMAP 里 S4 的 `SAVE_VERSION` 升到 2 正是因为这条语义变化。
 		"postproc_pending": postproc_pending,
+		# S2：模组 id 数组。**存 id 不存乘数**（数值真源在 data/mods.json）。
+		# 这是「加字段 + 给默认值（空数组）」的兼容改动 → SAVE_VERSION 不升。
+		"mods": mods.map(func(x): return str(x)),
 		"job": _job_to_dict(),
 	}
 
@@ -349,6 +405,14 @@ func from_dict(d: Dictionary, rng: RandomNumberGenerator) -> void:
 	# v1 档被拒绝加载（`apply()` 会先看版本），所以这里其实只会读到 v2 档。
 	# 留默认值是为了让「手工改过的档」「测试直接造 dict」也不崩。
 	postproc_pending = bool(d.get("postproc_pending", false))
+	# S2：模组。老档（v2）没有这个字段 → 空数组 = 没装模组 = 旧行为。
+	# 类型/内容都容忍：不是数组就当空；数组里不是字符串的跳过。
+	mods.clear()
+	var raw_mods: Variant = d.get("mods", [])
+	if raw_mods is Array:
+		for raw in (raw_mods as Array):
+			if raw is String and not (raw as String).is_empty():
+				mods.append(StringName(raw as String))
 
 	var jd: Variant = d.get("job", {})
 	if not (jd is Dictionary) or (jd as Dictionary).is_empty():

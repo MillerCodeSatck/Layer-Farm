@@ -44,6 +44,8 @@ const POSTPROC_FAIL_PAY_RATIO := 0.5
 @onready var _status: Label = $UI/Root/Status
 @onready var _hint: Label = $UI/Root/Hint
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
+## S2：改造模组的按钮行（选中那台机的槽位）。
+@onready var _mod_box: HBoxContainer = $UI/Root/ModBox
 @onready var _action_box: HBoxContainer = $UI/Root/ActionBox
 
 var _rng: RandomNumberGenerator
@@ -254,6 +256,7 @@ func _ready() -> void:
 	var loaded := _load_or_new_game()
 
 	_build_tier_buttons()
+	_build_mod_buttons()
 	# 点某一列 → 右侧渲染区换成那台机
 	if _panel != null:
 		_panel.line_selected.connect(_on_line_selected)
@@ -737,7 +740,12 @@ func _settle_line(line: ProductionLine) -> void:
 func _try_buy(item: ShopItem) -> bool:
 	if item == null:
 		return false
-	var r := Shop.reject_reason(_state, item)
+	# 改造/模组装到**当前选中**的那台机上——玩家点着 2 号买喷嘴，就该改 2 号。
+	# 这里必须显式传：Shop.buy 拿不到"界面选中了谁"这个状态。
+	# ⚠ S2：`reject_reason` 也要传 target——模组槽位是**这台机**的，
+	# 不传就会拿主产线去判（给 2 号买会被 1 号的槽位误判）。
+	var target := _selected_line_obj()
+	var r := Shop.reject_reason(_state, item, target)
 	if r != Shop.Reject.NONE:
 		_last_settlement_text = "买不了：%s（%s）" % [item.display_name, Shop.reject_text(r)]
 		_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
@@ -745,14 +753,15 @@ func _try_buy(item: ShopItem) -> bool:
 		return false
 
 	var before_lines := _state.line_count()
-	# 改造装到**当前选中**的那台机上——玩家点着 2 号买喷嘴，就该改 2 号。
-	# 这里必须显式传：Shop.buy 拿不到"界面选中了谁"这个状态。
-	var target := _selected_line_obj()
 	var ok := Shop.buy(_state, item, PrintSpeedTier.by_id(&"standard"), target)
 	if not ok:
 		return false
 	# 改造类商品要说清落在哪台机上，否则玩家只看到"花了 420"却不确认效果在哪。
-	if item.kind == ShopItem.Kind.UPGRADE_NOZZLE and target != null:
+	if item.kind == ShopItem.Kind.MOD and target != null:
+		_last_settlement_text = "购入 %s，花费 %d 元（装于%s，失效率 ×%.2f，槽 %d/%d）" % [
+			item.display_name, item.price, _line_prefix(target),
+			target.mod_fail_multiplier(), target.mod_slots_used(), target.mod_slots()]
+	elif item.kind == ShopItem.Kind.UPGRADE_NOZZLE and target != null:
 		_last_settlement_text = "购入 %s，花费 %d 元（装于%s失效率 ×%.2f）" % [
 			item.display_name, item.price, _line_prefix(target), target.fail_rate_multiplier]
 	else:
@@ -976,6 +985,11 @@ func _refresh_hint() -> void:
 	var catalog := ShopItem.catalog()
 	for i in catalog.size():
 		var it := catalog[i]
+		# S2：**模组不进这一行**——它们没有数字键（键位 1—5 都给了前 5 件），
+		# 列在这里只会显示一个按不出来的编号。模组走 `ModBox` 的按钮行，
+		# 与档位按钮同一套 UI 语言。
+		if it.kind == ShopItem.Kind.MOD:
+			continue
 		var tag := ""
 		if it.kind == ShopItem.Kind.BUY_PRINTER and _state.line_count() >= Shop.MAX_LINES:
 			tag = "（满）"
@@ -1226,6 +1240,8 @@ func _refresh_status() -> void:
 	_refresh_detail()
 	# 档位按钮跟选中走：换一台机就要换成那台的档位
 	_refresh_tier_buttons()
+	# S2：模组按钮跟着选中那台走（槽位/已装/可买都是这台机的状态）
+	_refresh_mod_buttons()
 
 	if _status == null:
 		return
@@ -1364,6 +1380,61 @@ func _refresh_tier_buttons() -> void:
 		var is_current := current != null and _tiers[i].id == current.id
 		b.set_pressed_no_signal(is_current)
 		b.disabled = current == null
+
+
+## S2：建改造模组的按钮行（每个模组一个按钮）。
+##
+## 与档位按钮同形：**按钮不是装饰**——玩家靠它买模组，而且按钮的
+## enabled 状态要实时反映「这台机槽位够不够 / 装没装过」。
+func _build_mod_buttons() -> void:
+	if _mod_box == null:
+		return
+	for c in _mod_box.get_children():
+		c.queue_free()
+	for m in ModDef.all():
+		if m == null:
+			continue
+		var b := Button.new()
+		b.text = "%s ¥%d" % [m.display_name, m.price]
+		b.tooltip_text = "%s（占 %d 槽）" % [m.effect_text, m.slot_cost]
+		b.pressed.connect(_choose_mod.bind(m.id))
+		_mod_box.add_child(b)
+	_refresh_mod_buttons()
+
+
+## S2：按选中那台机刷模组按钮的可用状态。
+##
+## == 为什么 disabled 要看 `can_add_mod` 而不是只看钱 ==
+## 槽位是这台机的状态：1 槽的树脂机装了「首层检测」之后，
+## 所有模组按钮都该变灰——否则玩家点下去只会得到一句"买不了"，
+## 而按钮看上去是能点的。`Shop.reject_reason` 仍是唯一判据（不重复写规则），
+## 这里只是把它的结论画成按钮状态。
+func _refresh_mod_buttons() -> void:
+	if _mod_box == null:
+		return
+	var line := _selected_line_obj()
+	var mods := ModDef.all()
+	var kids := _mod_box.get_children()
+	for i in mini(kids.size(), mods.size()):
+		var b := kids[i] as Button
+		if b == null:
+			continue
+		var m := mods[i]
+		var item := ShopItem.by_id(StringName("mod_%s" % String(m.id)))
+		if line == null or item == null:
+			b.disabled = true
+			continue
+		b.disabled = Shop.reject_reason(_state, item, line) != Shop.Reject.NONE
+		b.tooltip_text = "%s（占 %d 槽，本机 %d/%d 槽）" % [
+			m.effect_text, m.slot_cost, line.mod_slots_used(), line.mod_slots()]
+
+
+## S2：按模组按钮 = 给**选中那台机**买这个模组。复用 `_try_buy` 的唯一入口。
+func _choose_mod(mod_id: StringName) -> void:
+	var item := ShopItem.by_id(StringName("mod_%s" % String(mod_id)))
+	if item == null:
+		return
+	_try_buy(item)
 
 
 func _show_actions() -> void:

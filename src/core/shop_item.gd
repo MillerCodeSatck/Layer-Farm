@@ -15,6 +15,10 @@ enum Kind {
 	BUY_PRINTER,    ## 增加一条产线：能同时打更多单，但要分别管理
 	UPGRADE_NOZZLE, ## 永久降低本机失效率（可叠加，有衰减）
 	BUY_FILAMENT,   ## 补充耗材，避免"没料可打"
+	## S2：改造模组。装到**选中的那台机**上，占它的槽位（机型 .tres 的 slot_count）。
+	## 效果落点是 `ProductionLine.mods` → `effective_fail_rate()`，
+	## 槽位校验在 `Shop.reject_reason` → `Reject.NO_SLOT`。
+	MOD,
 }
 
 var id: StringName = &""
@@ -31,6 +35,14 @@ var price: int = 0
 ##
 ## 真源在 `data/printers.json`：这里只存 id，价格/速度/失效率都从表里取。
 var printer_id: StringName = &""
+## S2：买的是哪个**模组**（`data/mods.json` 的 id）。
+##
+## == 为什么不在商品上抄一份效果数值 ==
+## 与 `printer_id` 同一条理由：商品是"卖什么"，模组的数值真源在
+## `data/mods.json`（`ModDef`）。抄一份 `fail_mult` 到商品上，
+## 后来调平衡时就要改两处，而"改了商品那处"和"改了表那处"看不出区别。
+## 商品只存 id，`ModDef.by_id(id)` 现查。
+var mod_id: StringName = &""
 ## 这件商品是否改变玩法（而非仅数值）。所有在售商品都必须为 true。
 var changes_play: bool = true
 ## 一句话说明它改变了什么决策
@@ -44,6 +56,7 @@ static func kind_name(k: Kind) -> String:
 		Kind.BUY_PRINTER: return "设备"
 		Kind.UPGRADE_NOZZLE: return "改造"
 		Kind.BUY_FILAMENT: return "耗材"
+		Kind.MOD: return "模组"
 	return "?"
 
 
@@ -107,6 +120,24 @@ static func catalog() -> Array[ShopItem]:
 	fil.decision_change = "决定先补料还是先攒钱买机器"
 	fil.effect_text = "+1 卷耗材，每单消耗 1 卷"
 	out.append(fil)
+
+	# == S2：改造模组商品 ==
+	# **从 `data/mods.json` 现读**（`ModDef.all()`），不在这里再抄一份模组数值。
+	# 表里加一行模组 → 商店自动多一件商品。抄一份的话，加模组要改两个地方，
+	# 而"改了表没改商品"的症状只是「表里有但这个买不到」。
+	#
+	# ⚠ 顺序：接在上面 5 件之后。UI 的数字键（p1_buy_1..5）是按
+	# `catalog()` 的下标绑的，插到中间会让「按 3 补料」变成买别的。
+	for m in ModDef.all():
+		var item := ShopItem.new()
+		item.id = StringName("mod_%s" % String(m.id))
+		item.display_name = m.display_name
+		item.kind = Kind.MOD
+		item.price = m.price
+		item.mod_id = m.id
+		item.decision_change = m.decision_change
+		item.effect_text = "%s（占 %d 槽）" % [m.effect_text, m.slot_cost]
+		out.append(item)
 
 	return out
 

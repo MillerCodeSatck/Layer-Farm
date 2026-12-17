@@ -5,6 +5,40 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S2 · 改造模组（第一刀：数据表 + 逻辑 + 槽位校验 + `--verify-mod-synergy`）
+
+**改了什么**：ROADMAP S2「6 个改造模组 + 协同/冲突」。这一刀落地的是**模组本身**：
+`data/mods.json` 六行（`slot_cost` / `fail_mult` / `price` / `synergy` / `conflict`），
+效果落 `ProductionLine`，槽位校验落 `Shop`（**不在 UI 算**），存档新增 `lines[i].mods`。
+
+| 文件 | 改动 |
+|-|-|
+| `data/mods.json` | **新表**：6 个模组（首层检测 / 报警灯 / 静音套件 / 特殊耗材支持 / 废料传送带 / 断电续打），字段 `slot_cost` / `fail_mult` / `price` / `synergy` / `conflict` |
+| `src/core/mod_def.gd` | **新类**（`class_name ModDef`）：`all()` / `by_id()` / `oracle_multiplier(ids)` / `benefit(ids)` / `has_pair(ids, field)` / `slots_used(ids)`；`SYNERGY_BONUS=0.90` / `CONFLICT_PENALTY=1.15` |
+| `src/core/balance.gd` | `MODS_PATH` / `mods()` / `is_mods_from_file()`（与 printers/models 同一套 `_read_table`） |
+| `src/core/production_line.gd` | `mods: Array[StringName]`；`mod_fail_multiplier()` / `mod_slots()` / `mod_slots_used()` / `can_add_mod()` / `add_mod()`；`effective_fail_rate()` 乘上模组乘数；`to_dict` / `from_dict` 存 `mods`（加字段给默认，**`SAVE_VERSION` 不升**） |
+| `src/core/shop_item.gd` | `Kind.MOD` + `mod_id` 字段；`catalog()` 末尾从 `ModDef.all()` 现读 6 件模组商品（**不抄数值**） |
+| `src/core/shop.gd` | `Reject.NO_SLOT`；`reject_reason/can_buy` 收 `target_line`；`buy` 对 `Kind.MOD` 调 `line.add_mod()` |
+| `src/ui/p1_demo.gd` | `ModBox` 按钮行（`_build_mod_buttons` / `_refresh_mod_buttons` / `_choose_mod`）；`_try_buy` 传 `target` 给 `reject_reason`；`_refresh_hint` 的商店行**跳过模组**（模组没有数字键） |
+| `scenes/prototype/p1_print_demo.tscn` | 新增 `UI/Root/ModBox`（HBoxContainer） |
+| `src/ui/p1_verify.gd` | **新门禁 `--verify-mod-synergy`**：枚举所有两两组合断言存在协同对 + 冲突对；顺带验「效果落 ProductionLine」「槽位校验在 Shop」「同模组不能重复装」 |
+| `tests/run_tests.gd` | `_test_mod_def`（11 条断言：单装 / 协同 / 冲突 / 单向不算一对 / 空与未知 id / 槽位合计） |
+| `tools/run_gates.py` | 接入 `mod-synergy`（26 → **27 项**） |
+
+**协同 / 冲突怎么算**（`ModDef.oracle_multiplier` 唯一实现）
+- 收益 = 失效率下降量 `1 − oracle_multiplier(组合)`
+- 单装 = `fail_mult`；一对模组同时装再乘 `SYNERGY_BONUS`（<1）或 `CONFLICT_PENALTY`（>1）
+- 判定「一对」要求**互相指向**（`A.synergy == B.id` 且 `B.synergy == A.id`），单向不算
+- 顺序：**先协同后冲突**（冲突要能抵消协同收益）
+
+**验证**
+- `run_gates.py` **27/27 通过**（198.2s，RC=0；`mod-synergy` 2.0s）
+- 单元测试 **717/717**（+11，其余来自 `catalog()` 变长后被既有循环覆盖的断言）
+- **变异验证**：清掉 `first_layer.synergy`（破坏互指）→ 门禁报
+  `✗ 没有任何协同对：模组退化成纯数值升级（GDD §5.1 反对）`、`结论=FAIL`、RC=1
+
+---
+
 ### S4 · 后处理「一步附加判定」（质检）——ROADMAP 的降级条款落地
 
 **改了什么**：ROADMAP S4 原文「**质检 / 分拣两道工序降级为『拆支撑后一步附加判定』**，
