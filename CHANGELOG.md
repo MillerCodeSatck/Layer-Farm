@@ -5,6 +5,51 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S4 · 后处理接进主流程（`--verify-postproc-flow`）
+
+**改了什么**：`PRINTING → DONE → [待后处理] → 拆支撑 → 结算` 这条链路
+第一次真的接在了 `p1_demo` 上。上一轮的 `postproc_pending` 只是数据层，
+这一轮是**接线**。
+
+| 文件 | 改动 |
+|-|-|
+| `src/ui/p1_demo.gd` | `_postproc_enabled` 开关（玩法 true / 验收 false）；`_process` 的 `finished` 分支改走 `_begin_postproc()`；新增 `_begin_postproc` / `_open_postproc_panel` / `_on_postproc_item_finished` / `_close_postproc_panel`；`_settle_line` 后台产线按 `auto_quality` 折算（`POSTPROC_FAIL_PAY_RATIO = 0.5`）；读档恢复待后处理面板 |
+| `src/ui/post_proc_spike.gd` | 新增 `one_shot` + `item_finished` 信号 + `begin_one_shot(difficulty)` + `_rebuild_same_item()`（报废 = 同难度重来） |
+| `src/core/post_proc.gd` | 新增 `auto_quality(supports_removal)`：难度 1=1.0、5=0.5 的后台自动后处理合格率 |
+| `src/ui/p1_verify.gd` | 新门禁 `--verify-postproc-flow`（5 条断言，见下） |
+| `tools/run_gates.py` | 接入 `postproc-flow`，门禁 **25 → 26 项** |
+
+**门禁断言（5 条）**
+
+① 打完那一帧 `postproc_pending == true` 且**钱没变、订单还在**（没结算）
+② 拆支撑面板真的被建出来
+③ 面板难度 == 模型表的 `supports_removal`（不是随机）
+④ 拆完（调 `_on_postproc_item_finished`）→ 余额增加、`postproc_pending` 清掉
+⑤ 面板被收掉
+
+**为什么要有 `_postproc_enabled` 开关**
+「打完即结算」是 23 条既有门禁的全部假设（`filament-e2e` / `clock` /
+`lines-run` …）。把后处理无条件插进去它们会全红。判据沿用
+`_is_clean_start()`（带任何 `--` 参数 = 验收模式）→ 开关关掉；
+新门禁自己把开关打开来验完整链路。
+
+**后台产线不弹小游戏**（ROADMAP 原文）：多机后每台都手动拆支撑 =
+"重复感"当场坐实（GDD 风险 3）。所以后台走**折算**：
+`PostProc.auto_quality(supports_removal)` → 不合格 → 报酬 ×0.5；
+用 `_rng` 掷（同档重进结果一致）。
+
+**验证**：`run_gates.py` **26/26 通过**（92.7s，RC=0）；
+`--verify-postproc-flow` 单条 22.3s / 9.3s 均 OK；
+**变异验证**：删掉门禁里 `d._begin_postproc()` 调用 → 报 2 条失败、结论=FAIL、RC=1。
+
+**注意**：`postproc-flow` 在全量里出现过 **120s 超时**（同一份代码单条 22.3s、
+9.3s 通过，复跑全量又 26/26）。日志停在 `[order]` 之后、结论行之前 ——
+就是上一轮 `judge_timeout` 说的那种「Godot headless 偶发不退出」的另一种形态
+（**结论行还没打完**就被超时杀掉，所以 `judge_timeout` 兜不住）。
+门禁里已留 3 个步骤进度 print（④ / ④a / ④b），下次超时能定位到具体停在哪一行。
+
+---
+
 ### S4 · 待后处理态 + `SAVE_VERSION` 1 → 2（第二条门禁 `--verify-postproc-state`）
 
 **改了什么**：ROADMAP S4 写的「`DONE` 的语义从『可以收钱』变成『可以开始后处理』」

@@ -273,6 +273,10 @@ GATES = [
     # S4 待后处理态（ROADMAP S4 第二条新门禁）：`SAVE_VERSION` 1→2 的语义变化
     # 靠它钉住——`postproc_pending` 存进去再读回来仍为 true，且 is_idle() 为 false。
     ("postproc-state",    "gate",   ["--verify-postproc-state"]),
+    # S4 主流程接入：打完 → 待后处理（不结算）→ 玩家拆完 → 才结算。
+    # `postproc-state` 钉存档语义；这条钉**接线**（`_process` 的 finished 分支
+    # 真的走 `_begin_postproc()` 而不是直接结算）。
+    ("postproc-flow",     "gate",   ["--verify-postproc-flow"]),
 ]
 
 

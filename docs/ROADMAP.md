@@ -635,7 +635,7 @@ godot --path . -- --print-fail-rate       # 只打印当前生效失败率，便
 | **S0** | **数据表化（G8 + G9）** | — | 3—5 | ✅ 已完成 2026-12-13 |
 | S1 | 3 种机型，差异可感 | S0 | 7—9 | ✅ 已完成 2026-12-13（方案 A） |
 | S5 | 10 个模型 + 需求表 + **订单选择（G4）** | S0、S1 | 10—12 | ✅ **已完成**（2026-12-15）：数据/需求表 + G4 订单选择（Q/W/E 候选池） |
-| S4 | 后处理小游戏（拆支撑 / 质检 / 分拣） | S5 | 12—15 | ⏳ **进行中**：灰盒 spike 第 2 轮 bench 通过（2026-12-16）；待后处理态 + 存档 v2 + `postproc-state` 门禁已落地（2026-12-16）；**小游戏尚未接进主流程** |
+| S4 | 后处理小游戏（拆支撑 / 质检 / 分拣） | S5 | 12—15 | ⏳ **进行中**：灰盒 spike 第 2 轮 bench 通过（2026-12-16）；待后处理态 + 存档 v2 + `postproc-state` 门禁（2026-12-16）；后处理接进主流程 + `postproc-flow` 门禁（2026-12-17）；**质检/分拣两工序未做** |
 | S2 | 6 个改造模组 + 协同/冲突 | S1 | 8—10 | 装首层检测 → 失效率数字当场下降 |
 | S3 | 技能树雏形（每路径 2 节点） | S1、S5、S2 | 8—10 | 点完一个节点 → 最优打法变了 |
 | S6 | 农场 AI 助手（规则 + 模板文本） | S1 | 5—7（可与 S2/S3 并行） | 新手不看文档也能打出第一单 |
@@ -1068,6 +1068,33 @@ v1 → v2 后它会走「版本不符」分支（VERSION_MISMATCH）而不是「
 无结论行 → 判红（卡在半路）。「先判红再判绿」。
 
 
+#### 实际落地（2026-12-17）· 后处理接进主流程
+
+**做到哪了**：`PRINTING → DONE → [待后处理] → 拆支撑 → 结算` 这条链第一次
+真的接在了 `p1_demo` 上。上一轮只是数据层（`postproc_pending`），这一轮是**接线**。
+
+| 项 | 实际做法 / 原因 |
+|-|-|
+| 门槛 | `_process` 的 `finished` 分支：`if _postproc_enabled: _begin_postproc() else: _settle_order()` |
+| 开关 | `_postproc_enabled`（玩法 true / 验收 false，判据同 `_is_clean_start()`）—— 23 条既有门禁都假设「打完即结算」，无条件插进去会全红；新门禁自己打开开关验链路 |
+| 面板 | 复用 `PostProcSpike`（灰盒），新增 `one_shot` + `item_finished` 信号 + `begin_one_shot(difficulty)`；报废 = **同难度**重来（`_rebuild_same_item`，不能随机换难度） |
+| 难度 | 取模型的 `supports_removal`（不是随机）—— 玩家要能看出「这件本来就难拆」 |
+| 结算 | 拆完 → `finish_postproc()` → `_settle_order()`（钱才进账）；`_watching` 同置真，防止 `_process` 直接走结算 |
+| 读档 | 主产线 `postproc_pending` → 重弹面板（否则"关掉游戏重进，后处理凭空跳过"） |
+| 后台产线 | **不弹小游戏**：`PostProc.auto_quality(supports_removal)` → 不合格报酬 ×`POSTPROC_FAIL_PAY_RATIO`(0.5)，`_rng` 掷（同档重进一致） |
+| 门禁 | `--verify-postproc-flow`，5 条断言，接入 `run_gates.py`（25 → **26 项**） |
+
+**验证**：`run_gates.py` **26/26 通过**（92.7s，RC=0）；单条 22.3s / 9.3s 均 OK；
+**变异验证**：删掉门禁里的 `d._begin_postproc()` → 报 2 条失败、结论=FAIL、RC=1。
+
+**已知抖动**：`postproc-flow` 在全量里出现过 120s 超时（同份代码单条 22.3s、9.3s 通过，
+复跑全量又 26/26）。日志停在 `[order]` 之后、**结论行之前** —— 是
+`judge_timeout` 兜不住的那种形态（结论还没打完就被超时杀）。门禁已留 3 个
+步骤进度 print（④ / ④a / ④b）用于下次定位。
+
+**还没做**：质检 / 分拣两道工序（ROADMAP 原文"降级为拆支撑后一步附加判定"）。
+
+
 ---
 ### S2 · 6 个改造模组 · 8—10 天
 
@@ -1153,6 +1180,7 @@ S1（机型）/ S5（模型选择）/ S2（模组）都到位后，才有东西�
 | `--verify-demand-matrix` | S5 | 无严格支配模型（≥3 对互为非支配）；需求轮转能翻转最优 |
 | `--verify-postproc-bench` | S4 | 200 件耗时分布落在 3—8 秒 |
 | `--verify-postproc-state` | S4 | 待后处理态可存档 / 读档 |
+| `--verify-postproc-flow` | S4 | 打完 → 待后处理（不结算）→ 拆完 → 才结算（接线） |
 | `--verify-mod-synergy` | S2 | 存在协同对（> 单装之和）与冲突对（< 单装） |
 | `--verify-skill-paths` | S3 | 三条路径的最优策略 argmax 互不相同 |
 | `--verify-ai-hints` | S6 | 5 种典型局面给出不同建议 |

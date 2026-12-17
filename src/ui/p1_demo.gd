@@ -29,6 +29,13 @@ const REAL_SECONDS_TO_GAME_SECONDS := 100.0
 ## 2.5 秒足够读完一行，又不至于跨进下一单的进度。
 const SETTLEMENT_TEXT_LIFETIME := 2.5
 
+## S4：后台产线「自动后处理未过关」时，这一单的报酬压到多少。
+##
+## 与 S1 的 `OrderDef.OFF_SPEC_PAY_RATIO = 0.25`（工艺不符）同一类口径：
+## 「东西交出去了，但不对」→ 只付一小部分。取 0.5 = 半价，
+## 让「难拆支撑的模型」在后台跑明显更亏（该用玩家手动拆），但不至于亏到崩盘。
+const POSTPROC_FAIL_PAY_RATIO := 0.5
+
 @onready var _view: LayerStackView = $LayerStackView
 @onready var _panel: VBoxContainer = $UI/Root/LinePanel
 @onready var _public_info: Label = $UI/Root/PublicInfo
@@ -43,6 +50,25 @@ var _rng: RandomNumberGenerator
 var _tiers: Array[PrintSpeedTier] = []
 var _watching: bool = false          ## 失败后是否处于"处置选择"状态
 var _fail_layer: int = -1
+
+## S4：主产线打完 → 先做后处理（拆支撑小游戏）→ 才结算。
+##
+## == 为什么要有这个开关 ==
+## 「打完即结算」是 G4 之前（以及 23 条现有门禁）的全部假设：
+## `--verify-filament-e2e` / `--verify-clock` / `--verify-lines-run` …
+## 都直接跑到交付打款。若把后处理无条件插进去，它们全部会红。
+##
+## 所以：**玩法路径 true，验收路径 false**（判据同 `_is_clean_start()`），
+## 由专门的 `--verify-postproc-flow` 去验「开关打开时的完整链路」。
+## 这不是「测试专用旁路」——`_is_clean_start()` 本来就是全项目「验收模式」的
+## 定义（见那里的说明：带任何 `--` 参数）。
+var _postproc_enabled: bool = true
+## S4：后处理面板（拆支撑小游戏）。只在有待处理件时存在，做完即销毁。
+var _postproc_panel: PostProcSpike = null
+## S4：这次后处理的是哪件活（`supports_removal` = 拆支撑难度 1—5）。
+var _postproc_difficulty: int = 1
+## S4：读档恢复出的「待后处理」标记（`_load_or_new_game` 设，`_ready` 用它开面板）。
+var _postproc_pending_on_load: bool = false
 
 var _state := FarmRunState.new()
 ## G3：机型定义。此前 `data/prototype/printer_p1.tres` 虽然写得很完整却**从未被加载**过
@@ -166,6 +192,12 @@ func _ready() -> void:
 	_rng = RandomNumberGenerator.new()
 	_rng.randomize()
 
+	# S4：验收模式关掉后处理门槛 —— 23 条现有门禁都假设「打完即结算」。
+	# 判据与 `_is_clean_start()` 同一口径（带任何 `--` 参数）。
+	# 想让某条门禁验「开关打开」时，由它自己把 `_postproc_enabled = true` 设回来
+	# （`--verify-postproc-flow` 就是这么做的）。
+	_postproc_enabled = not _is_clean_start()
+
 	_tiers = PrintSpeedTier.presets()
 
 	# G3：机型数据真的要读。以前这个 .tres 存在但 0 个加载点——
@@ -215,6 +247,10 @@ func _ready() -> void:
 		_render_slot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_render_slot.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_refresh_hint()
+	# S4：读档恢复的「待后处理」→ 重新弹出拆支撑面板（见 `_load_or_new_game`）。
+	# 必须在这之后、`_start_job` 之前：`_start_job` 会把 `_postproc_pending` 覆盖掉。
+	if _postproc_pending_on_load:
+		_open_postproc_panel(_postproc_difficulty)
 	# 读档成功就不开工：那件活还在，`_push_view_state` 会把进度画出来。
 	# 这里开工会让读档后的第一帧闪一下"第 0 层"，并且多扣一卷料。
 	if not loaded:
@@ -402,6 +438,69 @@ func _full_job_hours() -> float:
 	return float(_job.total_layers) * float(_job.seconds_per_layer) / 3600.0
 
 
+## S4：主产线打完 → 进入「待后处理」并弹出拆支撑面板。
+##
+## 这一刻**还没结算**（钱没进账、订单没清）。门禁 `--verify-postproc-state`
+## 钉住的正是这条语义：`postproc_pending == true` 且 `is_idle() == false`。
+##
+## `_watching` 一起置真：它在 `_process` 里是「主产线这一帧不推进」的总闸
+## （四选一等待时也是它）。不置的话 `_process` 会拿 DONE 的 job 继续
+## `tick()`——虽然 tick 会直接返回，但 `_advance_extra_lines` 之外的分支
+## 会走到 `_settle_order()` 去，等于把后处理跳过去。
+func _begin_postproc() -> void:
+	var line := _state.lines[0]
+	if not line.begin_postproc():
+		# 不是 DONE（或没有 job）——不该走到这里。落回直接结算，
+		# 免得卡在「永远不结算」的状态里（比 Red 更糟的是静默卡死）。
+		push_warning("[postproc] begin_postproc() 拒绝：job 不是 DONE，改为直接结算")
+		_settle_order()
+		return
+	_watching = true
+	# 难度取**这份模型**的 supports_removal（不是随机）：玩家要能看出
+	# 「这件本来就难拆」而不是「我手抖」。S5 起模型是表里的一行。
+	_postproc_difficulty = Balance.model_supports_removal(line.model_id)
+	_open_postproc_panel(_postproc_difficulty)
+
+
+## S4：开拆支撑面板（灰盒）。挂到 UI 上、玩家点完发 `item_finished`。
+func _open_postproc_panel(difficulty: int) -> void:
+	_close_postproc_panel()
+	var panel := PostProcSpike.new()
+	panel.one_shot = true
+	# ⚠ `set_anchors_preset` 只改 anchors、不改 offsets → size 仍是 0
+	# → `_gui_input` 命中测试全落空（点方块没反应）。必须用
+	# `set_anchors_and_offsets_preset`，且**先入树再设**
+	# （灰盒 spike 第 1 轮踩过的坑，写在这里免得再踩一次）。
+	add_child(panel)
+	panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	panel.begin_one_shot(difficulty)
+	panel.item_finished.connect(_on_postproc_item_finished)
+	_postproc_panel = panel
+	_settlement_ttl = 0.0
+	_last_settlement_text = ""
+	_last_outcome_text = "后处理：点掉全部支撑组（同色一组），误击率 > 30%% 会报废重来"
+	_refresh_status()
+
+
+## S4：拆完一件 → 收面板 → `finish_postproc()` → 才真正结算。
+func _on_postproc_item_finished(clicks: int, misclicks: int, elapsed_ms: float) -> void:
+	print("[postproc] 拆完：难度 %d，有效点击 %d，误击 %d，耗时 %.0fms"
+		% [_postproc_difficulty, clicks, misclicks, elapsed_ms])
+	_close_postproc_panel()
+	var line := _state.lines[0]
+	line.finish_postproc()
+	_watching = false
+	_last_outcome_text = ""
+	_settle_order()
+
+
+## S4：收起并销毁后处理面板（结算前 / 重开时都要调，避免残留面板挡住 UI）。
+func _close_postproc_panel() -> void:
+	if _postproc_panel != null and is_instance_valid(_postproc_panel):
+		_postproc_panel.queue_free()
+	_postproc_panel = null
+
+
 ## 本单打完，结算。
 ##
 ## Stage 4 起**结算只有一个实现**：`_settle_line`。主产线这里只补两件它专有的事——
@@ -539,10 +638,32 @@ func _start_job_on(line: ProductionLine, keep_ratio: float, resume: bool = false
 
 
 ## 额外产线交付一单。只结算，不抢玩家焦点。
+##
+## == S4：后台产线**不弹小游戏** ==
+## ROADMAP S4 原文：「后台产线：自动后处理，按 `supports_removal` 折算合格率，
+## **不塞小游戏**」。理由也在那儿：多机之后若每台都要手动拆支撑，玩家会被迫
+## 重复 4 次，"重复感"当场坐实——而 GDD 风险 3 正是最担心这个。
+##
+## 所以这里走**折算**：本件模型越难拆（supports_removal 越高），
+## 自动后处理的合格率越低 → 不合格按 `POSTPROC_FAIL_PAY_RATIO` 压价。
+## 主产线那边是玩家亲手拆的，只判「拆没拆完」（拆完 = 合格），不压价。
 func _settle_line(line: ProductionLine) -> void:
 	if line.order == null:
 		return
 	var r := OrderSettlement.deliver(line.order, line.elapsed_h, line.tags())
+	# S4：自动后处理的合格率折算（仅开关打开时；验收模式走原路）。
+	# 合格率 `auto_quality(难度)`：难度 1 = 1.0（必过），5 = 0.5（一半过关）。
+	# 过关与否用 `_rng` 掷——口径 C 下读档会回灌 seed，所以**同一档案重进两次
+	# 结果一致**（这正是「同一存档重进两次结果不同会让 bug 无法复现」那条纪律）。
+	var postproc_penalty := 1.0
+	if _postproc_enabled:
+		var diff := Balance.model_supports_removal(line.model_id)
+		var q := PostProc.auto_quality(diff)
+		if _rng.randf() >= q:
+			postproc_penalty = POSTPROC_FAIL_PAY_RATIO
+			r.payment = int(float(r.payment) * postproc_penalty)
+			print("[postproc] L%d 自动后处理未过关（难度 %d，合格率 %.0f%%）→ 报酬 ×%.2f"
+				% [line.index, diff, q * 100.0, postproc_penalty])
 	var paid := _state.apply_settlement(r)
 	# 同上：交付不扣料，料在 _start_job_on 领过了。
 	print("[order] L%d %s 用时 %.2fh / 时限 %.1fh -> %+d 元，余额 %d，耗材 %d"
@@ -665,6 +786,15 @@ func _load_or_new_game() -> bool:
 		# 主产线的失败信号要重新接上，否则修好后**下一次**炒面不会弹四选一。
 		if first.job != null and not first.job.failed_at_layer.is_connected(_on_failed):
 			first.job.failed_at_layer.connect(_on_failed)
+
+	# S4：读档时若主产线是「待后处理」，**要重新弹出拆支撑面板**。
+	# 这是 `--verify-postproc-state` 门禁的核心语义：
+	# 不恢复的话玩家等于在拆支撑界面关掉游戏，重进后那件活**凭空变成可结算**
+	# （后处理小游戏跳过）——而链上不会有任何地方报错，只能靠这条断言钉住。
+	if first.postproc_pending:
+		_watching = true
+		_postproc_pending_on_load = true
+		_postproc_difficulty = Balance.model_supports_removal(first.model_id)
 
 	print("[save] %s：余额 %d，耗材 %d，产线 %d，%s"
 		% [SaveGame.status_text(status), _state.money, _state.filament_rolls,
@@ -1384,7 +1514,13 @@ func _process(delta: float) -> void:
 		# 完成统计：状态刚变成 DONE 时记一次，并立即结算
 		if finished:
 			_state.record_completed()
-			_settle_order()
+			# S4：打完 → 先做后处理（拆支撑），**做完才结算**。
+			# 开关 `_postproc_enabled` 在验收模式下是 false（见 `_ready`），
+			# 所以 23 条既有门禁的行为一位都没变。
+			if _postproc_enabled:
+				_begin_postproc()
+			else:
+				_settle_order()
 	# 额外产线每帧都要推进，不能只在主产线停摆时才推进。
 	# 之前只在 `_job == null` 分支里调用，等于"主产线一开工，后台机器就冻住"——
 	# 4 列面板上表现为打印机 2/3/4 的剩余时间纹丝不动（截图核对时发现）。

@@ -67,6 +67,20 @@ var _done_scrap: int = 0
 ## bench 模式：不开窗口循环，由 `run_bench()` 驱动
 var _bench_mode: bool = false
 
+## S4 主流程接入：`one_shot` = 拆完**这一件**就发 `item_finished` 并停下，
+## 不进入「点一下继续下一件」的循环。
+##
+## == 为什么需要它 ==
+## 灰盒 spike 是「无限循环试玩」的（拆完自动摆下一件），因为 spike 要回答的是
+## "连做 200 次烦不烦"。但接进主流程之后，**一件后处理对应一件打印成品**——
+## 拆完就该回去结算，绝不能替玩家再摆一件。
+##
+## 默认 false：spike 入口（`--postproc-spike`）与 bench 都不受影响。
+var one_shot: bool = false
+
+## 拆完一件（`one_shot` 模式下由 `_click_at` 发出）。
+signal item_finished(clicks: int, misclicks: int, elapsed_ms: float)
+
 
 func _ready() -> void:
 	# ⚠ 不要在这里用 `set_anchors_preset(PRESET_FULL_RECT)`：它只改 anchors、
@@ -76,6 +90,35 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	if not _bench_mode:
 		_start_item()
+
+
+## S4 主流程接入：按**指定难度**开始这一件（不随机）。
+##
+## 主流程要的是「这件成品有多难拆支撑」= 模型表里的 `supports_removal`，
+## 不能用 `_start_item()` 的随机难度——那会让「打了一件简单的」也有可能
+## 被分到难度 5 的格板，玩家无从判断是模型难还是自己手抖。
+func begin_one_shot(difficulty: int) -> void:
+	one_shot = true
+	_difficulty = clampi(difficulty, 1, 5)
+	_build_layout(_difficulty)
+	_clicks = 0
+	_misclicks = 0
+	_elapsed_ms = 0.0
+	_item_done = false
+	_item_scrapped = false
+	_item_index += 1
+	queue_redraw()
+
+
+## 报废重来：**同一件、同一难度**重新摆格板（不重新随机难度）。
+func _rebuild_same_item() -> void:
+	_build_layout(_difficulty)
+	_clicks = 0
+	_misclicks = 0
+	_elapsed_ms = 0.0
+	_item_done = false
+	_item_scrapped = false
+	queue_redraw()
 
 
 ## 开始一件（随机难度 1—5）—— 这里是**手工试玩**的入口。
@@ -165,6 +208,10 @@ func _gui_input(event: InputEvent) -> void:
 ## 一次点击的落点处理。
 func _click_at(pos: Vector2) -> void:
 	if _item_done or _item_scrapped:
+		# one_shot：这一件已经交付了（`item_finished` 已发），**不许再摆下一件**——
+		# 主流程那边已经结算并回到打印态，这里再摆一件就是凭空多出来的一单活。
+		if one_shot:
+			return
 		# 结算这一件
 		_done_ms.append(_elapsed_ms)
 		_done_clicks.append(_clicks)
@@ -194,6 +241,12 @@ func _click_at(pos: Vector2) -> void:
 	# 误击率 = 误击数 ÷ 本件总彩块数（用户口径，不随点击过程变分母）
 	if _groups_left <= 0:
 		_item_done = true
+		if one_shot:
+			# 主流程接入：拆完这一件就是交付，**不再摆下一件**。
+			# 先发信号再 queue_redraw——订阅方可能会把整个面板隐藏/销毁。
+			item_finished.emit(_clicks, _misclicks, _elapsed_ms)
+			queue_redraw()
+			return
 	else:
 		var ratio := PostProc.misclick_ratio(_misclicks, _difficulty)
 		if ratio > PostProc.MISCLICK_RATIO_THRESHOLD:
@@ -201,6 +254,13 @@ func _click_at(pos: Vector2) -> void:
 			rng.randomize()
 			if rng.randf() < PostProc.SCRAP_PROBABILITY:
 				_item_scrapped = true
+				if one_shot:
+					# 主流程下「报废 = 这一件重新来」：同一件、同一难度、重新摆格板。
+					# 注意 `_start_item()` 会随机一个新难度——所以这里不能调它，
+					# 要按**原难度**重摆（否则玩家会以为"报废了给我换了件活"）。
+					_rebuild_same_item()
+					queue_redraw()
+					return
 	queue_redraw()
 
 

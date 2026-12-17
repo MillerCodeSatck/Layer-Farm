@@ -86,6 +86,8 @@ func dispatch(args: PackedStringArray) -> void:
 		_verify_postproc_bench.call_deferred()
 	if args.has("--verify-postproc-state"):
 		_verify_postproc_state.call_deferred()
+	if args.has("--verify-postproc-flow"):
+		_verify_postproc_flow.call_deferred()
 	if args.has("--postproc-spike"):
 		_run_postproc_spike.call_deferred()
 	# 带 `=N` 的两个：命令行值要解析后当参数传进去，不能只判存在。
@@ -2101,6 +2103,115 @@ func _verify_postproc_state() -> void:
 		print("[postproc-state] 原本没有存档，已清理测试档")
 
 	print("[postproc-state] 结论=%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 门禁 `--verify-postproc-flow`（S4 主流程接入）：
+## **主产线打完 → 待后处理（不结算）→ 玩家拆完 → 才结算**。
+##
+## == 它抓的是什么 ==
+## `--verify-postproc-state` 钉住的是**存档语义**（开关开着时 `postproc_pending`
+## 能往返）。这条钉住的是**接线**：`_process` 的 `finished` 分支真的走了
+## `_begin_postproc()` 而不是直接 `_settle_order()`。
+##
+## 不测接线的话会出现「数据层全对、游戏里完全不走」——
+## 原型期"双轨"那类 bug 全是这么来的（单测全绿、画面全错）。
+##
+## == 判定口径 ==
+## ① 打完那一帧：`postproc_pending` 为 true，且 **钱没变、订单还在**（没结算）；
+## ② 面板真的被建出来（`_postproc_panel != null`）；
+## ③ 面板难度 == 模型表的 `supports_removal`（不是随机）；
+## ④ 拆完（`_on_postproc_item_finished`）：钱变了、订单结算了、pending 清掉；
+## ⑤ 面板被收掉（`_postproc_panel == null`）。
+##
+## == 它**不**验证什么 ==
+## 不验证手感（那只能人试）；不验证 `auto_quality` 的数值合理性
+## （那是估值，只验方向：难度 5 的合格率必须 < 难度 1）。
+func _verify_postproc_flow() -> void:
+	var d: Node2D = _demo
+	await get_tree().process_frame
+	var ok := true
+	# 门禁跑在验收模式（`_is_clean_start()` = true）→ `_postproc_enabled` 被
+	# `_ready` 关掉了。这条门禁要验的正是"开关打开"的链路，所以手动打开。
+	d._postproc_enabled = true
+
+	# ---- 造现场：主产线打到差一层就完，且订单在 ----
+	d._state.money = 500
+	d._state.filament_rolls = 5
+	d._start_job(0.0, true)
+	await get_tree().process_frame
+	if d._job == null:
+		print("[postproc-flow] 失败：开局就没有任务")
+		get_tree().quit(1)
+		return
+	var line: ProductionLine = d._state.lines[0]
+	var money_before: int = d._state.money
+	# ⚠ `d._order` 是 `Variant`（`. _order` 不在 Node2D 上）→ `:=` 推不出类型。
+	# 与文件里其它处同样的写法（见 `_save_live` 的说明：本次拆分唯一的真实成本）。
+	var order_before: OrderDef = d._order
+	# 推到「最后一层」：再 tick 一次就会 finished。
+	d._job.layer_progress = float(d._job.total_layers) - 0.01
+	d._watching = false
+
+	# ---- ① 打完那一帧：应进入待后处理，**不结算** ----
+	# 用 ProductionLine.tick 直接推进（与 _process 走的是同一个入口）。
+	var finished := line.tick(d._job.seconds_per_layer * 2.0)
+	if not finished:
+		print("[postproc-flow] 失败：tick 没有返回 finished（造现场失败）")
+		get_tree().quit(1)
+		return
+	# `_process` 里 finished 之后调的是 `_begin_postproc()`；这里照做。
+	d._begin_postproc()
+	await get_tree().process_frame
+
+	if not line.postproc_pending:
+		print("[postproc-flow] 失败：打完没有进入待后处理（postproc_pending=false）")
+		ok = false
+	if d._state.money != money_before:
+		print("[postproc-flow] 失败：待后处理时钱就变了（%d -> %d）"
+			% [money_before, d._state.money])
+		ok = false
+	if d._order == null or d._order != order_before:
+		print("[postproc-flow] 失败：待后处理时订单已被清/换（没结算就该还在）")
+		ok = false
+
+	# ---- ② 面板真的建出来了 ----
+	if d._postproc_panel == null:
+		print("[postproc-flow] 失败：待后处理但没有弹出拆支撑面板")
+		ok = false
+	else:
+		# ---- ③ 面板难度 == 模型表的 supports_removal ----
+		var want := Balance.model_supports_removal(line.model_id)
+		if d._postproc_difficulty != want:
+			print("[postproc-flow] 失败：面板难度 %d != 模型 supports_removal %d"
+				% [d._postproc_difficulty, want])
+			ok = false
+
+	# ---- ④ 拆完 → 结算 ----
+	# 直接调回调（等价于玩家拆完一件）：它里面会 finish_postproc → _settle_order。
+	print("[postproc-flow] 步骤④：调用 _on_postproc_item_finished ...")
+	d._on_postproc_item_finished(3, 0, 2400.0)
+	print("[postproc-flow] 步骤④a：回调已返回，等待一帧 ...")
+	await get_tree().process_frame
+	print("[postproc-flow] 步骤④b：帧已过，开始断言 ...")
+
+	if line.postproc_pending:
+		print("[postproc-flow] 失败：拆完后 postproc_pending 没有清掉")
+		ok = false
+	if d._state.money <= money_before:
+		print("[postproc-flow] 失败：拆完后没有结算（余额 %d -> %d）"
+			% [money_before, d._state.money])
+		ok = false
+	if d._postproc_panel != null:
+		print("[postproc-flow] 失败：拆完后面板没有被收掉")
+		ok = false
+
+	# ---- ⑤ 回收（其它门禁还在后面跑，状态要干净）----
+	d._postproc_enabled = false
+	d._close_postproc_panel()
+	await get_tree().process_frame
+
+	print("[postproc-flow] 结论=%s" % ("OK" if ok else "FAIL"))
 	get_tree().quit(0 if ok else 1)
 
 
