@@ -46,6 +46,8 @@ const PRINTERS_PATH := "res://data/printers.json"
 const MODELS_PATH := "res://data/models.json"
 ## 改造模组表（S2 / GDD §5.1）。与机型/模型表同一套读法。
 const MODS_PATH := "res://data/mods.json"
+## 技能树表（S3 / GDD §5.2）。与机型/模型/模组表同一套读法。
+const SKILLS_PATH := "res://data/skills.json"
 
 ## 全局部分的兜底（机型/模型**不在这里**，见上面的说明）
 const _FALLBACK := {
@@ -74,6 +76,7 @@ static var _cache: Dictionary = {}
 static var _printers: Array = []
 static var _models: Array = []
 static var _mods: Array = []
+static var _skills: Array = []
 
 
 ## 整份平衡数据。返回**副本**：调用方改了也不会污染缓存。
@@ -208,6 +211,7 @@ static func reload() -> void:
 	_printers = []
 	_models = []
 	_mods = []
+	_skills = []
 
 
 ## 是否真的读到了文件（false = 正在用兜底值）。
@@ -244,6 +248,18 @@ static func is_mods_from_file() -> bool:
 	return bool(_cache.get("_mods_from_file", false))
 
 
+## 技能树表全部行（S3）。读不到表时返回**空数组**——技能是可选养成，
+## 表缺失时退化成「没有技能可点」是安全行为。
+static func skills() -> Array:
+	_ensure()
+	return _skills.duplicate(true)
+
+
+static func is_skills_from_file() -> bool:
+	_ensure()
+	return bool(_cache.get("_skills_from_file", false))
+
+
 static func _ensure() -> void:
 	if not _cache.is_empty():
 		return
@@ -251,9 +267,11 @@ static func _ensure() -> void:
 	_printers = _read_table(PRINTERS_PATH, "printers")
 	_models = _read_table(MODELS_PATH, "models")
 	_mods = _read_table(MODS_PATH, "mods")
+	_skills = _read_table(SKILLS_PATH, "skills")
 	_cache["_printers_from_file"] = not _printers.is_empty()
 	_cache["_models_from_file"] = not _models.is_empty()
 	_cache["_mods_from_file"] = not _mods.is_empty()
+	_cache["_skills_from_file"] = not _skills.is_empty()
 
 
 ## 读一张表。**读不到返回空数组**，让 `printers()` / `models()` 走单行兜底。

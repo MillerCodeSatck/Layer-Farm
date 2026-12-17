@@ -5,6 +5,67 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S3 · 技能树雏形（第一刀：数据表 + 作用域化效果 + `--verify-skill-paths`）
+
+**改了什么**：ROADMAP S3「3 路径 × 2 节点 + `--verify-skill-paths`」。
+这一刀落地的是**技能树本身**：`data/skills.json` 六行、`SkillDef` 类、存档
+`skill_points` / `unlocked_skills`（**加字段 + 默认值 → `SAVE_VERSION` 不升，仍是 2**）、
+新门禁 `--verify-skill-paths`（27 → **28 项**）。
+
+> **关键发现（写进数据注释与门禁输出）：ROADMAP S3 原文的三句话
+> （"高壁垒订单报酬 +" / "早鸟奖励 +" / "后台产线速度 +"）若直译成**全局乘数**，
+> 三条路径的 argmax 会**完全相同**（都是 `p2_midrange/p1_nunchaku/overdrive`）——
+> `--verify-skill-paths` 永远红，"三条路径有意义取舍"的切片假设当场失效。**
+> 这与 S1（收益口径里只有交付耗时一个变量 → 快永远压过稳）是同一个病。
+> 所以 `effect` 必须**作用域化**（`tag` / `printer`）：不是"给所有单加钱"，
+> 而是"给某一类单 / 某一台机加钱"，三条路径才各自指向不同的最优产线。
+> 这条已写进 `data/skills.json` 的 `_doc_effect`、`skill_def.gd` 类头、门禁输出。
+
+| 文件 | 改动 |
+|-|-|
+| `data/skills.json` | **新表**：3 路径 × 2 节点（匠人 `artisan_high_margin` / `artisan_resin_mastery`，商人 `merchant_quick_turnover` / `merchant_early_bird`，自动化 `automation_line_speed` / `automation_auto_postproc`），字段 `path` / `cost` / `requires` / `effect` / `effect_text` / `decision_change` |
+| `src/core/skill_def.gd` | **新类**（`class_name SkillDef`）：`all()` / `by_id()` / `by_path()` / `requires_met()` / `applies_to()` / `path_effects(unlocked, model_row, printer_row)`；`PATHS` 常量 |
+| `src/core/balance.gd` | `SKILLS_PATH` / `skills()` / `is_skills_from_file()`（与 printers/models/mods 同一套 `_read_table`） |
+| `src/core/farm_run_state.gd` | `skill_points` / `unlocked_skills` + `grant_skill_point()` / `can_unlock_skill()` / `unlock_skill()` / `skill_effects()`；`to_dict` / `from_dict` / `reset()` 都带上（缺字段默认 0 / 空数组） |
+| `tools/balance_sim/skill_paths_sim.py` | **新工具 + 门禁**（`--verify`）：读 `data/skills.json` 的作用域化效果，在 S1 机型 × S5 模型 × S2 模组的收益矩阵上对每条路径求最优策略，断言 argmax 互不相同 |
+| `tools/run_gates.py` | 接入 `skill-paths`（27 → **28 项**） |
+| `tests/run_tests.gd` | `_test_skill_def`（33 条断言：作用域生效/不生效、`requires` 门、累计效果相乘、技能点 API、存档往返、老档默认、`reset()` 清空） |
+
+**作用域化效果怎么算**（`SkillDef.path_effects` 是唯一实现，模拟器 `apply_path` 同口径）
+- `tag` 非空 → 只对 `required_tags` 含它的模型生效；`printer` 非空 → 只对那台机生效
+- 效果在作用域内**相乘叠加**（`reward_mult` / `early_mult` / `fail_mult` / `value_mult`）
+- `requires` 未满足的节点**不生效**
+- `value_mult` = 作用域内的期望收益/小时整体乘系数（"后台产线速度 +"的口径：同样钟表时间做更多件，不改单件耗时与失效率）
+
+**三条路径的最优策略（`--verify` 实测）**
+
+| 路径 | 最优策略 | 收益/h |
+|-|-|-|
+| artisan | `p3_resin / p3_goddess_figure / overdrive` | 202.7 |
+| merchant | `p1_benchtop / p2_bronze_medal / overdrive` | 221.5 |
+| automation | `p1_benchtop / p1_slider_gadget / overdrive` | 221.5 |
+
+**验证**
+- `run_gates.py` **28/28 通过**（351.6s，RC=0；`skill-paths` 0.4s / `clock` 13.3s）
+- 单元测试 **750/750**（+33：`_test_skill_def`）
+- **变异验证**：把 `data/skills.json` 里所有 `tag` 作用域去掉（回到 ROADMAP 直译的全局乘数）→
+  门禁报 `✗ 三条路径的 argmax 有重合：路径只是数值更强，不是有意义取舍`、`判定：FAIL`、RC=1
+- **顺手修的 flake（`--verify-clock`）**：全量那一轮 `clock` 偶发红——
+  `主产线 +0.03525 h / 后台产线 +0.08825 h`（差 2.50 倍），单跑同一条是
+  `+0.08241 / +0.08241` 通过。**不是**「后台线计时更快」的 bug：主产线的 tick
+  有条件（`_job.is_active() and not _watching`），`_advance_extra_lines` 是无条件每帧 tick；
+  主产线在 30 帧窗口里打完一件（DONE）或炒面（`_watching`）就停止累计，比值凭空变成 2.5 倍。
+  改成**只在「两条线这一帧都真的走了」的帧上比**（60 帧里数 `pairs`，`pairs < 5` 判失败），
+  并做变异验证：让后台线 `tick(game_sec * tier.speed_multiplier)` →
+  报 `差 1.75 倍`、`结论：失败`、RC=1
+- 踩到的坑（值得记）：
+  1. **`for k in ("a", "b"):` 不是合法 GDScript**（那是 Python 语法）→ 必须是数组字面量 `["a", "b"]`
+  2. 新 `class_name` 要跑一次 `godot --headless --path . --editor --quit` 才会被 `--check-only` 认到（同 S4 spike 第 1 轮那个坑）
+  3. 单测里"前置没点不能点后续节点"必须**另起一个干净的状态**来验——否则测的是上一行留下的副作用（第一次写错，第一次跑就红了）
+  4. **`clock` 门禁按「帧数」比两条线的总增量**会偶发假红（见上）——两条线的 tick 条件本来就不一样
+
+---
+
 ### S2 · 改造模组（第一刀：数据表 + 逻辑 + 槽位校验 + `--verify-mod-synergy`）
 
 **改了什么**：ROADMAP S2「6 个改造模组 + 协同/冲突」。这一刀落地的是**模组本身**：

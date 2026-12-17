@@ -637,7 +637,7 @@ godot --path . -- --print-fail-rate       # 只打印当前生效失败率，便
 | S5 | 10 个模型 + 需求表 + **订单选择（G4）** | S0、S1 | 10—12 | ✅ **已完成**（2026-12-15）：数据/需求表 + G4 订单选择（Q/W/E 候选池） |
 | S4 | 后处理小游戏（拆支撑 / 质检 / 分拣） | S5 | 12—15 | ⏳ **进行中**：灰盒 spike 第 2 轮 bench 通过（2026-12-16）；待后处理态 + 存档 v2 + `postproc-state` 门禁（2026-12-16）；后处理接进主流程 + `postproc-flow` 门禁（2026-12-17）；**质检降级为一步附加判定**（2026-12-17）；分拣与完整三工序留到 EA |
 | S2 | 6 个改造模组 + 协同/冲突 | S1 | 8—10 | ⏳ **进行中**：数据表 + 逻辑 + 槽位校验 + `mod-synergy` 门禁（2026-12-17）；**协同/冲突数值仍是估值，待真人数值** |
-| S3 | 技能树雏形（每路径 2 节点） | S1、S5、S2 | 8—10 | 点完一个节点 → 最优打法变了 |
+| S3 | 技能树雏形（每路径 2 节点） | S1、S5、S2 | 8—10 | ⏳ **进行中**：数据表 + 作用域化效果 + `skill-paths` 门禁（2026-12-17）；**数值是估值，未接进玩法**（技能点怎么来 / 怎么点还没定） |
 | S6 | 农场 AI 助手（规则 + 模板文本） | S1 | 5—7（可与 S2/S3 并行） | 新手不看文档也能打出第一单 |
 | S7 | 美术风格指南落地 | — | 5—7（可与 S6 并行） | 截图风格一致 |
 
@@ -1207,6 +1207,56 @@ S1（机型）/ S5（模型选择）/ S2（模组）都到位后，才有东西�
 > 若三者 argmax 相同，说明某条路径只是数值更强，切片的核心假设失效。
 
 **存档影响**：`skill_points` / `unlocked_skills`（兼容改动）。
+
+
+#### 实际落地（2026-12-17）· 技能树雏形（第一刀）
+
+**做到哪了**：技能树本体——`data/skills.json` 六行、`SkillDef` 类、存档
+`skill_points` / `unlocked_skills`、门禁 `--verify-skill-paths`。
+
+> **关键发现（必须先说）**：ROADMAP S3 原文的三句话（"高壁垒订单报酬 +" /
+> "早鸟奖励 +" / "后台产线速度 +"）若直译成**全局乘数**，三条路径的 argmax
+> 会**完全相同**（都是 `p2_midrange/p1_nunchaku/overdrive`）——`--verify-skill-paths`
+> 永远红，"三条路径有意义取舍"的切片假设当场失效。这与 S1（收益口径里只有
+> 交付耗时一个变量）是同一个病。**所以 `effect` 必须作用域化**（`tag` / `printer`）。
+
+| 项 | 实际做法 / 原因 |
+|-|-|
+| 数据 | `data/skills.json`：3 路径 × 2 节点，字段 `path` / `cost` / `requires` / `effect` / `effect_text` / `decision_change` |
+| 类 | `SkillDef`（`class_name`）：`all()` / `by_id()` / `by_path()` / `requires_met()` / `applies_to()` / `path_effects(unlocked, model_row, printer_row)`；`PATHS` 常量 |
+| 作用域 | `effect.tag`（只对 `required_tags` 含它的模型生效）/ `effect.printer`（只对那台机生效）；`reward_mult` / `early_mult` / `fail_mult` / `value_mult` 在作用域内**相乘叠加** |
+| 前置 | `requires` 未满足的节点**不生效**（`path_effects` 里判） |
+| 效果真源 | **唯一实现是 `SkillDef.path_effects`**；模拟器 `skill_paths_sim.py: apply_path` 同口径 |
+| 状态 | `FarmRunState`：`skill_points` / `unlocked_skills` + `grant_skill_point()` / `can_unlock_skill()` / `unlock_skill()` / `skill_effects()` |
+| 存档 | `to_dict` / `from_dict` 带 `skill_points` / `unlocked_skills`（缺字段默认 0 / 空数组）→ **`SAVE_VERSION` 不升**（仍是 2） |
+| 门禁 | `tools/balance_sim/skill_paths_sim.py --verify`：在 S1 机型 × S5 模型 × S2 模组的收益矩阵上，对每条路径（两节点全点的累计效果）求最优策略，断言 **argmax 互不相同** |
+
+**三条路径的最优策略（`--verify` 实测）**
+
+| 路径 | 最优策略 | 收益/h |
+|-|-|-|
+| artisan 匠人 | `p3_resin / p3_goddess_figure / overdrive` | 202.7 |
+| merchant 商人 | `p1_benchtop / p2_bronze_medal / overdrive` | 221.5 |
+| automation 自动化 | `p1_benchtop / p1_slider_gadget / overdrive` | 221.5 |
+
+**判据**（门禁只钉原文那一条，不擅自加严）
+- 三条路径的 argmax 互不相同（ROADMAP 原文）
+- 曾加严成「最优机型也必须各不相同」，但 `bronze` 只属于入门机、`fine` 只属于树脂机、
+  `bulk/fdm` 只属于中型机——三台各不相同的那条判据会逼着「自动化」落到中型机
+  （它本来就是全局最优），路径反而没意义。所以机型分布只作诊断输出，不判。
+
+**验证**
+- 单元测试 **750/750**（`_test_skill_def` +33）
+- **变异验证**：把 `data/skills.json` 里所有 `tag` 作用域去掉（回到 ROADMAP 直译的
+  全局乘数）→ `✗ 三条路径的 argmax 有重合`、`判定：FAIL`、RC=1
+- 顺手修的 flake：`--verify-clock` 按帧数比两条线的总增量会偶发假红（主产线 tick 有条件、
+  后台线无条件）；改成只在「两条线这一帧都真的走了」的帧上比，并做变异验证
+  （`差 1.75 倍` → 红）
+
+**还没做**：技能点**怎么来**（每交付一单 +1 只在 API 里，还没接进 `_settle_order`）、
+**怎么点**（没有技能 UI）、技能效果**没接进实际结算**（`skill_effects` 只在门禁与测试里用）。
+数值（2.5 / 3.0 / 1.5 / 1.2）是**估值**，没有真人数值。
+
 
 ---
 

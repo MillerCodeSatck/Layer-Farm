@@ -105,6 +105,9 @@ func _run_all() -> void:
 	_test_postproc_inspection()
 	# S2：改造模组（协同 / 冲突 / 槽位）
 	_test_mod_def()
+	# S3：技能树（作用域化效果 / 前置 / 技能点 / 存档往返）
+	_test_skill_def()
+
 
 
 
@@ -1924,6 +1927,102 @@ func _test_mod_def() -> void:
 	# ⑥ 槽位合计
 	_check(ModDef.slots_used([&"first_layer", &"resume_power"]) ==
 		(fl.slot_cost if fl != null else 1) + 2, "槽位合计应为各模组 slot_cost 之和")
+
+
+func _test_skill_def() -> void:
+	var skills := SkillDef.all()
+	_check(skills.size() >= 6, "技能表应至少 6 行（3 路径 × 2 节点），实得 %d" % skills.size())
+
+	# ① 三条路径都要有节点
+	for p in SkillDef.PATHS:
+		var nodes := SkillDef.by_path(p)
+		_check(nodes.size() >= 2, "路径 %s 应有至少 2 个节点，实得 %d" % [p, nodes.size()])
+
+	# ② 单节点作用域：tag 只在模型 required_tags 含它时生效
+	var hm := SkillDef.by_id(&"artisan_high_margin")
+	_check(hm != null, "技能表里应有 artisan_high_margin")
+	if hm != null:
+		var model_fine := Balance.by_model(&"p3_goddess_figure")   # tags 含 fine
+		var model_bulk := Balance.by_model(&"p1_nunchaku")          # tags 不含 fine
+		var printer := Balance.by_printer(&"p3_resin")
+		_check(hm.applies_to(model_fine, printer), "fine 技能应对 fine 模型生效")
+		_check(not hm.applies_to(model_bulk, printer), "fine 技能不应对非 fine 模型生效")
+
+	# ③ 作用域（printer）只对那台机生效
+	var rm := SkillDef.by_id(&"artisan_resin_mastery")
+	if rm != null:
+		var model := Balance.by_model(&"p3_goddess_figure")
+		_check(rm.applies_to(model, Balance.by_printer(&"p3_resin")), "树脂机技能应对树脂机生效")
+		_check(not rm.applies_to(model, Balance.by_printer(&"p1_benchtop")), "树脂机技能不应对入门机生效")
+
+	# ④ path_effects：累计效果相乘；未解锁的节点不生效
+	if hm != null:
+		var model := Balance.by_model(&"p3_goddess_figure")
+		var printer := Balance.by_printer(&"p3_resin")
+		var e0 := SkillDef.path_effects([], model, printer)
+		_check(is_equal_approx(float(e0["reward_mult"]), 1.0), "没解锁任何技能时 reward_mult 应为 1.0")
+		var e1 := SkillDef.path_effects([&"artisan_high_margin"], model, printer)
+		_check(is_equal_approx(float(e1["reward_mult"]), float(hm.effect["reward_mult"])),
+			"解锁 fine 技能后 reward_mult 应等于该技能的 effect.reward_mult")
+
+	# ⑤ requires 不满足的节点不生效（merchant_early_bird 前置是 merchant_quick_turnover）
+	var eb := SkillDef.by_id(&"merchant_early_bird")
+	if eb != null:
+		var model := Balance.by_model(&"p2_bronze_medal")
+		var printer := Balance.by_printer(&"p1_benchtop")
+		var without := SkillDef.path_effects([&"merchant_early_bird"], model, printer)
+		_check(is_equal_approx(float(without["early_mult"]), 1.0),
+			"前置没点的技能不应生效")
+		var with_both := SkillDef.path_effects(
+			[&"merchant_quick_turnover", &"merchant_early_bird"], model, printer)
+		_check(is_equal_approx(float(with_both["early_mult"]), float(eb.effect["early_mult"])),
+			"前置点齐后 early_mult 应等于该技能的 effect.early_mult")
+
+	# ⑥ FarmRunState 的技能点 API：点数不够 / 前置不满足 / 重复点 都应被拒
+	var st := FarmRunState.new()
+	st.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	_check(not st.can_unlock_skill(&"artisan_high_margin"), "0 技能点时不能点技能")
+	st.grant_skill_point(1)
+	_check(st.can_unlock_skill(&"artisan_high_margin"), "有 1 点技能点应能点 1 费技能")
+	_check(st.unlock_skill(&"artisan_high_margin"), "解锁应成功")
+	_check(st.unlocked_skills.has(&"artisan_high_margin"), "解锁后应进 unlocked_skills")
+	_check(st.skill_points == 0, "解锁应扣掉技能点")
+	_check(not st.unlock_skill(&"artisan_high_margin"), "同一技能不应被点两次")
+	st.grant_skill_point(5)
+	# ⚠ 顺序：前置（artisan_high_margin）上面已经点过了 → 后续节点现在**应该**可点。
+	# 「前置没点不能点」要另起一个干净的状态来验（否则测的是上一行留下的副作用）。
+	var fresh := FarmRunState.new()
+	fresh.init_first_line(0.06, PrintSpeedTier.by_id(&"standard"))
+	fresh.grant_skill_point(9)
+	_check(not fresh.can_unlock_skill(&"artisan_resin_mastery"),
+		"前置没点不能点后续节点")
+	_check(fresh.unlock_skill(&"artisan_high_margin"), "先点前置应成功")
+	_check(fresh.unlock_skill(&"artisan_resin_mastery"), "前置点过后应能点后续节点")
+	# ⚠ 反过来验：st 已经点了前置（artisan_high_margin），所以后续节点**现在**应该可点
+	_check(st.can_unlock_skill(&"artisan_resin_mastery"),
+		"前置已在 unlocked_skills 里时后续节点应可点")
+	_check(st.unlock_skill(&"artisan_resin_mastery"), "st 也应能点后续节点")
+
+	# ⑦ 技能点/已解锁技能要能存档往返（加字段 + 默认值 = 兼容改动，SAVE_VERSION 不变 2）
+	var back := FarmRunState.new()
+	back.from_dict(st.to_dict())
+	_eq(back.skill_points, st.skill_points, "skill_points 应能存档往返")
+	_eq(back.unlocked_skills.size(), st.unlocked_skills.size(),
+		"unlocked_skills 数量应能存档往返")
+	for i in st.unlocked_skills.size():
+		_eq(back.unlocked_skills[i], st.unlocked_skills[i],
+			"unlocked_skills[%d] 应能存档往返" % i)
+	_eq(FarmRunState.SAVE_VERSION, 2, "加技能字段不应升 SAVE_VERSION（兼容改动）")
+	# 老档（缺字段）→ 0 点 / 无技能，不崩
+	var old := FarmRunState.new()
+	old.from_dict({"money": 500})
+	_eq(old.skill_points, 0, "老档缺 skill_points 应默认 0")
+	_eq(old.unlocked_skills.size(), 0, "老档缺 unlocked_skills 应默认空数组")
+
+	# ⑧ reset() 要清掉技能状态
+	st.reset()
+	_eq(st.skill_points, 0, "reset() 应清空技能点")
+	_eq(st.unlocked_skills.size(), 0, "reset() 应清空 unlocked_skills")
 
 
 func _report() -> void:

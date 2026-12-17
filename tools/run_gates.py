@@ -280,6 +280,9 @@ GATES = [
     # S2 改造模组：枚举所有组合，断言**存在**协同对（收益 > 两者单装之和）
     # 与冲突对（收益 < 任一单装）——GDD §5.1 的设计意图，没有就成了纯数值升级。
     ("mod-synergy",       "gate",   ["--verify-mod-synergy"]),
+    # S3 技能树：在 S1 × S5 × S2 的收益矩阵上，三条路径的最优策略 argmax
+    # 必须互不相同（否则某条路径只是数值更强，切片的核心假设失效）。
+    ("skill-paths",       "py",     ["tools/balance_sim/skill_paths_sim.py", "--verify"]),
 ]
 
 

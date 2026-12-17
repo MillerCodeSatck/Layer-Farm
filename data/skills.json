@@ -1,0 +1,71 @@
+{
+  "_doc": "技能树（S3 / GDD §5.2）。三条路径 × 每路径 2 节点。**表内每一行是某个技能效果数值的唯一出处**；`SkillDef` 只读它，不存第二份数字。",
+  "_doc_fields": "id / path（artisan|merchant|automation）/ display_name / cost（技能点）/ requires（前置技能 id 数组）/ effect（作用域化效果，见 _doc_effect）/ effect_text / decision_change。",
+  "_doc_effect": "== 为什么效果必须**作用域化** == ROADMAP S3 原文的三句话（高壁垒订单报酬 + / 早鸟奖励 + / 后台产线速度 +）若直译成**全局乘数**，三条路径的 argmax 会**完全相同**（都是 p2_midrange/p1_nunchaku/overdrive）——`--verify-skill-paths` 于是永远红，切片的核心假设（三条路径有意义取舍）不成立。所以 effect 带作用域：  tag     = 只对 required_tags 里含这个 tag 的模型生效（缺省 = 全部）  printer = 只对这台机型生效（缺省 = 全部）  reward_mult / early_mult / fail_mult = 作用域内的报酬 / 早鸟奖励 / 失效率乘数  value_mult = 作用域内的**期望收益/小时**整体乘系数（「后台产线速度 +」的口径：同样钟表时间做更多件，不改单件耗时与失效率）",
+  "_doc_stack": "同一条路径上多个节点的效果**相乘叠加**（`SkillDef.path_effects(path, unlocked)`）；requires 不满足的节点不生效。",
+  "_doc_gate": "--verify-skill-paths（tools/balance_sim/skill_paths_sim.py --verify）：在 S1(机型) × S5(模型) × S2(模组) 的收益矩阵上，对每条路径（两节点全点的累计效果）求最优策略，断言**三者的 argmax 互不相同**。",
+  "_doc_paths": "三条路径的语义（GDD §5.2）：匠人 = 高壁垒订单（fine/resin）利润高；商人 = 小单快周转（bronze）；自动化 = 入门机 + 后台产线的低成本产能。",
+  "skills": [
+    {
+      "id": "artisan_high_margin",
+      "path": "artisan",
+      "display_name": "高壁垒议价",
+      "cost": 1,
+      "requires": [],
+      "effect": { "tag": "fine", "reward_mult": 2.5 },
+      "effect_text": "精细件（fine）订单报酬 ×2.5",
+      "decision_change": "把产能压在精细件上，而不是哪张单都接"
+    },
+    {
+      "id": "artisan_resin_mastery",
+      "path": "artisan",
+      "display_name": "树脂工艺",
+      "cost": 2,
+      "requires": ["artisan_high_margin"],
+      "effect": { "printer": "p3_resin", "fail_mult": 0.8 },
+      "effect_text": "树脂机失效率 ×0.8",
+      "decision_change": "精细件交给树脂机跑，愿意为它付一台机的钱"
+    },
+    {
+      "id": "merchant_quick_turnover",
+      "path": "merchant",
+      "display_name": "快周转",
+      "cost": 1,
+      "requires": [],
+      "effect": { "tag": "bronze", "reward_mult": 2.5 },
+      "effect_text": "黄铜小摆件（bronze）订单报酬 ×2.5",
+      "decision_change": "先吃小单把现金流转起来，而不是等大单"
+    },
+    {
+      "id": "merchant_early_bird",
+      "path": "merchant",
+      "display_name": "早鸟议价",
+      "cost": 2,
+      "requires": ["merchant_quick_turnover"],
+      "effect": { "tag": "bronze", "early_mult": 3.0 },
+      "effect_text": "黄铜小摆件提前交付奖励 ×3.0",
+      "decision_change": "把一张小单做成熟客的长期单——总要提前交"
+    },
+    {
+      "id": "automation_line_speed",
+      "path": "automation",
+      "display_name": "排产调度",
+      "cost": 1,
+      "requires": [],
+      "effect": { "printer": "p1_benchtop", "value_mult": 1.5 },
+      "effect_text": "入门机期望收益 ×1.5（后台产线速度 +）",
+      "decision_change": "让便宜的入门机也能持续吃单，而不是急着换机"
+    },
+    {
+      "id": "automation_auto_postproc",
+      "path": "automation",
+      "display_name": "自动后处理",
+      "cost": 2,
+      "requires": ["automation_line_speed"],
+      "effect": { "printer": "p1_benchtop", "value_mult": 1.2 },
+      "effect_text": "入门机期望收益 ×1.2（后台产线自动后处理）",
+      "decision_change": "多机之后不用每台都手拆支撑"
+    }
+  ]
+}
+

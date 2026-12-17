@@ -633,14 +633,47 @@ func _verify_clock() -> void:
 	var extra: ProductionLine = d._state.lines[1]
 	var primary: ProductionLine = d._state.lines[0]
 	extra.tier = PrintSpeedTier.by_id(&"overdrive")
-	var before_extra := extra.elapsed_h
-	var before_primary := primary.elapsed_h
-	for i in 30:
+	#
+	# ⚠ **只在「两条线这一帧都真的走了」的帧上比**。
+	#
+	# 这条断言曾经写成「跑 30 帧，总量比在 1.5 倍以内」——它会**偶发假红**：
+	#   主产线的 tick 有条件（`_job.is_active() and not _watching`），
+	#   而 `_advance_extra_lines` 是无条件每帧 tick。
+	#   于是只要主产线在 30 帧窗口内打完一件（DONE）或炒面（`_watching`），
+	#   它就停止累计 elapsed_h，而后台线继续 → 比值凭空变成 2.5 倍。
+	#   全量门禁里出现过一次（`主产线 +0.03525 h / 后台产线 +0.08825 h`，
+	#   即主产线只走前 12 帧），单跑同一条门禁是 +0.08241 / +0.08241。
+	#   —— 那**不是**「后台线计时更快」的 bug，是这条断言把「主产线停走」也算进去。
+	#
+	# 正确的口径：只统计两条线**同时前进**的那些帧。若那种帧一帧都没有，
+	# 判失败（说明这条断言其实没测到东西）。
+	var prev_extra := extra.elapsed_h
+	var prev_primary := primary.elapsed_h
+	var d_extra := 0.0
+	var d_primary := 0.0
+	var pairs := 0
+	for i in 60:
 		await get_tree().process_frame
-	var d_extra := extra.elapsed_h - before_extra
-	var d_primary := primary.elapsed_h - before_primary
-	print("[clock] 30 帧内（后台机过载 ×%.1f）：主产线 +%.5f h / 后台产线 +%.5f h"
-		% [extra.tier.speed_multiplier, d_primary, d_extra])
+		var e_now := extra.elapsed_h
+		var p_now := primary.elapsed_h
+		var de := e_now - prev_extra
+		var dp := p_now - prev_primary
+		prev_extra = e_now
+		prev_primary = p_now
+		if de > 1e-9 and dp > 1e-9:
+			d_extra += de
+			d_primary += dp
+			pairs += 1
+	print("[clock] 两条线同时前进的帧数：%d（共跑 60 帧）" % pairs)
+	print("[clock] 同时前进那 %d 帧内（后台机过载 ×%.1f）：主产线 +%.5f h / 后台产线 +%.5f h"
+		% [pairs, extra.tier.speed_multiplier, d_primary, d_extra])
+	if pairs < 5:
+		print("[clock] 失败：两条线同时前进的帧太少（%d），这条断言没测到东西" % pairs)
+		ok = false
+	elif d_extra > d_primary * 1.5 or d_extra < d_primary * 0.67:
+		print("[clock] 失败：后台产线的计时流速与主产线不一致（差 %.2f 倍）"
+			% (d_extra / maxf(d_primary, 1e-9)))
+		ok = false
 	# 两者必须同量级：钟表只有一套，多机、换档都不该让时间流得快慢不同
 	if d_extra > d_primary * 1.5 or d_extra < d_primary * 0.67:
 		print("[clock] 失败：后台产线的计时流速与主产线不一致（差 %.2f 倍）"

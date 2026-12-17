@@ -221,6 +221,50 @@ var candidates: Array[StringName] = []
 ## 你打了 4 单，相位转了一圈。玩家能自己心算。
 var demand_phase: int = 0
 
+## == S3：技能树（GDD §5.2）==
+## 玩家手上的技能点（由交付订单获得，见 `grant_skill_point`）。
+var skill_points: int = 0
+## 已解锁的技能 id（`data/skills.json` 的 id）。
+##
+## == 为什么存 id 数组、不存效果数值 ==
+## 与机型 / 模型 / 模组同一条纪律（G8/G9/S2）：**数值真源永远是表**。
+## 存 id 的话，`skills.json` 里调了 reward_mult，旧档立刻跟着变；
+## 而"玩家点了哪些技能"是局内事实，才应该存档。
+var unlocked_skills: Array[StringName] = []
+
+
+## 给玩家技能点（每交付一单 +1）。
+func grant_skill_point(n: int = 1) -> void:
+	skill_points = maxi(0, skill_points + n)
+
+
+## 能不能点这个技能：存在、未解锁、技能点够、前置满足。
+func can_unlock_skill(skill_id: StringName) -> bool:
+	var s := SkillDef.by_id(skill_id)
+	if s == null:
+		return false
+	if unlocked_skills.has(skill_id):
+		return false
+	if skill_points < s.cost:
+		return false
+	return s.requires_met(unlocked_skills)
+
+
+## 点技能。成功返回 true（扣技能点、记入 `unlocked_skills`）。
+func unlock_skill(skill_id: StringName) -> bool:
+	if not can_unlock_skill(skill_id):
+		return false
+	var s := SkillDef.by_id(skill_id)
+	skill_points -= s.cost
+	unlocked_skills.append(skill_id)
+	return true
+
+
+## 某条路径下已解锁技能的**累计**效果（唯一口径，见 `SkillDef.path_effects`）。
+## 门禁 / 模拟器 / UI 都走这里，不各自乘一遍。
+func skill_effects(model_row: Dictionary, printer_row: Dictionary) -> Dictionary:
+	return SkillDef.path_effects(unlocked_skills, model_row, printer_row)
+
 
 ## 按当前相位热度抽出 N 个候选模型。
 ##
@@ -369,6 +413,10 @@ func reset() -> void:
 	# 看到的还是上一局那 3 张。
 	candidates.clear()
 	demand_phase = 0
+	# S3：技能点与已解锁技能也要复位（同一条理由：不清的话重开一局
+	# 会看到上一局点过的技能）。
+	skill_points = 0
+	unlocked_skills.clear()
 
 
 # --- 存档（G2，GDD §13.3）-----------------------------------------------------
@@ -417,6 +465,10 @@ func to_dict() -> Dictionary:
 		# `demand_phase` 也在档里。两者缺一，读档的候选就是另一组。
 		"candidates": _sn_to_arr(candidates),
 		"demand_phase": demand_phase,
+		# S3：技能点 + 已解锁技能。**加字段 + 给默认值（0 / 空数组）= 兼容改动
+		# → SAVE_VERSION 不升**（与 S2 的 `mods`、S5 的 `candidates` 同一条判据）。
+		"skill_points": skill_points,
+		"unlocked_skills": _sn_to_arr(unlocked_skills),
 	}
 
 
@@ -460,6 +512,9 @@ func from_dict(d: Dictionary) -> void:
 	# 这与"缺字段用默认值"一致：不崩，也不假装记得玩家昨天看到的是哪 3 张。
 	candidates = _arr_to_sn(d.get("candidates", []))
 	demand_phase = int(d.get("demand_phase", 0))
+	# S3：缺字段 = 老档 → 0 点技能 / 没点过任何技能（与「缺字段用默认值」一致）。
+	skill_points = int(d.get("skill_points", 0))
+	unlocked_skills = _arr_to_sn(d.get("unlocked_skills", []))
 	# lines 由调用方（SaveGame）恢复后再 append 进来；这里清空避免叠加。
 	lines.clear()
 
