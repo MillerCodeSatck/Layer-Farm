@@ -84,6 +84,8 @@ func dispatch(args: PackedStringArray) -> void:
 		_verify_filament_e2e.call_deferred()
 	if args.has("--verify-postproc-bench"):
 		_verify_postproc_bench.call_deferred()
+	if args.has("--verify-postproc-state"):
+		_verify_postproc_state.call_deferred()
 	if args.has("--postproc-spike"):
 		_run_postproc_spike.call_deferred()
 	# 带 `=N` 的两个：命令行值要解析后当参数传进去，不能只判存在。
@@ -1150,7 +1152,11 @@ func _verify_save_bad_files(ok: bool, good: Dictionary) -> bool:
 		match case_name:
 			"空文件": payload = ""
 			"截断 JSON": payload = good_text.substr(0, good_text.length() / 2)
-			"缺字段": payload = "{ \"version\": 1 }"
+			# ⚠ 版本号必须用**当前** `SAVE_VERSION`。写死 1 的话，S4 升到 2 之后
+			# 这个样例走的是「版本不符」分支（VERSION_MISMATCH）而不是「缺字段」——
+			# 两条分支的意图完全不同：前者是拒绝加载，后者是**用默认值照常加载**。
+			# 写死版本会让「缺字段能不能兜底」这条检查悄悄失效（仍然报 OK）。
+			"缺字段": payload = "{ \"version\": %d }" % FarmRunState.SAVE_VERSION
 		if not SaveGame.write_text(payload):
 			print("[save] 失败：写入坏档样例「%s」时返回 false" % case_name)
 			ok = false
@@ -1986,5 +1992,125 @@ func _verify_postproc_bench() -> void:
 	var ok: bool = bool(judge[0])
 	print("[bench] 结论=%s %s" % ["OK" if ok else "FAIL", str(judge[1])])
 	get_tree().quit(0 if ok else 1)
+
+
+## 门禁 `--verify-postproc-state`（ROADMAP S4）：
+## **待后处理态能存档 / 读档，且读回后仍处于待处理**。
+##
+## == 这条门禁为什么必须有 ==
+## 「打完待后处理」是 S4 改的唯一一处**存档语义**（`SAVE_VERSION` 1 → 2）。
+## 如果 `postproc_pending` 没进 `to_dict`/`from_dict`，症状是：
+## 玩家打完一件、关掉游戏、重进——后处理小游戏凭空跳过、直接结算。
+## 这条链上**没有任何别的东西会报错**：读档成功、钱照给、界面正常。
+## 所以只能由门禁把「存进去再读回来，标记仍是 true」钉住。
+##
+## == 断言 4 条，缺一不可 ==
+## ① `postproc_pending` 往返相等（核心）
+## ② 待后处理时 `is_idle()` 为 false（否则自动开工会把待处理那件顶掉）
+## ③ `SAVE_VERSION` 是 2（语义变化必须升版本，见 farm_run_state.gd 的说明）
+## ④ 「刚打完还没标待处理」（DONE 且 `postproc_pending == false`）是
+##    可结算状态 —— 防止有人把 `is_idle()` 改成「DONE 一律不是空闲」
+##    这种「修得太狠」的写法，那会让结算永远发生不了。
+func _verify_postproc_state() -> void:
+	var ok := true
+	var had_save := SaveGame.has_save()
+	var backup := FileAccess.get_file_as_string(SaveGame.PATH) if had_save else ""
+	SaveGame.clear()
+
+	# ---------- 构造：一条「打完待后处理」的产线 ----------
+	var st := FarmRunState.new()
+	st.money = 800
+	st.init_first_line(-1.0, PrintSpeedTier.by_id(&"standard"))
+	var line := st.lines[0]
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 20261216
+	var job := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	job.set_rng(rng)
+	job.start()
+	# 直接把它推到 DONE：层数打满（等价于最后一层打完）。
+	job.layer_progress = float(job.total_layers)
+	job.state = PrintJob.State.DONE
+	line.job = job
+	line.elapsed_h = 1.5
+
+	var began := line.begin_postproc()
+	ok = _postproc_cmp(ok, "begin_postproc() 返回 true（DONE 才能进待处理）", true, began)
+	ok = _postproc_cmp(ok, "待处理时 postproc_pending", true, line.postproc_pending)
+	ok = _postproc_cmp(ok, "待处理时 is_idle() 必须为 false（否则自动开工顶掉它）",
+			false, line.is_idle())
+
+	# ---------- ① 往返相等：写盘 → 读回 → 标记仍是 true ----------
+	var data := SaveGame.to_dict(st, 0, int(rng.seed), 0)
+	data["awaiting_choice"] = false
+	data["fail_layer"] = -1
+	if not SaveGame.write_text(JSON.stringify(data, "\t", false)):
+		print("[postproc-state] 失败：写盘返回 false")
+		ok = false
+	var wr := SaveGame.load_dict()
+	ok = _postproc_cmp(ok, "load status", SaveGame.LoadStatus.OK, wr[0])
+	var back := FarmRunState.new()
+	SaveGame.apply(wr[1] as Dictionary, back, RandomNumberGenerator.new())
+	ok = _postproc_cmp(ok, "读回的产线数", 1, back.lines.size())
+	if back.lines.size() > 0:
+		var bl := back.lines[0]
+		ok = _postproc_cmp(ok, "读回后 postproc_pending（核心）", true, bl.postproc_pending)
+		ok = _postproc_cmp(ok, "读回后 job.state", PrintJob.State.DONE, bl.job.state)
+		ok = _postproc_cmp(ok, "读回后 is_idle() 仍为 false", false, bl.is_idle())
+		ok = _postproc_cmp(ok, "读回后 elapsed_h", 1.5, bl.elapsed_h)
+		# 读回来的那件活要还能被「做完后处理」：这是「读回后才真能玩」的检查点。
+		bl.finish_postproc()
+		ok = _postproc_cmp(ok, "finish_postproc() 后 postproc_pending", false,
+				bl.postproc_pending)
+		ok = _postproc_cmp(ok, "finish_postproc() 后 is_idle()", true, bl.is_idle())
+
+	# ---------- ② SAVE_VERSION 必须是 2 ----------
+	ok = _postproc_cmp(ok, "SAVE_VERSION（S4 语义变化必须升到 2）", 2, FarmRunState.SAVE_VERSION)
+	ok = _postproc_cmp(ok, "存档里落的 version", 2, int(data.get("version", -1)))
+
+	# ---------- ③ 「刚打完、还没标待处理」是可结算状态 ----------
+	# 这是上面 ② 的反面：谁要是把 is_idle() 改成「DONE 一律不是空闲」，
+	# 结算就永远发生不了（玩家打完一件，钱永远到不了账）。
+	var done_line := ProductionLine.new(1, -1.0, PrintSpeedTier.by_id(&"standard"))
+	var dj := PrintJob.new(10, 1.0, 0.06)
+	dj.set_rng(rng)
+	dj.start()
+	dj.layer_progress = 10.0
+	dj.state = PrintJob.State.DONE
+	done_line.job = dj
+	ok = _postproc_cmp(ok, "DONE 且未标待处理时 is_idle()（否则结算永不发生）",
+			true, done_line.is_idle())
+
+	# ---------- ④ 非 DONE 状态不能进待处理 ----------
+	var printing_line := ProductionLine.new(1, -1.0, PrintSpeedTier.by_id(&"standard"))
+	var pj := PrintJob.new(10, 1.0, 0.06)
+	pj.set_rng(rng)
+	pj.start()
+	pj.layer_progress = 3.0
+	printing_line.job = pj
+	ok = _postproc_cmp(ok, "打印中 begin_postproc() 必须拒绝", false,
+			printing_line.begin_postproc())
+	ok = _postproc_cmp(ok, "打印中 postproc_pending 保持 false", false,
+			printing_line.postproc_pending)
+
+	# ---------- 收尾：恢复玩家原档 ----------
+	SaveGame.clear()
+	if had_save:
+		SaveGame.write_text(backup)
+		print("[postproc-state] 已恢复原有存档（%d 字节）" % backup.length())
+	else:
+		print("[postproc-state] 原本没有存档，已清理测试档")
+
+	print("[postproc-state] 结论=%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 待后处理态门禁的比对器。与 `_save_cmp` 同形，但**独立一份**：
+## 两个门禁的标签前缀不同（`[save]` / `[postproc-state]`），
+## 合成一个会让人在日志里分不清是哪条门禁在报错。
+func _postproc_cmp(ok: bool, label: String, expect: Variant, got: Variant) -> bool:
+	if expect == got:
+		return ok
+	print("[postproc-state] ✗ %s：期望 %s，实际 %s" % [label, str(expect), str(got)])
+	return false
 
 

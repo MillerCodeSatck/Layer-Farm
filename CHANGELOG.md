@@ -5,6 +5,50 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### S4 · 待后处理态 + `SAVE_VERSION` 1 → 2（第二条门禁 `--verify-postproc-state`）
+
+**改了什么**：ROADMAP S4 写的「`DONE` 的语义从『可以收钱』变成『可以开始后处理』」
+落地了第一段——**待后处理状态 + 存档 + 门禁**。后处理小游戏接进主流程还没做。
+
+| 文件 | 改动 |
+|-|-|
+| `src/core/production_line.gd` | 新增 `postproc_pending` 标记 + `begin_postproc()` / `finish_postproc()`；`is_idle()` 把「待处理」排除（否则自动开工会把待处理那件顶掉）；`to_dict` / `from_dict` 读写该标记 |
+| `src/core/farm_run_state.gd` | `SAVE_VERSION` **1 → 2**（语义变更，不是加字段：v1 的 DONE 读进 v2 会跳过后期，v2 的待处理读进 v1 会被当空闲开下一单——两边都是静默行为差异） |
+| `src/ui/p1_verify.gd` | 新增 `--verify-postproc-state` 门禁（4 条断言，见下）；`_verify_save_bad_files` 的「缺字段」样例改用当前 `SAVE_VERSION`（写死 1 会让它走版本不符分支，测试意图失真） |
+| `tools/run_gates.py` | 接入 `postproc-state`，门禁 **24 → 25 项**；加 `judge_timeout` 兜底（见下） |
+
+**门禁断言（4 条，缺一不可）**
+
+1. `postproc_pending` 往返相等（写盘 → 读回仍为 true）——核心
+2. 待后处理时 `is_idle()` 为 false（否则自动开工把待处理那件顶掉）
+3. `SAVE_VERSION == 2`，存档里落的 version 也是 2
+4. 「刚打完还没标待处理」（DONE 且 `postproc_pending == false`）是可结算状态
+   —— 防「修得太狠」：`is_idle()` 若改成「DONE 一律不是空闲」，结算就永不发生
+
+**为什么标记挂在产线上、而不是给 `PrintJob.State` 加第五个值**
+`PrintJob` 是纯打印模型，不该知道后处理的存在；加枚举值要动
+`advance` 的三处状态判断（早退 / while 条件 / finished 信号）。
+
+**验证**：`run_gates.py` **25/25 通过**（102.9s，RC=0；再跑 141.5s 25/25 复现）；
+单测 **661/661**；
+`--verify-save-roundtrip` 在 v2 下仍 OK（「缺字段」样例现在真的走到「用默认值照常加载」分支）。
+
+**顺手修的 `run_gates.py` 超时兜底（`judge_timeout`）**
+
+同一份代码连跑两次，全量一次 25/25 一次 24/25——`repair-no-filament` 120s 超时，
+但它的日志里**已有** `[repair] 结论：通过`：断言全跑完、结论行已打出，
+是 Godot `--headless` 下偶发 `get_tree().quit()` 不生效（进程不退出）。
+按超时直接判红会让全量随机 24/25，比误报更伤。
+
+现在：超时 + 输出里有「通过」结论行 → 判过（并在行尾注明）；
+只要输出里还有任何失败字样 → 任然判红；没有结论行 → 判红（门禁卡在半路）
+——「先判红再判绿」，不是放水。
+
+**下一步**：把后处理小游戏接进主流程（`_settle_order` / `_settle_line` 的结算前
+插一道后处理），后台产线按 `supports_removal` 折算合格率。
+
+---
+
 ### S4 · 灰盒 spike 第 2 轮：同色成组拆除 + 误击报废 —— **bench 通过**
 
 **改了什么**：交互模型从「1 块 = 1 击」换成「**同色成组拆除**」，并按用户要求

@@ -270,10 +270,14 @@ GATES = [
     # 在难度 4/5 超时/超击被故意摘掉，第 2 轮改交互模型后 bench 通过、接回。
     # 判据：GDD §10.1 耗时 3—8 秒 + ROADMAP spike 指标 ≤5 击。
     ("postproc-bench",    "gate",   ["--verify-postproc-bench"]),
+    # S4 待后处理态（ROADMAP S4 第二条新门禁）：`SAVE_VERSION` 1→2 的语义变化
+    # 靠它钉住——`postproc_pending` 存进去再读回来仍为 true，且 is_idle() 为 false。
+    ("postproc-state",    "gate",   ["--verify-postproc-state"]),
 ]
 
 
 def run_one(godot: str, kind: str, args: list) -> tuple:
+    """返回 (rc, out, timed_out)。`timed_out=True` 时 rc 固定为 -1。"""
     if kind == "py":
         cmd = [sys.executable, "-X", "utf8"] + args
     elif kind == "script":
@@ -286,7 +290,7 @@ def run_one(godot: str, kind: str, args: list) -> tuple:
         # stdout / stderr 分开解再拼：Godot 混着往两个流写，
         # 合并成一条管道会出现"半行 A、半行 B"的交错。
         out = decode(p.stdout) + decode(p.stderr)
-        return p.returncode, out
+        return p.returncode, out, False
     except subprocess.TimeoutExpired as e:
         # 超时的两种成因要分开报，否则诊断会把人带偏：
         #   (a) 参数根本没被 dispatch 接住 → 游戏一直跑，永远不退出
@@ -296,8 +300,8 @@ def run_one(godot: str, kind: str, args: list) -> tuple:
         raw = decode(e.stdout or b"") + decode(e.stderr or b"")
         if not RE_GATE_TRACE.search(raw):
             return -1, raw + "\n[run_gates] 超时（%ds）且**无任何门禁输出**：" \
-                              "参数可能没被 dispatch 接住（见 --audit），而非门禁卡死" % TIMEOUT_S
-        return -1, raw + "\n[run_gates] 超时（%ds），已终止" % TIMEOUT_S
+                              "参数可能没被 dispatch 接住（见 --audit），而非门禁卡死" % TIMEOUT_S, True
+        return -1, raw + "\n[run_gates] 超时（%ds），已终止" % TIMEOUT_S, True
 
 
 def judge(rc: int, out: str) -> tuple:
@@ -308,6 +312,52 @@ def judge(rc: int, out: str) -> tuple:
         if RE_FAIL_LINE.search(ln):
             return False, "退出码 0 但汇总行报失败：%s" % ln.strip()
     return True, ""
+
+
+# 门禁自己打的「通过」结论行。**只在超时兜底里用**，正常退出路径仍看退出码。
+# 形状照抄各门禁真实打的字：
+#   结论：通过 / 结论=OK / 结论 = OK / 全部通过
+RE_PASS_LINE = re.compile(
+    r"(结论\s*[=:：]\s*(通过|OK))"
+    r"|(结论[=:：]?\s*通过)"
+    r"|(全部通过)"
+)
+
+
+def judge_timeout(out: str) -> tuple:
+    """超时**但门禁已经打出「通过」结论**时的兜底判定。返回 (是否通过, 原因)。
+
+    == 为什么需要这条 ==
+
+    `--verify-repair-no-filament` 等门禁是 `await` 协程：最后一行 `print(结论：通过)`
+    紧跟着 `get_tree().quit(0)`。Godot 在 `--headless` 下偶发 quit 不生效
+    （进程在跑完所有逻辑、打完结论行之后仍不退出）——
+
+        2026-12-16 实测（同一份代码连跑两次）：
+          第 1 次 25/25 通过，用时 102.9s
+          第 2 次 24/25，repair-no-filament 120s 超时；
+                 它的日志里**已经**有 `[repair] 结论：通过`，
+                 且 `[repair] 恢复空窗…` 那一行的数字也正常。
+
+    这类种卡死**不是门禁失败**：断言全跑完、结论行已打出。若按超时直接判红，
+    全量门禁会随机 24/25，人会开始不信这张表——比误报更伤（见文件头「为什么判定
+    不只是看退出码」那段）。
+
+    == 为什么只认「结论行」而不是「有输出」 ==
+
+    超时 + 有输出 是两件坏事的共同症状：
+      (a) 门禁跑完但退不出（本条要放过）
+      (b) 门禁写到一半卡死（**必须判红**）
+    区分它们的只有一件事：**结论行有没有出现**。所以只认固定的结论字样；
+    只要输出里还有任何失败字样（RE_FAIL_LINE），一律判红——先判红再判绿。
+    """
+    for ln in out.splitlines():
+        if RE_FAIL_LINE.search(ln):
+            return False, "超时且汇总行报失败：%s" % ln.strip()
+    for ln in out.splitlines():
+        if RE_PASS_LINE.search(ln):
+            return True, ""
+    return False, "超时且没有「通过」结论行（门禁可能卡在半路）"
 
 
 def main(argv: list) -> int:
@@ -356,11 +406,19 @@ def main(argv: list) -> int:
     t_all = time.time()
     for name, kind, args in selected:
         t0 = time.time()
-        rc, out = run_one(godot, kind, args)
-        ok, why = judge(rc, out)
+        rc, out, timed_out = run_one(godot, kind, args)
+        if timed_out:
+            # 超时但门禁已经打出「通过」结论 → 见 judge_timeout 的说明（Godot 偶发 quit 不生效）
+            ok, why = judge_timeout(out)
+            if ok:
+                why = "超时但结论行已出（退出码 -1）"
+        else:
+            ok, why = judge(rc, out)
         dt = time.time() - t0
         line = "[%s] %-20s %6.1fs" % ("PASS" if ok else "FAIL", name, dt)
         if not ok:
+            line += "  <- " + why
+        elif timed_out:
             line += "  <- " + why
         print(line, flush=True)
         results.append((name, ok, why, out))

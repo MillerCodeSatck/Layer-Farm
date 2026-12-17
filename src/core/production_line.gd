@@ -49,6 +49,17 @@ var job: PrintJob = null
 var tier: PrintSpeedTier = null
 ## 恢复空窗剩余（游戏秒）
 var recovery_left: float = 0.0
+## S4：打印打完了、但还没做后处理（拆支撑）。
+##
+## == 为什么是产线上的一个标记，而不是 PrintJob.State 的第五个状态 ==
+## ROADMAP S4 写的是「`DONE` 的语义从"可以收钱"变成"可以开始后处理"」。
+## 如果在 `PrintJob.State` 里加 `AWAITING_POSTPROC`，`PrintJob.advance`
+## 的三处状态判断（`state != PRINTING` 早退、`while` 循环条件、`finished`
+## 信号）都要跟着改，而 `PrintJob` 是纯打印模型，不该知道后处理的存在。
+##
+## 挂在产线上只有一处代价：`is_idle()` 必须同时看这个标记，
+## 否则「打完待处理」会被当成"空闲"，自动开工逻辑立刻把下一单顶掉。
+var postproc_pending: bool = false
 
 
 ## 显式覆盖值。< 0 表示"不覆盖，按 id 查表"。
@@ -135,7 +146,32 @@ func effective_fail_rate(debug_mult: float = 1.0) -> float:
 
 
 func is_idle() -> bool:
+	# S4：「打完待后处理」**不是**空闲。只看 job.state==DONE 的话，
+	# `_advance_extra_lines` 会认为这台机没事干，立刻开下一单——
+	# 待处理的那件就被顶掉了（后处理小游戏永远等不到玩家点）。
+	if postproc_pending:
+		return false
 	return job == null or job.state == PrintJob.State.DONE
+
+
+## S4：这件活打完了、进入「待后处理」。
+##
+## 只有 `job.state == DONE` 时才允许进入。别的状态调用是**编程错误**
+## （打印中/炒面都没有可拆的支撑），因此返回 false 而不是静默改标记——
+## 静默改会让「打了一半就被标记待后处理」这种 bug 藏起来。
+func begin_postproc() -> bool:
+	if job == null or job.state != PrintJob.State.DONE:
+		return false
+	postproc_pending = true
+	return true
+
+
+## S4：后处理做完 → 这件活回到「可结算」状态（`is_idle()` 为真）。
+##
+## `job` 保留不动：结算要读它（`elapsed_h` 之外，`progress_ratio()` 也还在用）。
+## 清标记即可，下一次 `_start_job_on` 会用新 job 整个覆盖。
+func finish_postproc() -> void:
+	postproc_pending = false
 
 
 func is_printing() -> bool:
@@ -240,6 +276,10 @@ func to_dict() -> Dictionary:
 		"order_id": str(order.id) if order != null else "",
 		"elapsed_h": elapsed_h,
 		"recovery_left": recovery_left,
+		# S4：待后处理标记。**必须存**——不存的话玩家打完一件、关掉游戏，
+		# 回来发现那件活已经「可结算」了，后处理小游戏凭空跳过。
+		# ROADMAP 里 S4 的 `SAVE_VERSION` 升到 2 正是因为这条语义变化。
+		"postproc_pending": postproc_pending,
 		"job": _job_to_dict(),
 	}
 
@@ -303,6 +343,12 @@ func from_dict(d: Dictionary, rng: RandomNumberGenerator) -> void:
 	order = OrderDef.by_id(StringName(oid)) if not oid.is_empty() else null
 	elapsed_h = maxf(0.0, float(d.get("elapsed_h", 0.0)))
 	recovery_left = maxf(0.0, float(d.get("recovery_left", 0.0)))
+	# S4：老档（v1）没有这个字段 → false。语义上「打完即结算」是 v1 的旧行为，
+	# 缺字段时给出的是**旧行为**而不是新行为——这是 GDD §13.3.2
+	# 「缺字段用默认值，不整体失败」的直接推论，也与 `SAVE_VERSION` 升到 2 一致：
+	# v1 档被拒绝加载（`apply()` 会先看版本），所以这里其实只会读到 v2 档。
+	# 留默认值是为了让「手工改过的档」「测试直接造 dict」也不崩。
+	postproc_pending = bool(d.get("postproc_pending", false))
 
 	var jd: Variant = d.get("job", {})
 	if not (jd is Dictionary) or (jd as Dictionary).is_empty():

@@ -635,7 +635,7 @@ godot --path . -- --print-fail-rate       # 只打印当前生效失败率，便
 | **S0** | **数据表化（G8 + G9）** | — | 3—5 | ✅ 已完成 2026-12-13 |
 | S1 | 3 种机型，差异可感 | S0 | 7—9 | ✅ 已完成 2026-12-13（方案 A） |
 | S5 | 10 个模型 + 需求表 + **订单选择（G4）** | S0、S1 | 10—12 | ✅ **已完成**（2026-12-15）：数据/需求表 + G4 订单选择（Q/W/E 候选池） |
-| S4 | 后处理小游戏（拆支撑 / 质检 / 分拣） | S5 | 12—15 | 打完一件 → 手动拆支撑 → 交付收钱 |
+| S4 | 后处理小游戏（拆支撑 / 质检 / 分拣） | S5 | 12—15 | ⏳ **进行中**：灰盒 spike 第 2 轮 bench 通过（2026-12-16）；待后处理态 + 存档 v2 + `postproc-state` 门禁已落地（2026-12-16）；**小游戏尚未接进主流程** |
 | S2 | 6 个改造模组 + 协同/冲突 | S1 | 8—10 | 装首层检测 → 失效率数字当场下降 |
 | S3 | 技能树雏形（每路径 2 节点） | S1、S5、S2 | 8—10 | 点完一个节点 → 最优打法变了 |
 | S6 | 农场 AI 助手（规则 + 模板文本） | S1 | 5—7（可与 S2/S3 并行） | 新手不看文档也能打出第一单 |
@@ -1030,6 +1030,42 @@ min=2100ms  median=4600ms  mean=4837ms  p90=7200ms  max=9000ms
    修完 `repair-no-filament` 120s → 13.9s、`lines-run` 120s → 6.6s。
 6. **「报废重来」不能把耗时累加进 P90**：第 1 版累加 → P90 13.2s FAIL。
    重来是重新开始一件，不是同一件做 N 遍；浪费单独记在 `wasted_ms_total`。
+
+
+#### 实际落地（2026-12-16）· 待后处理态 + `SAVE_VERSION` 1 → 2
+
+**做到哪了**：本段上面写的「状态机改动（唯一一次改存档语义）」的第一段——
+**待后处理状态 + 存档 + 门禁**。后处理小游戏接进主流程（`_settle_order` /
+`_settle_line` 前插一道）**还没做**。
+
+| 项 | 实际做法 / 原因 |
+|-|-|
+| 标记位置 | `ProductionLine.postproc_pending`（**不是** `PrintJob.State` 的第五个值：`PrintJob` 是纯打印模型，加枚举要动 `advance` 的三处状态判断） |
+| 入口 | `begin_postproc()` 只在 `job.state == DONE` 时返回 true（别的状态是编程错误，静默改标记会让 bug 藏起来）；`finish_postproc()` 清标记 |
+| `is_idle()` | 待处理时**为 false**（否则 `_advance_extra_lines` 会立刻开下一单，待处理那件被顶掉） |
+| 存档 | `postproc_pending` 进 `to_dict` / `from_dict`（缺默认 false）|
+| 版本 | `SAVE_VERSION` **1 → 2**：加字段本身兼容，但 `DONE` 的**语义**变了（v1↔v2 互相读都是静默行为差异，不能靠默认值兜） |
+| 门禁 | `--verify-postproc-state`，接入 `run_gates.py`（24 → **25 项**） |
+
+**门禁 4 条断言**：① 标记往返相等（核心）；② 待处理时 `is_idle()` 为 false；
+③ `SAVE_VERSION == 2`；④ DONE 且未标待处理时 `is_idle()` 为 **true**
+（防「修得太狠」——若改成「DONE 一律不是空闲」，结算永不发生）。
+
+**顺手修的**：`_verify_save_bad_files` 的「缺字段」样例原先写死 `"version": 1`，
+v1 → v2 后它会走「版本不符」分支（VERSION_MISMATCH）而不是「缺字段用默认值」——
+两条分支意图相反，写死版本会让这条检查悄悄失效（仍报 OK）。已改用当前 `SAVE_VERSION`。
+
+**验证**：`run_gates.py` **25/25 通过**（102.9s，RC=0）；单测 **661/661**；
+`--verify-save-roundtrip` 在 v2 下仍 OK（「缺字段」现在真的走到「用默认值照常加载」分支）。
+
+**变异验证**：把 `is_idle()` 里的 `if postproc_pending: return false` 删掉 →
+`--verify-postproc-state` 的②报红（待处理时 is_idle 实得 true），exit=1。
+
+**顺手修的超时兜底（`run_gates.py: judge_timeout`）**：同一份代码连跑两次，
+全量一次 25/25、一次 24/25 —— `repair-no-filament` 120s 超时，但日志里**已有**
+`[repair] 结论：通过`（断言全跑完，是 Godot `--headless` 偶发 `quit()` 不生效）。
+现规则：超时 + 有「通过」结论行 → 判过（注明）；有失败字样 → 判红；
+无结论行 → 判红（卡在半路）。「先判红再判绿」。
 
 
 ---
