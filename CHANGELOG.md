@@ -5,6 +5,30 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 修复：读档后「维修 / 换喷嘴 / 调参重打 / 弃单」四选一界面不见了
+
+**症状**：在四选一（炒面失败处置）界面关掉游戏再进来，机器仍是「待处置」状态
+（`_watching == true`、状态栏也写着有活待处置），但**四个按钮一个都没有**——
+玩家卡在「机器坏了但没得修」里。
+
+**根因**：按钮是 `_show_actions()` 现场建的（`for act in PrintFailureAction.all_actions()`）。
+`_load_or_new_game()` 读档时把 `_watching = true`、`_fail_layer` 都恢复了，
+但**没有任何地方在 `_ready()` 里重新调 `_show_actions()`**。正常流程中按钮是
+`_on_failed()` → `_show_actions()` 建的，读档不走这条路。
+
+**改动**
+
+| 文件 | 改动 |
+|-|-|
+| `src/ui/p1_demo.gd` | `_ready()` 里 `_refresh_hint()` 之后补：`if _watching and not _postproc_pending_on_load: _show_actions()`（必须写在 `_refresh_hint()` 之后——`_show_actions()` 会把 `_hint` 改成四项后果说明，反了会被覆盖回去） |
+| `src/ui/p1_verify.gd` | `--verify-ui-windows` 新增断言：调 `_on_failed(0)` 后 `ActionBox` 必须 `visible == true` 且按钮数 == 4（钉住这次回归） |
+
+**验证**
+- `run_gates.py ui-windows` → **1/1 通过**
+- `[uiwin] ✓ 四选一可见（ActionBox，4 个按钮）`
+
+---
+
 ### 修复：窄窗口下 UI 左侧被裁（产线面板最小宽溢出）
 
 **症状**：窗口被拉成非 16:9（例如 16:10 或竖长）后，主界面的**左边缘**被切掉——

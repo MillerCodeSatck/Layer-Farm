@@ -293,6 +293,14 @@ func _ready() -> void:
 		_render_slot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_render_slot.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_refresh_hint()
+	# G2：读档恢复出「炒面待处置」→ 把四选一（维修/换喷嘴/调参重打/弃单）重新铺开。
+	# 漏这一步的后果：玩家在四选一界面关掉游戏再进来，`_watching` 仍是 true
+	# （状态栏也写着"有活待处置"），但**按钮一个都没有**——按钮是 `_show_actions()`
+	# 现场建的，读档不会重建。玩家卡在"机器坏了但没得修"里，只能靠 R/弃档。
+	# 必须放在 `_refresh_hint()` 之后：`_show_actions()` 会把 `_hint` 改成四项后果说明，
+	# 反过来写的话会被上面那行覆盖回去。
+	if _watching and not _postproc_pending_on_load:
+		_show_actions()
 	# S4：读档恢复的「待后处理」→ 重新弹出拆支撑面板（见 `_load_or_new_game`）。
 	# 必须在这之后、`_start_job` 之前：`_start_job` 会把 `_postproc_pending` 覆盖掉。
 	if _postproc_pending_on_load:

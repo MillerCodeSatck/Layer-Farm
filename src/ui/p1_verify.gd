@@ -2556,6 +2556,33 @@ func _verify_ui_windows() -> void:
 					% need)
 				ok = false
 
+	# 四选一（维修/换喷嘴/调参重打/弃单）必须真的铺得出来。
+	# 这是 S7 报的「维修界面不见了」的回归：`_on_failed()` 里 `_refresh_status()` 之后
+	# 才调 `_show_actions()`，而 `_refresh_status()` 会在 `_job == null` 分支里
+	# 提前 `_refresh_hint()` → 把 `_hint` 覆盖成"按键说明"。同时读档恢复的
+	# `_watching` 路径（`_ready`）从来没调过 `_show_actions()`，按钮根本不存在。
+	# 断言：调 `_on_failed` 后 `ActionBox` 可见且按钮数 == 4。
+	var action_box: HBoxContainer = d.get_node_or_null("UI/Root/ActionBox")
+	if action_box == null:
+		print("[uiwin] ✗ 找不到 ActionBox")
+		ok = false
+	else:
+		d._on_failed(0)
+		var btn_count := 0
+		for c in action_box.get_children():
+			if c is Button:
+				btn_count += 1
+		if action_box.visible and btn_count == PrintFailureAction.all_actions().size():
+			print("[uiwin] ✓ 四选一可见（ActionBox，%d 个按钮）" % btn_count)
+		else:
+			print("[uiwin] ✗ 四选一没铺出来（visible=%s，按钮 %d/%d）"
+				% [action_box.visible, btn_count, PrintFailureAction.all_actions().size()])
+			ok = false
+		# 复原：把面板收掉，不要留下 _watching 状态影响别的断言
+		d._hide_actions()
+		d._watching = false
+		d._fail_layer = -1
+
 	print("[uiwin] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
 
