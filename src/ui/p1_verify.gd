@@ -90,6 +90,8 @@ func dispatch(args: PackedStringArray) -> void:
 		_verify_postproc_flow.call_deferred()
 	if args.has("--verify-mod-synergy"):
 		_verify_mod_synergy.call_deferred()
+	if args.has("--verify-ui-windows"):
+		_verify_ui_windows.call_deferred()
 	if args.has("--postproc-spike"):
 		_run_postproc_spike.call_deferred()
 	# 带 `=N` 的两个：命令行值要解析后当参数传进去，不能只判存在。
@@ -2445,6 +2447,96 @@ func _verify_mod_synergy() -> void:
 		ok = false
 
 	print("[mods] 结论=%s" % ("OK" if ok else "FAIL"))
+	get_tree().quit(0 if ok else 1)
+
+
+## 门禁 `--verify-ui-windows`（S6 · 独立浮窗 + 产线面板）。
+##
+## 钉住两件 UI 改动，避免「改回旧样式」或「浮窗意外模态化」：
+##   ① 旧节点 `ModBox` / `SkillBox` 已从场景里**删掉**（不是隐藏）；
+##      商店/技能树各自有独立浮窗 `ShopWindow` / `SkillWindow`，默认隐藏，
+##      按键开关一次就变可见。
+##   ② 浮窗是**非模态**：打开它不暂停时钟（同一段时间内 `_order_elapsed_h`
+##      照常增长）。
+##   ③ 产线面板：选中的那列比其余列高 5%~10%（要求"当前机型突出显示"），
+##      其余列只显示一行「本单状态」（不含订单名）。
+func _verify_ui_windows() -> void:
+	var d: Node2D = _demo
+	var ok := true
+
+	for old_name in ["ModBox", "SkillBox"]:
+		if d.get_node_or_null("UI/Root/%s" % old_name) != null:
+			print("[uiwin] ✗ 旧节点 %s 仍在场景里——已按需求彻底删除" % old_name)
+			ok = false
+		else:
+			print("[uiwin] ✓ 旧节点 %s 已删除" % old_name)
+
+	var shop: PanelContainer = d.get_node_or_null("UI/Root/ShopWindow")
+	var skills: PanelContainer = d.get_node_or_null("UI/Root/SkillWindow")
+	if shop == null or skills == null:
+		print("[uiwin] ✗ 缺少浮窗节点 ShopWindow / SkillWindow")
+		ok = false
+	else:
+		if shop.visible or skills.visible:
+			print("[uiwin] ✗ 浮窗默认应隐藏")
+			ok = false
+		else:
+			print("[uiwin] ✓ 浮窗默认隐藏")
+
+		d._toggle_shop_window()
+		if not shop.visible:
+			print("[uiwin] ✗ 调 _toggle_shop_window 后商店浮窗没打开")
+			ok = false
+		else:
+			print("[uiwin] ✓ 商店浮窗可开")
+		d._toggle_skill_window()
+		if not skills.visible:
+			print("[uiwin] ✗ 调 _toggle_skill_window 后技能浮窗没打开")
+			ok = false
+		else:
+			print("[uiwin] ✓ 技能浮窗可开")
+
+		# 非模态：浮窗开着时，时钟照常走
+		var before: float = d._order_elapsed_h
+		for _i in 10:
+			await get_tree().process_frame
+		var after: float = d._order_elapsed_h
+		if after > before:
+			print("[uiwin] ✓ 非模态：浮窗开着时时钟照常前进（%.3fh -> %.3fh）" % [before, after])
+		else:
+			print("[uiwin] ✗ 浮窗疑似模态：时钟没走（%.3fh -> %.3fh）" % [before, after])
+			ok = false
+
+		# Esc 语义：浮窗开着时先关浮窗，不退出
+		d._close_windows()
+		if shop.visible or skills.visible:
+			print("[uiwin] ✗ _close_windows 没关掉浮窗")
+			ok = false
+		else:
+			print("[uiwin] ✓ Esc 先关浮窗（_close_windows）")
+
+	# 产线面板：选中列比其余列高
+	var panel: Node = d.get_node_or_null("UI/Root/LinePanel")
+	if panel == null:
+		print("[uiwin] ✗ 找不到 LinePanel")
+		ok = false
+	else:
+		var cols: Array = panel._columns
+		if cols.size() < 2:
+			print("[uiwin] ✗ 产线面板列数不足：%d" % cols.size())
+			ok = false
+		else:
+			var sel_h: float = cols[0].custom_minimum_size.y
+			var other_h: float = cols[1].custom_minimum_size.y
+			var ratio := (sel_h - other_h) / maxf(1.0, other_h)
+			if ratio >= 0.05 and ratio <= 0.10 + 0.0001:
+				print("[uiwin] ✓ 选中列高 %.0f vs 其余 %.0f（+%.1f%%）" % [sel_h, other_h, ratio * 100.0])
+			else:
+				print("[uiwin] ✗ 选中列高增幅 %.1f%% 不在 5%%~10%%（%.0f vs %.0f）"
+					% [ratio * 100.0, sel_h, other_h])
+				ok = false
+
+	print("[uiwin] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
 
 

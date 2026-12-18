@@ -283,6 +283,9 @@ GATES = [
     # S3 技能树：在 S1 × S5 × S2 的收益矩阵上，三条路径的最优策略 argmax
     # 必须互不相同（否则某条路径只是数值更强，切片的核心假设失效）。
     ("skill-paths",       "py",     ["tools/balance_sim/skill_paths_sim.py", "--verify"]),
+    # S6 UI 改动：旧 ModBox/SkillBox 已删、商店/技能树独立浮窗可开且非模态、
+    # 产线面板选中列高 5%~10%。
+    ("ui-windows",        "gate",   ["--verify-ui-windows"]),
 ]
 
 

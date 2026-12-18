@@ -73,17 +73,9 @@ layout_mode = 2
 size_flags_horizontal = 3
 theme_override_colors/font_color = Color(0.6, 0.64, 0.68, 1)
 theme_override_font_sizes/font_size = 16
-text = "1 标准 · 2 过载 · 3 静默 · 4/5/6 商店 · R 重打 · Esc 退出"
+text = "1 标准 · 2 过载 · 3 静默 · B 商店 · K 技能树 · R 重打 · Esc 退出"
 
 [node name="TierBox" type="HBoxContainer" parent="UI/Root"]
-layout_mode = 2
-theme_override_constants/separation = 8
-
-[node name="ModBox" type="HBoxContainer" parent="UI/Root"]
-layout_mode = 2
-theme_override_constants/separation = 8
-
-[node name="SkillBox" type="HBoxContainer" parent="UI/Root"]
 layout_mode = 2
 theme_override_constants/separation = 8
 
@@ -91,3 +83,11 @@ theme_override_constants/separation = 8
 visible = false
 layout_mode = 2
 theme_override_constants/separation = 8
+
+[node name="ShopWindow" type="PanelContainer" parent="UI/Root"]
+visible = false
+layout_mode = 2
+
+[node name="SkillWindow" type="PanelContainer" parent="UI/Root"]
+visible = false
+layout_mode = 2

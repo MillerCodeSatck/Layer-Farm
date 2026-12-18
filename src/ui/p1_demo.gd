@@ -44,11 +44,11 @@ const POSTPROC_FAIL_PAY_RATIO := 0.5
 @onready var _status: Label = $UI/Root/Status
 @onready var _hint: Label = $UI/Root/Hint
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
-## S2：改造模组的按钮行（选中那台机的槽位）。
-@onready var _mod_box: HBoxContainer = $UI/Root/ModBox
-## S3：技能树按钮行（点技能用技能点，不花钱）。
-@onready var _skill_box: HBoxContainer = $UI/Root/SkillBox
 @onready var _action_box: HBoxContainer = $UI/Root/ActionBox
+## S6：商店浮窗（独立浮窗，非模态）。`B` 键开/关。
+@onready var _shop_window: PanelContainer = $UI/Root/ShopWindow
+## S6：技能树浮窗（独立浮窗，非模态）。`K` 键开/关。
+@onready var _skill_window: PanelContainer = $UI/Root/SkillWindow
 
 var _rng: RandomNumberGenerator
 var _tiers: Array[PrintSpeedTier] = []
@@ -258,8 +258,8 @@ func _ready() -> void:
 	var loaded := _load_or_new_game()
 
 	_build_tier_buttons()
-	_build_mod_buttons()
-	_build_skill_buttons()
+	_build_shop_window()
+	_build_skill_window()
 	# 点某一列 → 右侧渲染区换成那台机
 	if _panel != null:
 		_panel.line_selected.connect(_on_line_selected)
@@ -995,30 +995,12 @@ func _refresh_panel() -> void:
 func _refresh_hint() -> void:
 	if _hint == null:
 		return
-	# S5（G4）：没有在打的单时，这行**让位给候选选单**。
-	#
-	# 不能两边都写：候选单是"现在该按什么键"，按键说明也是——挤在一起
-	# 四行字盖住商店，玩家反而找不到该按哪个。有单在打时再回到常规提示。
+	# S6：商店/技能树搬进独立浮窗后，这行只留操作说明——
+	# 不再把所有商品塞成一行字（那会把四行提示全挤成一坨）。
 	if _order == null:
 		_refresh_candidates_hint()
 		return
-	var keys := "1 标准 · 2 过载 · 3 静默 · R 重打 · Esc 退出"
-	var shop_rows: Array[String] = []
-	var catalog := ShopItem.catalog()
-	for i in catalog.size():
-		var it := catalog[i]
-		# S2：**模组不进这一行**——它们没有数字键（键位 1—5 都给了前 5 件），
-		# 列在这里只会显示一个按不出来的编号。模组走 `ModBox` 的按钮行，
-		# 与档位按钮同一套 UI 语言。
-		if it.kind == ShopItem.Kind.MOD:
-			continue
-		var tag := ""
-		if it.kind == ShopItem.Kind.BUY_PRINTER and _state.line_count() >= Shop.MAX_LINES:
-			tag = "（满）"
-		elif _state.money < it.price:
-			tag = "（不够钱）"
-		shop_rows.append("%d %s ¥%d%s" % [i + 1, it.display_name, it.price, tag])
-	_hint.text = "商店：" + "  ".join(shop_rows) + "\n" + keys
+	_hint.text = "1 标准 · 2 过载 · 3 静默 · B 商店 · K 技能树 · R 重打 · Esc 退出"
 
 
 ## 商店里"补料"是第几个键（1 起）。等料提示要指向正确的键，
@@ -1040,6 +1022,13 @@ func _filament_price() -> int:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	# S6：浮窗开关。非模态，打开时不影响其他输入。
+	if event.is_action_pressed(&"p1_open_shop"):
+		_toggle_shop_window()
+		return
+	if event.is_action_pressed(&"p1_open_skills"):
+		_toggle_skill_window()
+		return
 	# S5（G4）：候选选单。Q/W/E 只在"没有在打的单"时有效。
 	if event.is_action_pressed(&"p1_pick_1"):
 		_pick_candidate(0)
@@ -1069,6 +1058,9 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event.is_action_pressed(&"p1_buy_5"):
 		_try_buy(_shop_item_at(4))
 	elif event.is_action_pressed(&"ui_cancel"):
+		# S6：浮窗开着时，Esc 只关浮窗——不退出游戏（否则玩家一按 Esc 就丢进度）。
+		if _close_windows():
+			return
 		# 退出前存档。这是"退出重进状态一致"（GDD §8）这条验收句的
 		# 最后一道兑现：即使玩家什么都没做，按下 Esc 也要把当前进度落盘。
 		_save_game()
@@ -1262,10 +1254,10 @@ func _refresh_status() -> void:
 	_refresh_detail()
 	# 档位按钮跟选中走：换一台机就要换成那台的档位
 	_refresh_tier_buttons()
-	# S2：模组按钮跟着选中那台走（槽位/已装/可买都是这台机的状态）
-	_refresh_mod_buttons()
-	# S3：技能按钮的可用状态跟着技能点/前置走
-	_refresh_skill_buttons()
+	# S6：商店浮窗里的模组按钮跟着选中那台走（槽位/已装/可买都是这台机的状态）
+	_refresh_shop_window()
+	# S6：技能浮窗按钮的可用状态跟着技能点/前置走
+	_refresh_skill_window()
 
 	if _status == null:
 		return
@@ -1406,93 +1398,178 @@ func _refresh_tier_buttons() -> void:
 		b.disabled = current == null
 
 
-## S2：建改造模组的按钮行（每个模组一个按钮）。
+## S6：建商店浮窗（独立浮窗，非模态，`B` 键开/关）。
 ##
-## 与档位按钮同形：**按钮不是装饰**——玩家靠它买模组，而且按钮的
-## enabled 状态要实时反映「这台机槽位够不够 / 装没装过」。
-func _build_mod_buttons() -> void:
-	if _mod_box == null:
+## == 为什么从底部的按钮行/提示行改成浮窗 ==
+## S2 的模组按钮行 + S3 的技能按钮行 + 商店提示行，一起把主界面底部挤满了。
+## 现在商店浮窗一屏列出全部商品（机器/改造/耗材/模组），玩家点一下就买；
+## 浮窗不暂停时间（非模态）——打印照常跑，玩家边看边买。
+func _build_shop_window() -> void:
+	if _shop_window == null:
 		return
-	for c in _mod_box.get_children():
+	_settlement_ttl = 0.0
+	for c in _shop_window.get_children():
 		c.queue_free()
-	for m in ModDef.all():
-		if m == null:
+	_shop_window.visible = false
+
+	var root := VBoxContainer.new()
+	root.add_theme_constant_override("separation", 8)
+	_shop_window.add_child(root)
+
+	var title := Label.new()
+	title.name = "Title"
+	title.text = "商店（B 关闭）  余额 ¥%d" % _state.money
+	title.add_theme_font_size_override("font_size", 22)
+	root.add_child(title)
+
+	var body := HBoxContainer.new()
+	body.name = "Body"
+	body.add_theme_constant_override("separation", 16)
+	root.add_child(body)
+
+	# 左列：设备 / 改造 / 耗材；右列：模组（每个模组一个按钮，装到选中那台机）。
+	var plain_col := VBoxContainer.new()
+	plain_col.name = "Plain"
+	plain_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	body.add_child(plain_col)
+
+	var mod_col := VBoxContainer.new()
+	mod_col.name = "Mods"
+	mod_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	body.add_child(mod_col)
+
+	var plain_title := Label.new()
+	plain_title.text = "设备 / 改造 / 耗材"
+	plain_title.add_theme_font_size_override("font_size", 18)
+	plain_col.add_child(plain_title)
+
+	var mod_title := Label.new()
+	mod_title.text = "改造模组（装到选中的那台机）"
+	mod_title.add_theme_font_size_override("font_size", 18)
+	mod_col.add_child(mod_title)
+
+	for item in ShopItem.catalog():
+		if item == null:
 			continue
 		var b := Button.new()
-		b.text = "%s ¥%d" % [m.display_name, m.price]
-		b.tooltip_text = "%s（占 %d 槽）" % [m.effect_text, m.slot_cost]
-		b.pressed.connect(_choose_mod.bind(m.id))
-		_mod_box.add_child(b)
-	_refresh_mod_buttons()
+		b.name = "Item_%s" % String(item.id)
+		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		b.text = "%s  ¥%d" % [item.display_name, item.price]
+		b.tooltip_text = "%s\n%s" % [item.effect_text, item.decision_change]
+		b.pressed.connect(_try_buy.bind(item))
+		if item.kind == ShopItem.Kind.MOD:
+			mod_col.add_child(b)
+		else:
+			plain_col.add_child(b)
+
+	_refresh_shop_window()
 
 
-## S2：按选中那台机刷模组按钮的可用状态。
+## S6：刷商店浮窗：标题余额、每件商品按钮的可用状态与提示。
 ##
-## == 为什么 disabled 要看 `can_add_mod` 而不是只看钱 ==
-## 槽位是这台机的状态：1 槽的树脂机装了「首层检测」之后，
-## 所有模组按钮都该变灰——否则玩家点下去只会得到一句"买不了"，
-## 而按钮看上去是能点的。`Shop.reject_reason` 仍是唯一判据（不重复写规则），
-## 这里只是把它的结论画成按钮状态。
-func _refresh_mod_buttons() -> void:
-	if _mod_box == null:
+## 唯一判据仍是 `Shop.reject_reason`（和旧 `_refresh_mod_buttons` 同一口径：
+## 不在这里重复写规则，只把结论画成按钮状态）。
+func _refresh_shop_window() -> void:
+	if _shop_window == null:
 		return
+	# ⚠ 浮窗关闭时**不要**刷新：`_refresh_status()` 每帧调这里，而
+	# `ShopItem.catalog()` 会经 `ModDef.all()` 读一次 mods.json（磁盘 IO）。
+	# 每帧做 1 次 IO 会让 `--verify-filament-e2e` 那种 600 帧循环超时。
+	if not _shop_window.visible:
+		return
+	var title := _shop_window.find_child("Title", true, false) as Label
+	if title != null:
+		title.text = "商店（B 关闭）  余额 ¥%d" % _state.money
 	var line := _selected_line_obj()
-	var mods := ModDef.all()
-	var kids := _mod_box.get_children()
-	for i in mini(kids.size(), mods.size()):
-		var b := kids[i] as Button
+	for item in ShopItem.catalog():
+		if item == null:
+			continue
+		var b := _shop_window.find_child("Item_%s" % String(item.id), true, false) as Button
 		if b == null:
 			continue
-		var m := mods[i]
-		var item := ShopItem.by_id(StringName("mod_%s" % String(m.id)))
-		if line == null or item == null:
-			b.disabled = true
-			continue
-		b.disabled = Shop.reject_reason(_state, item, line) != Shop.Reject.NONE
-		b.tooltip_text = "%s（占 %d 槽，本机 %d/%d 槽）" % [
-			m.effect_text, m.slot_cost, line.mod_slots_used(), line.mod_slots()]
+		var r := Shop.reject_reason(_state, item, line)
+		b.disabled = r != Shop.Reject.NONE
+		if r != Shop.Reject.NONE:
+			b.tooltip_text = "%s\n%s\n（%s）" % [
+				item.effect_text, item.decision_change, Shop.reject_text(r)]
+		else:
+			b.tooltip_text = "%s\n%s" % [item.effect_text, item.decision_change]
 
 
-## S2：按模组按钮 = 给**选中那台机**买这个模组。复用 `_try_buy` 的唯一入口。
-func _choose_mod(mod_id: StringName) -> void:
-	var item := ShopItem.by_id(StringName("mod_%s" % String(mod_id)))
-	if item == null:
+## S6：建技能树浮窗（独立浮窗，非模态，`K` 键开/关）。
+## 三条路径分列展示（artisan / merchant / automation），每节点带成本与效果说明。
+func _build_skill_window() -> void:
+	if _skill_window == null:
 		return
-	_try_buy(item)
-
-
-## S3：技能树按钮行。6 个节点（3 路径 × 2），按钮文字带技能点成本。
-## 与模组按钮同形：按钮不是装饰，disabled 直接反映「点不了」。
-func _build_skill_buttons() -> void:
-	if _skill_box == null:
-		return
-	for c in _skill_box.get_children():
+	for c in _skill_window.get_children():
 		c.queue_free()
-	for s in SkillDef.all():
-		var b := Button.new()
-		b.text = "%s (%d)" % [s.display_name, s.cost]
-		b.tooltip_text = s.effect_text
-		b.pressed.connect(_choose_skill.bind(s.id))
-		_skill_box.add_child(b)
-	_refresh_skill_buttons()
+	_skill_window.visible = false
+
+	var root := VBoxContainer.new()
+	root.add_theme_constant_override("separation", 8)
+	_skill_window.add_child(root)
+
+	var title := Label.new()
+	title.name = "Title"
+	title.text = "技能树（K 关闭）  技能点 %d" % _state.skill_points
+	title.add_theme_font_size_override("font_size", 22)
+	root.add_child(title)
+
+	var body := HBoxContainer.new()
+	body.name = "Body"
+	body.add_theme_constant_override("separation", 16)
+	root.add_child(body)
+
+	for p in SkillDef.PATHS:
+		var col := VBoxContainer.new()
+		col.name = "Path_%s" % String(p)
+		col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		body.add_child(col)
+
+		var head := Label.new()
+		head.text = _skill_path_name(p)
+		head.add_theme_font_size_override("font_size", 18)
+		col.add_child(head)
+
+		for s in SkillDef.by_path(p):
+			var b := Button.new()
+			b.name = "Skill_%s" % String(s.id)
+			b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+			b.tooltip_text = "%s\n%s" % [s.effect_text, s.decision_change]
+			b.pressed.connect(_choose_skill.bind(s.id))
+			col.add_child(b)
+
+	_refresh_skill_window()
 
 
-## S3：按技能点 / 前置 / 已解锁状态刷技能按钮。
+## S6：按技能点 / 前置 / 已解锁状态刷技能浮窗的按钮。
 ## 唯一判据是 `FarmRunState.can_unlock_skill`（不在这里重复写规则）。
-func _refresh_skill_buttons() -> void:
-	if _skill_box == null:
+func _refresh_skill_window() -> void:
+	if _skill_window == null:
 		return
-	var skills := SkillDef.all()
-	var kids := _skill_box.get_children()
-	for i in mini(kids.size(), skills.size()):
-		var b := kids[i] as Button
+	# 同 `_refresh_shop_window`：关闭时跳过（`SkillDef.all()` 每次读 skills.json）。
+	if not _skill_window.visible:
+		return
+	var title := _skill_window.find_child("Title", true, false) as Label
+	if title != null:
+		title.text = "技能树（K 关闭）  技能点 %d" % _state.skill_points
+	for s in SkillDef.all():
+		var b := _skill_window.find_child("Skill_%s" % String(s.id), true, false) as Button
 		if b == null:
 			continue
-		var s := skills[i]
 		var owned := _state.unlocked_skills.has(s.id)
 		b.disabled = owned or not _state.can_unlock_skill(s.id)
-		b.text = "%s %s" % [s.display_name,
-			"✓" if owned else "(%d)" % s.cost]
+		b.text = "%s  %s" % [s.display_name,
+			"✓ 已解锁" if owned else "（%d 点）" % s.cost]
+
+
+## 技能路径的中文显示名（与 GDD §5.2 一致性：匠人 / 商人 / 自动化）。
+func _skill_path_name(p: StringName) -> String:
+	match p:
+		&"artisan": return "匠人"
+		&"merchant": return "商人"
+		&"automation": return "自动化"
+	return String(p)
 
 
 ## S3：点技能。成功就刷新 + 存盘（技能点与解锁状态都是局内事实）。
@@ -1507,6 +1584,42 @@ func _choose_skill(skill_id: StringName) -> void:
 	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 	_refresh_status()
 	_save_game()
+
+
+## S6：开/关商店浮窗（`B` 键）。非模态：不暂停时间、不锁主界面。
+func _toggle_shop_window() -> void:
+	if _shop_window == null:
+		return
+	_shop_window.visible = not _shop_window.visible
+	if _shop_window.visible:
+		_refresh_shop_window()
+
+
+## S6：开/关技能树浮窗（`K` 键）。非模态：不暂停时间、不锁主界面。
+func _toggle_skill_window() -> void:
+	if _skill_window == null:
+		return
+	_skill_window.visible = not _skill_window.visible
+	if _skill_window.visible:
+		_refresh_skill_window()
+
+
+## S6：任意浮窗是否打开（`Esc` 判定：有浮窗先关，无则退出）。
+func _any_window_open() -> bool:
+	return (_shop_window != null and _shop_window.visible) \
+		or (_skill_window != null and _skill_window.visible)
+
+
+## S6：关掉所有浮窗（返回是否有关掉一个）。
+func _close_windows() -> bool:
+	var closed := false
+	if _shop_window != null and _shop_window.visible:
+		_shop_window.visible = false
+		closed = true
+	if _skill_window != null and _skill_window.visible:
+		_skill_window.visible = false
+		closed = true
+	return closed
 
 
 func _show_actions() -> void:

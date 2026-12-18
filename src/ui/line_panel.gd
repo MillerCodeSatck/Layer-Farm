@@ -28,6 +28,9 @@ const NO_ORDER := "——"
 ## 列高。两行字（22px + 18px）加内边距，留出呼吸空间。
 ## 设计稿允许"增加该区域高度"，所以不吝啬：96 比贴边的 60 好读得多。
 const COLUMN_HEIGHT := 96
+## 选中列相对其余列**额外**的高度（96 × 8% ≈ 8px）。
+## 只给选中列加高 5%~10%：让"当前机型"一眼可辨，又不会把其余列挤到换行。
+const SELECTED_HEIGHT_BONUS := 8
 ## 列与列之间的间隔
 const COLUMN_GAP := 12
 ## 选中态左侧竖条宽
@@ -112,28 +115,39 @@ func refresh(snapshots: Array[Dictionary], selected: int = 0) -> void:
 
 	for i in slot_count:
 		var exists: bool = i < snapshots.size()
+		var is_selected: bool = exists and i == _selected
 		if exists:
 			var s: Dictionary = snapshots[i]
 			var idx: int = int(s.get("index", i + 1))
 			var state: String = s.get("state", "")
-			# S1：型号名 + 速度倍率。以前这里只有"打印机N 还剩 Xh"，
-			# 三台机在面板上长得一模一样，玩家看不出第二台快在哪。
 			var pname: String = String(s.get("printer_name", ""))
 			var pspeed: float = float(s.get("printer_speed", 1.0))
-			if pname.is_empty():
-				_headers[i].text = "打印机%d 还剩 %.1fh%s" % [
-					idx, float(s.get("model_left", 0.0)), _state_tag(state)]
+			if is_selected:
+				# 当前机型的完整信息：型号名 + 速度倍率 + 模型剩余 + 订单。
+				if pname.is_empty():
+					_headers[i].text = "打印机%d 还剩 %.1fh%s" % [
+						idx, float(s.get("model_left", 0.0)), _state_tag(state)]
+				else:
+					_headers[i].text = "打印机%d · %s ×%.2f  还剩 %.1fh%s" % [
+						idx, _short_printer(pname), pspeed,
+						float(s.get("model_left", 0.0)), _state_tag(state)]
+				_headers[i].add_theme_color_override("font_color", _state_color(state))
+				_orders[i].text = _order_text(s)
+				_headers[i].visible = true
+				_orders[i].visible = true
 			else:
-				_headers[i].text = "打印机%d · %s ×%.2f  还剩 %.1fh%s" % [
-					idx, _short_printer(pname), pspeed,
-					float(s.get("model_left", 0.0)), _state_tag(state)]
-			_headers[i].add_theme_color_override("font_color", _state_color(state))
-			_orders[i].text = _order_text(s)
+				# 其余打印机只显示「本单状态」：一行，不带订单名。
+				_headers[i].text = "打印机%d  %s" % [idx, _order_state_text(s)]
+				_headers[i].add_theme_color_override("font_color", _state_color(state))
+				_headers[i].visible = true
+				_orders[i].visible = false
 		else:
 			# 未购买：两行都写占位，列宽不变
 			_headers[i].text = EMPTY_SLOT % (i + 1)
 			_headers[i].add_theme_color_override("font_color", Color(0.45, 0.47, 0.50, 1.0))
+			_headers[i].visible = true
 			_orders[i].text = NO_ORDER
+			_orders[i].visible = not is_selected
 
 		# 未购买的列不可点：没有机器可展示，点它只会把渲染区清空。
 		# IGNORE 同时让光标不再是手型，玩家一眼知道这台还没买。
@@ -152,7 +166,7 @@ static func _short_printer(name: String) -> String:
 	return name.substr(0, i).strip_edges() if i > 0 else name
 
 
-## 选中态：淡底 + 左侧竖条。两处一起用，因为只靠底色在深色主题下几乎看不出来。
+## 选中态：淡底 + 左侧竖条 + 略微加高。两处一起用，因为只靠底色在深色主题下几乎看不出来。
 func _apply_selection_style() -> void:
 	for i in _columns.size():
 		var col := _columns[i]
@@ -169,6 +183,9 @@ func _apply_selection_style() -> void:
 			box.border_width_left = BAR_WIDTH
 			box.border_color = Color(0.36, 0.72, 0.98, 1.0)
 		col.add_theme_stylebox_override("panel", box)
+		# 选中列高 5%~10%，其余列保持基准高度
+		col.custom_minimum_size = Vector2(288,
+			COLUMN_HEIGHT + (SELECTED_HEIGHT_BONUS if i == _selected else 0))
 
 
 ## 当前选中列（供控制器读取，免得两边各存一份）
@@ -185,6 +202,21 @@ func _order_text(s: Dictionary) -> String:
 	if left > 0.0:
 		return "【%s】还需 %.1fh" % [name, left]
 	return "【%s】已超 %.1fh" % [name, -left]
+
+
+## 非选中列的一行状态摘要：**不带订单名**，只回答"这台机现在处于什么状态"。
+##   维修中/炒面/等料/空闲 → 状态词
+##   正常在打 → 还需 X.1h / 已超 X.1h
+## 选中列才显示完整订单名（见 `_order_text`）。
+func _order_state_text(s: Dictionary) -> String:
+	var state: String = s.get("state", "")
+	match state:
+		"维修中", "炒面", "等料", "空闲":
+			return state
+	var left := float(s.get("order_left", 0.0))
+	if left > 0.0:
+		return "还需 %.1fh" % left
+	return "已超 %.1fh" % -left
 
 
 ## 状态后缀。只有异常状态才追加，正常打印不啰嗦。

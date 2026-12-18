@@ -5,6 +5,39 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### UI 改版：产线面板突出当前机型 + 商店 / 技能树独立浮窗
+
+**改了什么**：主界面底部此前被 `TierBox` / `ModBox` / `SkillBox` / `ActionBox` +
+商店提示行挤满；产线面板 4 列长得一模一样，看不出"现在看的是哪台"。这一刀把
+商店与技能树搬进独立浮窗，并让产线面板只突出显示选中的那台。
+
+| 文件 | 改动 |
+|-|-|
+| `src/ui/line_panel.gd` | 选中列：完整两行（机型名+速度+剩余+订单）；其余列：一行「本单状态」（**不留订单名**，保留状态色）；选中列 `custom_minimum_size.y` +8px（96→104，+8.3%）；新增 `_order_state_text()` |
+| `scenes/prototype/p1_print_demo.tscn` | **删** `UI/Root/ModBox`、`UI/Root/SkillBox`；**新增** `UI/Root/ShopWindow`、`UI/Root/SkillWindow`（PanelContainer，默认 `visible = false`）；`Hint` 文案改为 `B 商店 · K 技能树` |
+| `src/ui/p1_demo.gd` | 删 `_build_mod_buttons`/`_refresh_mod_buttons`/`_choose_mod`/`_build_skill_buttons`/`_refresh_skill_buttons`；新增 `_build_shop_window` / `_refresh_shop_window` / `_build_skill_window` / `_refresh_skill_window` / `_toggle_shop_window` / `_toggle_skill_window` / `_any_window_open` / `_close_windows` / `_skill_path_name`；`_unhandled_input` 加 `p1_open_shop`(B) / `p1_open_skills`(K)；**Esc：有浮窗先关浮窗，无浮窗才存盘退出**；`_refresh_hint` 不再拼商店行 |
+| `project.godot` | 新增 `p1_open_shop`（B）、`p1_open_skills`（K）输入动作 |
+| `src/ui/p1_verify.gd` | 新增门禁 `--verify-ui-windows` |
+| `tools/run_gates.py` | 接入 `ui-windows`（28 → **29 项**） |
+
+**浮窗规则（用户确认的口径）**
+- 非模态：打开浮窗**不暂停时间**、不锁主界面
+- 独立：商店与技能树各自一个浮窗、各自一个键
+- 旧 `ModBox`/`SkillBox` 节点**彻底删除**（不是隐藏）
+- Esc：先关浮窗；没有浮窗才退出游戏
+
+**踩到的坑（已修）**
+- `_refresh_status()` 每帧调 `_refresh_shop_window()` / `_refresh_skill_window()`，
+  而它们会走 `ShopItem.catalog()` → `ModDef.all()` / `SkillDef.all()`（**每次读磁盘 JSON**）。
+  浮窗关闭时也刷 → `--verify-filament-e2e` 的 600 帧循环超时（34.9s）。
+  修复：浮窗不可见时直接 `return`。
+
+**验证**
+- 单元测试 **765/765**
+- `run_gates.py` **29/29 通过**（RC=0；`postproc-flow` 超时但结论行已出，走 `judge_timeout` 判定）
+
+---
+
 ### S3 · 技能树第二刀：技能接进玩法（技能点来源 + 结算乘效果 + 技能按钮）
 
 **改了什么**：上一刀只落了「数据 + 门禁」——技能点没人发、没有入口、效果不参与结算。
