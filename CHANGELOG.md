@@ -5,6 +5,31 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 修复：维修界面的四选一「按不动、没有按键说明」——改成真正的大按钮
+
+**症状**：炒面后弹出的「维修 / 换喷嘴 / 调参重打 / 弃单」只是四个 20px 高的小黑块，
+后果全挤在底部 Hint 的小字里；点击没反应（按钮被挤出屏幕右边缘），也没有按键说明。
+
+**根因**（两个叠在一起）
+1. 按钮文字太长（「调参重打」的后果约 30 字）**且不换行** → `Button` 的最小宽度按整行
+   文字算 → `ActionBox`（HBox）总宽 > 1280 → 把 `UI/Root` 顶出视口 →
+   左边被裁（`打印机1` 只剩 `机1`）、**最右的「[4] 弃单」被切掉半边 → 点不到**。
+2. 四选一**没有键盘通道**：1/2/3/4 是 Tier 切换 + 买第 4 项，按了会切档而不是选处置。
+
+**改动**
+
+| 文件 | 改动 |
+|-|-|
+| `src/ui/p1_demo.gd` | `_show_actions()`：按钮文字改为 `[N] 名字\n后果`（多行）；`custom_minimum_size.y = 64`、`size_flags_horizontal = EXPAND_FILL`、字号 18；`autowrap_mode = AUTOWRAP_WORD_SMART`（必须换行，否则又会被撑出视口）；`_hint` 改成**按键说明**「机器炒面了——按 1 / 2 / 3 / 4 或直接点下面的按钮选一项处置。」；新增 `const ACTION_HOTKEYS := [KEY_1..KEY_4]`；`_unhandled_input` 开头加**四选一键盘通道**（`_watching && _action_visible()` 时 1/2/3/4 走 `_choose_action`，并吃掉事件，不去切档/买东西）；新增 `_action_visible()` 区分「四选一」与「拆支撑」两种 `_watching` |
+| `src/ui/p1_verify.gd` | `--verify-ui-windows` 新增断言：Hint 里有按键说明、每个按钮以 `[1]`..`[4]` 开头、`_action_visible()` 为真 |
+
+**验证**（截图核对 `--capture-fail`）
+- `run_gates.py ui-windows hud select postproc-flow` → **4/4 通过**
+- 截图：四个按钮完整可见（不再被裁），显示 `[1] 维修 / [2] 换喷嘴 / [3] 调参重打 / [4] 弃单` + 各自后果，
+  Hint 行写着按键说明，`打印机1` 等左列文字恢复完整。
+
+---
+
 ### 修复：读档后「维修 / 换喷嘴 / 调参重打 / 弃单」四选一界面不见了
 
 **症状**：在四选一（炒面失败处置）界面关掉游戏再进来，机器仍是「待处置」状态

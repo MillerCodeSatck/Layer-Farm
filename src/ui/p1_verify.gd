@@ -2578,6 +2578,31 @@ func _verify_ui_windows() -> void:
 			print("[uiwin] ✗ 四选一没铺出来（visible=%s，按钮 %d/%d）"
 				% [action_box.visible, btn_count, PrintFailureAction.all_actions().size()])
 			ok = false
+		# S7：按钮必须自带键号 + 后果（"按不动也没有按键说明"那一句的回归）。
+		# 断两件事：① `_hint` 写着按键说明 ② 每个按钮的文字以 "[1]".."[4]" 开头。
+		var hint: Label = d.get_node_or_null("UI/Root/Hint")
+		if hint != null and hint.text.contains("按 1"):
+			print("[uiwin] ✓ 四选一按键说明在 Hint 里")
+		else:
+			print("[uiwin] ✗ 四选一没有按键说明（Hint=%s）" % (hint.text if hint != null else "null"))
+			ok = false
+		var keyed := true
+		var bi := 0
+		for c in action_box.get_children():
+			if c is Button:
+				bi += 1
+				if not (c as Button).text.begins_with("[%d]" % bi):
+					keyed = false
+					print("[uiwin] ✗ 第 %d 个按钮没带键号：%s" % [bi, (c as Button).text])
+		if keyed:
+			print("[uiwin] ✓ 四个按钮各自带键号 [1]..[4]")
+		else:
+			ok = false
+		if not d._action_visible():
+			print("[uiwin] ✗ _action_visible() 为 false —— 键盘通道（1/2/3/4）会收不到")
+			ok = false
+		else:
+			print("[uiwin] ✓ _action_visible() 为 true（1/2/3/4 可走四选一）")
 		# 复原：把面板收掉，不要留下 _watching 状态影响别的断言
 		d._hide_actions()
 		d._watching = false

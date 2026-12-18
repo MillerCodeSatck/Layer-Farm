@@ -1052,6 +1052,19 @@ func _filament_price() -> int:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	# S7：炒面待处置时，**1 / 2 / 3 / 4 优先走四选一**。
+	# 这几个键平时分别是切换档位（1/2/3）和买第 4 项（4）——
+	# 处置界面占了红线的模态位，那些操作此刻本就不该生效
+	# （机器坏了，调档/买东西都没意义；按 1 反而会把档切了、人还没修机器）。
+	if _watching and _action_visible() and event is InputEventKey \
+			and event.pressed and not event.echo:
+		var idx := ACTION_HOTKEYS.find((event as InputEventKey).physical_keycode)
+		if idx >= 0:
+			var acts: Array = PrintFailureAction.all_actions()
+			if idx < acts.size():
+				_choose_action(PrintFailureAction.action_name(acts[idx]))
+			get_viewport().set_input_as_handled()
+			return
 	# S6：浮窗开关。非模态，打开时不影响其他输入。
 	if event.is_action_pressed(&"p1_open_shop"):
 		_toggle_shop_window()
@@ -1652,6 +1665,11 @@ func _close_windows() -> bool:
 	return closed
 
 
+## 四选一按钮上的键号（1 起）。`_unhandled_input` 与按钮文字共用这一份，
+## 免得"按钮写着 [2]、按 2 却没反应"这种事再发生。
+const ACTION_HOTKEYS := [KEY_1, KEY_2, KEY_3, KEY_4]
+
+
 func _show_actions() -> void:
 	if _action_box == null:
 		return
@@ -1659,11 +1677,25 @@ func _show_actions() -> void:
 		c.queue_free()
 	# 四选一：对应 GDD §4.1 的失败处置。
 	# 按钮上直接写出"这次会付出什么"，否则玩家无从比较（P4b 的核心）。
-	for act in PrintFailureAction.all_actions():
+	#
+	# S7：「按不动、也没有按键说明」——原来的按钮只是一个 20px 高的小黑块，
+	# 后果全挤在底部 Hint 的小字里（还被其它提示挤掉过）。现在把
+	# **键号 + 名字 + 后果** 全部写进按钮本身，并把按钮做高做大。
+	var acts: Array = PrintFailureAction.all_actions()
+	for i in acts.size():
+		var act: PrintFailureAction.Action = acts[i]
 		var o := PrintFailureAction.describe(act)
 		var b := Button.new()
-		b.text = PrintFailureAction.action_name(act)
+		b.text = "[%d] %s\n%s" % [i + 1, PrintFailureAction.action_name(act), o.summary]
 		b.tooltip_text = o.summary
+		b.custom_minimum_size = Vector2(0, 64)
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.add_theme_font_size_override("font_size", 18)
+		# 文字必须**换行**：四个按钮各自的后果有 20—30 字，不换行时 Button 的
+		# 最小宽度按整行长字算（最长的「调参重打」约 420px）→ HBox 总宽 > 1280
+		# → 把 Root 顶出视口 → 左边被裁（实测「打印机1」只剩「机1」）、
+		# 最后一个按钮「[4] 弃单」被切掉一半（玩家点不到 = 「按不动」）。
+		b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		# 钱不够时禁用，让"余额"成为真实约束
 		if o.money_delta < 0 and _state.money + o.money_delta < 0:
 			b.disabled = true
@@ -1678,18 +1710,24 @@ func _show_actions() -> void:
 		b.pressed.connect(_choose_action.bind(PrintFailureAction.action_name(act)))
 		_action_box.add_child(b)
 	_action_box.visible = true
-	# 把后果写在状态栏下方，逐条列出
-	var detail: Array[String] = []
-	for act in PrintFailureAction.all_actions():
-		detail.append("  %s：%s" % [
-			PrintFailureAction.action_name(act),
-			PrintFailureAction.describe(act).summary])
-	_hint.text = "\n".join(detail)
+	# 提示行：**按键说明**（后果已经写在按钮上了，不再重复挤在这里）。
+	_hint.text = "机器炒面了——按 1 / 2 / 3 / 4 或直接点下面的按钮选一项处置。"
 
 
 func _hide_actions() -> void:
 	if _action_box != null:
 		_action_box.visible = false
+
+
+## 四选一的按钮此刻是否真的在屏幕上。
+##
+## == 为什么不直接用 `_watching` ==
+## `_watching` 有两个来源：① 炒面待处置（四选一）② 待后处理（拆支撑面板）。
+## 后者的 `_watching = true` 也成立，但那时按 1/2/3/4 应该是拆支撑的点击，
+## 而不是偷偷帮玩家选了「维修」。所以键盘通道只看「按钮真的摆出来了没有」。
+func _action_visible() -> bool:
+	return _action_box != null and _action_box.visible \
+		and not _action_box.get_children().is_empty()
 
 
 ## 四选一的真正后果。P4b 的核心改动。
