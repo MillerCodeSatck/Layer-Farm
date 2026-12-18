@@ -2536,6 +2536,26 @@ func _verify_ui_windows() -> void:
 					% [ratio * 100.0, sel_h, other_h])
 				ok = false
 
+			# 布局不溢出（S7 修「左侧被裁」的回归）：
+			# 内容的最小宽度必须装得进设计画布 1280。超过就会被容器推出左边界——
+			# 玩家看到的是「打印机1」变成「机1」、「还剩耗材」变成「剩耗材」。
+			var min_w := 0.0
+			for c in cols:
+				min_w += (c as Control).custom_minimum_size.x
+			min_w += float(cols.size() - 1) * 12.0   # COLUMN_GAP
+			min_w += 64.0                            # Root 两侧 offset 各 32
+			# RenderSlot 也在同一行抢空间（Body 是 HBox，两边的 min 会相加）
+			var slot: Control = d.get_node_or_null("UI/Root/Body/RenderSlot")
+			var slot_min := (slot.custom_minimum_size.x if slot != null else 0.0)
+			var need := maxf(min_w, slot_min + 64.0)
+			if need <= 1280.0:
+				print("[uiwin] ✓ 内容最小宽 %.0f ≤ 1280（列最小宽 %.0f × %d + 间距）"
+					% [need, cols[0].custom_minimum_size.x, cols.size()])
+			else:
+				print("[uiwin] ✗ 内容最小宽 %.0f > 1280 —— 窄窗口下会把内容挤出左边界（被裁）"
+					% need)
+				ok = false
+
 	print("[uiwin] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
 

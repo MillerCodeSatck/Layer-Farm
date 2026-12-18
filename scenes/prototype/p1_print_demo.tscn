@@ -51,7 +51,7 @@ layout_mode = 2
 size_flags_horizontal = 3
 
 [node name="RenderSlot" type="Control" parent="UI/Root/Body"]
-custom_minimum_size = Vector2(560, 240)
+custom_minimum_size = Vector2(400, 240)
 layout_mode = 2
 size_flags_horizontal = 3
 size_flags_vertical = 3

@@ -36,6 +36,15 @@ const COLUMN_GAP := 12
 ## 选中态左侧竖条宽
 const BAR_WIDTH := 4
 
+## 每一列的**最小**宽度（= 基线宽）。288 是旧值：4×288 + 3×12 间距 + Root 两侧各 32
+## = 1252 px，硬卡住了 1280 的设计宽——`stretch/aspect` 不是 16:9 时（比如 16:10 窗口
+## 缩放后画布只有 1152 宽）内容塞不下，**左边缘被裁掉**（实测："打印机1" 显示成"机1"）。
+## 现在降到 220：4×220 + 36 = 916，留出余量给缩放后的窄画布。
+##
+## 注意：`size_flags_horizontal = EXPAND_FILL` 仍会让列在空间够时**自动撑宽**回 288+
+## —— 220 只是"压不动的地板"，不是"固定宽"。所以正常 1280 下观感不变。
+const COLUMN_MIN_WIDTH := 220
+
 @export var slot_count: int = 4
 
 var _columns: Array[PanelContainer] = []
@@ -64,7 +73,7 @@ func _build() -> void:
 
 	for i in slot_count:
 		var col := PanelContainer.new()
-		col.custom_minimum_size = Vector2(288, COLUMN_HEIGHT)
+		col.custom_minimum_size = Vector2(COLUMN_MIN_WIDTH, COLUMN_HEIGHT)
 		col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		col.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 		col.gui_input.connect(_on_column_input.bind(i))
@@ -184,7 +193,7 @@ func _apply_selection_style() -> void:
 			box.border_color = Color(0.36, 0.72, 0.98, 1.0)
 		col.add_theme_stylebox_override("panel", box)
 		# 选中列高 5%~10%，其余列保持基准高度
-		col.custom_minimum_size = Vector2(288,
+		col.custom_minimum_size = Vector2(COLUMN_MIN_WIDTH,
 			COLUMN_HEIGHT + (SELECTED_HEIGHT_BONUS if i == _selected else 0))
 
 

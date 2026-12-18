@@ -210,9 +210,31 @@ var _selected_line: int = 0
 @onready var _verify: Node = $Verify
 
 
+## 窗口最小尺寸。设计分辨率是 1280×720，LinePanel 四列各有 288px 硬最小宽
+## （4×288 + 3×12 间距 + Root 两侧各 32 = 1252px）。窗口一旦被拉得比这更窄或更矮，
+## 内容最小宽度就把容器撑出画布，**左侧被裁掉**（实测：打印机1 显示成「机1」）。
+##
+## `stretch/aspect="keep"` 保证画面比例不变，但窗口本身仍可以被拉成很小的尺寸 ——
+## 那时候内容缩到看不清楚。所以再加一道最小窗口尺寸。
+##
+## 1024×576 = 16:9。为什么不是更小的 960×540：content 最小宽现在是 980
+## （4 列 × 220 + 3×12 间距 + Root 两侧各 32），窗口再小就装不下。
+const MIN_WINDOW_SIZE := Vector2i(1024, 576)
+
+
 func _ready() -> void:
 	_rng = RandomNumberGenerator.new()
 	_rng.randomize()
+
+	# B：锁窗口最小尺寸（headless 下没有窗口，跳过；验收模式也不改窗口）
+	if DisplayServer.get_name() != "headless":
+		DisplayServer.window_set_min_size(MIN_WINDOW_SIZE)
+		# 万一启动时窗口比最小尺寸还小（比如上次被拉扁了），当场纠正回来。
+		var win := get_window()
+		if win != null:
+			var cur := win.size
+			if cur.x < MIN_WINDOW_SIZE.x or cur.y < MIN_WINDOW_SIZE.y:
+				win.size = Vector2i(maxi(cur.x, MIN_WINDOW_SIZE.x), maxi(cur.y, MIN_WINDOW_SIZE.y))
 
 	# S4：验收模式关掉后处理门槛 —— 23 条现有门禁都假设「打完即结算」。
 	# 判据与 `_is_clean_start()` 同一口径（带任何 `--` 参数）。

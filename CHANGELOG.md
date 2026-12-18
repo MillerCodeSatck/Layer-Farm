@@ -5,6 +5,33 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 修复：窄窗口下 UI 左侧被裁（产线面板最小宽溢出）
+
+**症状**：窗口被拉成非 16:9（例如 16:10 或竖长）后，主界面的**左边缘**被切掉——
+`打印机1` 只剩「机1」、`还剩耗材` 只剩「剩耗材」、`标准` 只剩「准」。
+
+**根因**：`LinePanel` 四列各有 `custom_minimum_size.x = 288`，
+4×288 + 3×12 间距 + `Root` 两侧各 32 = **1252 px**，而设计画布只有 1280 宽。
+当窗口/画布不是 16:9 时（如 16:10 缩放后画布仅 1152），内容最小宽塞不下 →
+被容器推出左边界。
+
+**改动**
+
+| 文件 | 改动 |
+|-|-|
+| `src/ui/line_panel.gd` | 新增 `const COLUMN_MIN_WIDTH := 220`（原 288 硬编码）；两处 `custom_minimum_size` 改用它。`size_flags_horizontal = EXPAND_FILL` 不变，所以 1280 下观感不变（仍会自动撑宽）；220 只是"压不动的地板" |
+| `scenes/prototype/p1_print_demo.tscn` | `RenderSlot.custom_minimum_size` `560×240` → **`400×240`**（同一行该槽位也在抢水平空间） |
+| `src/ui/p1_demo.gd` | 新增 `const MIN_WINDOW_SIZE := Vector2i(1024, 576)`；`_ready()` 里（非 headless）`DisplayServer.window_set_min_size(...)`，并在启动时把已小于该尺寸的窗口当场抬回下限 |
+| `src/ui/p1_verify.gd` | `--verify-ui-windows` 新增断言：**内容最小宽必须 ≤ 1280**（把这次回归钉住） |
+
+**结果**：内容最小宽 4×220 + 36 + 64 = **980 ≤ 1280**；16:10 窗口下 1152 也够用。
+
+**验证**
+- `run_gates.py ui-windows hud select` → **3/3 通过**
+- `[uiwin] ✓ 内容最小宽 980 ≤ 1280（列最小宽 220 × 4 + 间距）`
+
+---
+
 ### UI 改版：产线面板突出当前机型 + 商店 / 技能树独立浮窗
 
 **改了什么**：主界面底部此前被 `TierBox` / `ModBox` / `SkillBox` / `ActionBox` +
