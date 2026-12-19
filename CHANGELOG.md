@@ -5,6 +5,38 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 修复：拆支撑拆不动（方块点上去没反应 —— 被 UI 控件的点击吃掉了）
+
+**症状**：玩家报「拆支撑拆不动」。打完一单弹出拆支撑面板，彩色方块画出来了，
+但**点上去一点反应都没有**（截图：色块上还压着「打印机卡片 / 还剩耗材 / 底部状态」）。
+
+**根因（`p1_demo.gd::_open_postproc_panel`）**
+
+- 面板挂在 `self`（**Node2D**，属于 CanvasLayer 0）；
+- 场景里的 `UI` 是 **CanvasLayer `layer=1`**，画在面板**之上**；
+- `UI/Root` 下的 `Body/LeftColumn`、`Body/RenderSlot`（两个 `Control`，
+  默认 `mouse_filter=STOP`，各 608×940）正好铺在方块板上 →
+  **鼠标点方块先被它们吃掉，`PostProcSpike._gui_input` 收不到**。
+- 用几何命中规则实测（不用 headless 的 `push_input`，它不可靠）：
+  **修复前 18/18 个方块中心点击全被别的控件吃掉，命中 panel 0/18**；
+  截图里的色块也确实被顶部 UI 文字盖住。
+
+**改动**
+
+| 文件 | 改动 |
+|-|-|
+| `src/ui/p1_demo.gd` | 新增 `_postproc_layer` 字段；`_open_postproc_panel()` 改为把 `PostProcSpike` 挂到**独立 CanvasLayer（layer=100，同 `--postproc-spike` 可玩入口的做法）**下并 `fit_to_viewport()`；`_close_postproc_panel()` 连带销毁该层；注释写明「layer ≤ UI 的 1 → 点击会被 UI 吃掉」 |
+| `src/ui/p1_verify.gd` | `--verify-postproc-flow` 新增 ②b 回归钉：断言面板的 CanvasLayer.layer **高于** `UI` 的 layer（否则红）、`mouse_filter == STOP`、`size` 非 0 |
+
+**验证**
+
+- 几何命中（修复后）：**18/18 方块中心都命中 `PostProcSpike`**（修复前 0/18）。
+- **变异验证**：把 `layer.layer = 100` 改回 `0` → `--verify-postproc-flow` 报
+  `失败：拆支撑面板的 CanvasLayer.layer=0 不高于 UI 的 1 → 点击会被 UI 吃掉`，
+  `结论=FAIL`；改回 100 → `结论=OK`。
+
+---
+
 ### 修复：打印时开始卡的（1226 层模型 1 帧 `_draw_solid` 要 1.2M 次 `model_data.get()`）
 
 **症状**：玩家报「现在开始卡了」。打印长单（「云海青娥手办」1226 层）时画面卡成幻灯片。

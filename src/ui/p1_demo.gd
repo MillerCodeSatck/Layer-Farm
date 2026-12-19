@@ -69,6 +69,9 @@ var _fail_layer: int = -1
 var _postproc_enabled: bool = true
 ## S4：后处理面板（拆支撑小游戏）。只在有待处理件时存在，做完即销毁。
 var _postproc_panel: PostProcSpike = null
+## S4：后处理面板的置顶 canvas 层（见 `_open_postproc_panel` 的说明）。
+## 只在面板存在期间存在；`_close_postproc_panel()` 一起销毁。
+var _postproc_layer: CanvasLayer = null
 ## S4：这次后处理的是哪件活（`supports_removal` = 拆支撑难度 1—5）。
 var _postproc_difficulty: int = 1
 ## S4：读档恢复出的「待后处理」标记（`_load_or_new_game` 设，`_ready` 用它开面板）。
@@ -518,23 +521,36 @@ func _begin_postproc() -> void:
 	_open_postproc_panel(_postproc_difficulty)
 
 
-## S4：开拆支撑面板（灰盒）。挂到 UI 上、玩家点完发 `item_finished`。
+## S4：开拆支撑面板（灰盒）。挂到**置顶 canvas 层**、玩家点完发 `item_finished`。
 ##
-## ⚠ 面板是挂在 `self`（**Node2D**）下的，Control 的 anchors 对 Node2D 父节点
-## 不生效 —— `set_anchors_and_offsets_preset(PRESET_FULL_RECT)` 得到的 size 是
-## **(0,0)**（实测）。后果：
-##   · `_draw()` 的底色 `draw_rect(0,0,size)` 是 0 面积 → 没有背景板；
-##   · 彩色方块按 `_origin=(20,60)` 悬在左上，盖住顶部面板文字；
-##   · 2.5D 模型没被盖住，和方块混在一起。
-## 现在由 `PostProcSpike.fit_to_viewport()`（`_ready` 里自动调）显式取视口尺寸，
-## 底色铺满全屏 → 正好把 2.5D 模型盖住（CanvasLayer 的 UI 仍在它之上）。
-## 第 1 轮的坑（`set_anchors_preset` 只改 anchors、不改 offsets → 点方块没反应）
-## 也一并被这一改法覆盖，不要改回 anchors。
+## ⚠ **为什么面板必须挂在独立 CanvasLayer（layer=100）下**（2026-12 修「拆支撑拆不动」）：
+## 玩家报「拆支撑拆不动」——方块画出来了、但**点上去没反应**。实测复现：
+##   · 面板挂在 `self`（Node2D → CanvasLayer 0）；
+##   · 场景里的 `UI` 是 **CanvasLayer `layer=1`**，画在面板**之上**；
+##   · `UI/Root` 的 `Body/LeftColumn` / `Body/RenderSlot`（两个 `Control`，
+##     默认 `mouse_filter=STOP`，各占 608×940）正好铺在方块板上；
+##   · 鼠标点方块 → 先被这两个 Control 吃掉 → `PostProcSpike._gui_input` 收不到
+##     （实测：走 viewport 的点击 `clicks=0`，直接调 `_gui_input` 则 `clicks=1`）。
+##   · 视觉上也是同一件事：截图里色块被「打印机卡片 / 还剩耗材 / 底部状态」盖住。
+## 之前的「`fit_to_viewport()` 让底色铺满」只解决了**画**（盖住 2.5D 模型），
+## 没解决 **UI 在它上面** 这一层；现在 put 到 layer=100，画和鼠标都在 UI 之上。
+## （同 `--postproc-spike` 可玩入口的做法，见 `p1_verify._run_postproc_spike()`。）
+##
+## 另外，面板仍用 `fit_to_viewport()` 显式设 size（不靠 anchors）：挂在 CanvasLayer
+## 下虽然可以 `set_anchors_and_offsets_preset(PRESET_FULL_RECT)`，但保持
+## `PostProcSpike` 自己的尺寸策略更稳（`_ready` 会调 `fit_to_viewport()`）。
 func _open_postproc_panel(difficulty: int) -> void:
 	_close_postproc_panel()
+	# 置顶 canvas 层：layer 100 >> UI 的 layer 1（越大的层越靠上、越先收鼠标）。
+	var layer := CanvasLayer.new()
+	layer.name = "PostProcLayer"
+	layer.layer = 100
+	add_child(layer)
+	_postproc_layer = layer
 	var panel := PostProcSpike.new()
 	panel.one_shot = true
-	add_child(panel)
+	layer.add_child(panel)
+	panel.fit_to_viewport()
 	panel.begin_one_shot(difficulty)
 	panel.item_finished.connect(_on_postproc_item_finished)
 	_postproc_panel = panel
@@ -577,6 +593,10 @@ func _close_postproc_panel() -> void:
 	if _postproc_panel != null and is_instance_valid(_postproc_panel):
 		_postproc_panel.queue_free()
 	_postproc_panel = null
+	# 置顶 canvas 层一起销毁（面板没了还留着空层没意义，而且下次 `_open` 会重建）。
+	if _postproc_layer != null and is_instance_valid(_postproc_layer):
+		_postproc_layer.queue_free()
+	_postproc_layer = null
 
 
 ## 本单打完，结算。

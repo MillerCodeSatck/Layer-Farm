@@ -2256,6 +2256,34 @@ func _verify_postproc_flow() -> void:
 		print("[postproc-flow] 失败：待后处理但没有弹出拆支撑面板")
 		ok = false
 	else:
+		# ---- ②b 「拆支撑拆不动」回归钉（2026-12）----
+		# 面板曾在 `self`（Node2D → CanvasLayer 0）下：场景里 `UI` 是 CanvasLayer 1，
+		# 它的 `Body/LeftColumn`/`RenderSlot`（mouse_filter=STOP）铺在方块板上 →
+		# **18/18 方块点击全被吃掉**（玩家：「拆支撑拆不动」）。
+		# 现在面板挂在独立 CanvasLayer（layer=100）下，必须**高于 UI 的 layer**。
+		# 只断言「在 CanvasLayer 下」不够 —— 得保证它真的在 UI 之上（画 + 鼠标都要）。
+		var ui_layer_node := d.get_node_or_null("UI")
+		var ui_layer: int = (ui_layer_node as CanvasLayer).layer if ui_layer_node is CanvasLayer else 0
+		var panel_layer_node: Node = d._postproc_panel.get_parent()
+		var panel_layer_node2: Node = panel_layer_node.get_parent() if panel_layer_node != null else null
+		var panel_layer: int = -1
+		var layer_owner: Node = panel_layer_node
+		if layer_owner is CanvasLayer:
+			panel_layer = (layer_owner as CanvasLayer).layer
+		elif panel_layer_node2 is CanvasLayer:
+			panel_layer = (panel_layer_node2 as CanvasLayer).layer
+		if panel_layer <= ui_layer:
+			print("[postproc-flow] 失败：拆支撑面板的 CanvasLayer.layer=%d 不高于 UI 的 %d → 点击会被 UI 吃掉（拆支撑拆不动）"
+				% [panel_layer, ui_layer])
+			ok = false
+		if d._postproc_panel.mouse_filter != Control.MOUSE_FILTER_STOP:
+			print("[postproc-flow] 失败：拆支撑面板 mouse_filter=%d 不是 STOP → 收不到点击"
+				% d._postproc_panel.mouse_filter)
+			ok = false
+		if d._postproc_panel.size.x < 1.0 or d._postproc_panel.size.y < 1.0:
+			print("[postproc-flow] 失败：拆支撑面板 size=%s 是 0 → _gui_input 命中测试为空"
+				% str(d._postproc_panel.size))
+			ok = false
 		# ---- ③ 面板难度 == 模型表的 supports_removal ----
 		var want := Balance.model_supports_removal(line.model_id)
 		if d._postproc_difficulty != want:
