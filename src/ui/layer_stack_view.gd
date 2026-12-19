@@ -113,10 +113,22 @@ func _model_height_px() -> float:
 	return LAYER_HEIGHT_PX * float(_total_layers())
 
 
-## 栏位能容纳模型时放大填满，最小不低于 1.0（不缩小，缩小会让细节糊掉）。
+## 栏位能容纳模型时放大填满；**装不下时必须缩小**（S7 修）。
+##
+## == 为什么下限从 1.0 改成 0.2 ==
+## 旧下限写死 1.0 的前提是「模型最多 180 层 → 279px 高」。S1 加入了 915 层的
+## 长单（滑动变祖器等），总高 = 1.55 × 915 = 1418px，但 RenderSlot 只有
+## ~300px 高——`room / need ≈ 0.25` 被 clampf 的 1.0 下限截回去，模型就
+## 以 1418px 硬塞进 300px 栏位：**顶穿上沿、穿到顶部面板后面、还被视口裁掉**
+## （玩家看到的"打印出来一个大柱子"）。
+## 缩小是把整个 Node2D 用 scale 等比缩（填充/层纹/走线一起缩），细节不丢。
 ##
 ## 留白必须按缩放后的实际高度算："模型总高 × scale + 上下边距 <= 栏位高"。
 ## 只减一个固定 padding 的话，90% 进度时模型顶端会顶穿栏位上沿、压到面板文字上。
+##
+## 宽度也要限：模型的底宽 = curve[0] × BED_SIZE（缩放前 0.6 × 260 = 156px），
+## 已经比"宽度够"的栏位小得多，所以通常不会触发；但栏位极窄（比如 400px 的
+## RenderSlot 被其他列压到 150px）时它会成为主导约束，缺这一项会左右溢出。
 func _region_scale() -> float:
 	if region.size.y <= 1.0:
 		return 1.0
@@ -125,7 +137,20 @@ func _region_scale() -> float:
 		return 1.0
 	# 上下各留 40px：顶部给自己留"还没打满"的余量，底部给底板留位置
 	var room := region.size.y - 80.0
-	return clampf(room / need, 1.0, 1.6)
+	var s_h := room / need
+	# 宽度约束：底宽（未缩放）+ 左右各 20px 边距要能放进栏位
+	var widest_r := 0.0
+	var k := 0
+	while k < maxi(1, _total_layers()):
+		widest_r = maxf(widest_r, _radius_at(float(k) / float(maxi(1, _total_layers()))))
+		k += 3
+	var w_need := widest_r * 2.0
+	var s_w := (region.size.x - 40.0) / maxf(1.0, w_need) if w_need > 1.0 else 1.6
+	# 下限 0.05：先给足空间——真正的约束是 s_h/s_w 自己（room/need），
+	# 只有当栏位几乎被压没时才会落到下限，此时 0.05 也能保证 1418px 的
+	# 长单还有 71px 高、不至于整块消失。
+	# 上限 1.6：小模型（279px）再放大就不像"在打印机里"了。
+	return clampf(minf(s_h, s_w), 0.05, 1.6)
 
 
 func _on_viewport_resized() -> void:
