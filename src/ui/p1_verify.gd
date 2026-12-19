@@ -1131,6 +1131,7 @@ func _verify_save_roundtrip() -> void:
 
 	ok = _verify_save_bad_files(ok, data)
 	ok = _verify_save_live(ok)
+	ok = _verify_view_model_after_load(ok)
 
 	# ---------- 收尾：恢复玩家原档 ----------
 	SaveGame.clear()
@@ -1254,6 +1255,42 @@ func _verify_save_live(ok: bool) -> bool:
 			int(saved.get("filament_rolls", -1)))
 	ok = _save_cmp(ok, "档案 line 数与内存一致", demo._state.lines.size(),
 			(saved.get("lines", []) as Array).size())
+	return ok
+
+
+## 读档后 2.5D 视图得认得出「我在画哪个模型」（S7 回归）。
+##
+## == 抓到的是什么 ==
+## `_view.model_data` 以前**只在 `_start_job()` 里设一次**。而读档走的是
+## `_load_or_new_game()` → `if not loaded: _start_job()`，整段跳过 →
+## 读档后 `model_data == null`：
+##   · `LayerStackView._radius_at()` 拿不到 area_curve → 回退到兜底**锥形**
+##     （玩家截图里显示成一根锥子，而不是他领的那件模型）；
+##   · `_total_layers()` 回退到 180 → `_region_scale()` 按 180 层算 →
+##     915 层的单被放大顶穿屏幕。
+## 现在 `_push_view_state()` 每帧走 `_sync_view_model()` 跟着选中的产线同步。
+##
+## 这条断言不依赖"真的读过档"：把 `model_data` 与缓存清空（模拟读档后那一瞬），
+## 调一次 `_push_view_state()`，它必须自己把模型找回来。
+func _verify_view_model_after_load(ok: bool) -> bool:
+	var demo: Node2D = _demo
+	if demo._view == null:
+		print("[save] 跳过：没有 2.5D 视图")
+		return ok
+	var line: ProductionLine = demo._state.lines[0]
+	demo._view.model_data = null
+	demo._view_model_id = &""
+	demo._push_view_state()
+	if demo._view.model_data == null:
+		print("[save] 失败：读档后 _view.model_data 还是 null（模型会退化成兜底锥形）")
+		return false
+	var got_layers := int(demo._view._total_layers())
+	var want_layers := int(Balance.model_layers(line.model_id))
+	if got_layers != want_layers:
+		print("[save] 失败：读档后视图按 %d 层缩放，实际 %d 层（模型会顶穿屏幕）"
+			% [got_layers, want_layers])
+		return false
+	print("[save] ✓ 读档后视图模型与选中产线一致（%s，%d 层）" % [line.model_id, got_layers])
 	return ok
 
 

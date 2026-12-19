@@ -85,11 +85,33 @@ signal item_finished(clicks: int, misclicks: int, elapsed_ms: float)
 func _ready() -> void:
 	# ⚠ 不要在这里用 `set_anchors_preset(PRESET_FULL_RECT)`：它只改 anchors、
 	# 不改 offsets → size 仍是 0 → 鼠标命中测试全落空（点方块没反应）。
-	# 尺寸由挂载方（p1_verify._run_postproc_spike）用
-	# `set_anchors_and_offsets_preset` 设。这里只设 mouse_filter。
+	# 尺寸由挂载方用 `fit_to_viewport()` 显式设（见下）。
 	mouse_filter = Control.MOUSE_FILTER_STOP
+	# 父节点不是 Control 时（主流程挂在 Node2D 下）anchors 不生效、
+	# `set_anchors_and_offsets_preset(PRESET_FULL_RECT)` 得到的 size 是 (0,0)：
+	#   · `_draw()` 第一行 `draw_rect(Rect2(0,0,size), COLOR_BG)` 画了个 0 面积
+	#     → **玩家看不到面板底色**，彩色方块悬在左上、直接压在顶部面板文字上；
+	#   · 方块本身按 `_origin=(20,60)` 画，位置与 UI 重叠。
+	# 所以这里主动对齐视口（并跟随窗口 resize），不再依赖父节点类型。
+	fit_to_viewport()
+	var vp := get_viewport()
+	if vp != null and not vp.size_changed.is_connected(fit_to_viewport):
+		vp.size_changed.connect(fit_to_viewport)
 	if not _bench_mode:
 		_start_item()
+
+
+## 把面板铺满视口：`position=(0,0)` + `size=视口尺寸`。
+##
+## 为什么不用 anchors：主流程把面板挂在 P1PrintDemo（**Node2D**）下，
+## Control 的 anchors 是相对父 **Control** 算的 —— 父不是 Control 时
+## `PRESET_FULL_RECT` 给出 size=(0,0)（实测）。挂在 Control 下才得到 (1280,720)。
+func fit_to_viewport() -> void:
+	position = Vector2.ZERO
+	var vp := get_viewport()
+	if vp != null:
+		size = vp.get_visible_rect().size
+	queue_redraw()
 
 
 ## S4 主流程接入：按**指定难度**开始这一件（不随机）。

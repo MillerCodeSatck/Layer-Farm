@@ -5,6 +5,34 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 修复：打完进入拆支撑后，画面变成「方块 + 锥形 + 红团」大杂烩
+
+**症状**（截图：打完一单、拆支撑面板开着时）
+- 模型顶部冒出一坨**红色炒面**（明明没炒面）；
+- 左边一堆**彩色方块**散在左上，**没有背景板**，压在顶部面板文字上；
+- 模型变成**兜底锥形**且尺寸按 180 层算（不是这件模型该有的样子）。
+
+**根因（4 个 bug 叠在一起）**
+
+| # | 问题 | 位置 |
+|-|-|-|
+| A | **读档后 `_view.model_data == null`** → `_radius_at()` 拿不到 area_curve 退回**兜底锥形**；`_total_layers()` 退回 180 → `_region_scale()` 按 180 层算 → 长单被放大顶穿屏幕 | `_view.model_data` 只在 `_start_job()` 设一次，而**读档不走 `_start_job()`**（`if not loaded:` 整段跳过） |
+| B | 拆支撑面板的**底色画不出来**（`size=(0,0)`）→ 无背景板、方块悬在左上、和 2.5D 模型叠在一起 | `PostProcSpike` 挂在 **Node2D** 下，Control 的 anchors 只在父是 Control 时有效 → `PRESET_FULL_RECT` 给出 `(0,0)`（实测） |
+| C | 2.5D 模型**没被盖住** | 同 B：面板底色铺满屏才盖得住（CanvasLayer 的 UI 仍在它之上） |
+| D | 模型顶上**冒炒面红团** | `_push_view_state()`：`if line == lines[0] and _watching: failed = true` —— `_watching` 在**拆支撑**时也是 true（`_begin_postproc` 置真） |
+
+**改动**
+
+| 文件 | 改动 |
+|-|-|
+| `src/ui/p1_demo.gd` | 新增 `_sync_view_model(line)`：`_push_view_state()` 每帧按**选中产线**的 `model_id` 同步 `_view.model_data`（带 `_view_model_id` 缓存，避免每帧 `load()`）；`_start_job()` 也改走它；`_push_view_state()` 的 `failed` 判定加 `and _action_visible()`（只有真在等四选一时才画炒面，拆支撑不算）；`_open_postproc_panel` 去掉 `set_anchors_and_offsets_preset` 并注释原因 |
+| `src/ui/post_proc_spike.gd` | 新增 `fit_to_viewport()`：`position=(0,0)` + `size=视口尺寸`，`_ready` 里调用并连 `size_changed` —— 不再依赖父节点类型（Node2D 父节点下 anchors 给 (0,0)） |
+| `src/ui/p1_verify.gd` | `--verify-save-roundtrip` 新增 `_verify_view_model_after_load`：清空 `model_data` + 缓存后调 `_push_view_state()`，断言 `model_data != null` 且 `_total_layers()` == 该模型实际层数 |
+
+**验证**：`run_gates.py unit save-roundtrip tier select hud postproc-state postproc-flow ui-windows` → **8/8 通过**（`postproc-flow` 4.6s）
+
+---
+
 ### 修复：长单模型（915 层）打印成一根顶穿屏幕的「大柱子」
 
 **症状**：打印「滑动变祖器」这类长单时，2.5D 预览区里的模型巨大——顶部冲出屏幕、

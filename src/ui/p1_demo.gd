@@ -400,17 +400,16 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 		_refresh_status()
 		return
 
-	# S0：模型也改成从表造。层数/每层秒数的真源在 data/models.json，
-	# .tres 只提供 area_curve 等演出字段；两边都由 `ModelDef.from_table` 合并。
-	var model := ModelDef.from_table(_state.lines[0].model_id)
 	# 复工（keep_ratio > 0）不需要新料，见上面的门禁说明。
 	# 调参重打是 keep_ratio == 0，但它也是"接着打同一单"，所以看 new_order 判断。
 	_start_job_on(_state.lines[0], keep_ratio, not new_order)
 	# 主产线的任务要接失败信号（后台产线靠轮询状态，见 _advance_extra_lines）
 	if _job != null and not _job.failed_at_layer.is_connected(_on_failed):
 		_job.failed_at_layer.connect(_on_failed)
-	if _view != null:
-		_view.model_data = model
+	# S0：模型也从表造（层数/每层秒数真源在 data/models.json，.tres 只给 area_curve）。
+	# 统一走 `_sync_view_model` —— 以前这里自己设 `_view.model_data`，而**读档**
+	# 不走 `_start_job`（见 `_sync_view_model` 注释），读档后就丢了。
+	_sync_view_model(_state.lines[0])
 	_watching = false
 	_fail_layer = -1
 	_hide_actions()
@@ -520,16 +519,22 @@ func _begin_postproc() -> void:
 
 
 ## S4：开拆支撑面板（灰盒）。挂到 UI 上、玩家点完发 `item_finished`。
+##
+## ⚠ 面板是挂在 `self`（**Node2D**）下的，Control 的 anchors 对 Node2D 父节点
+## 不生效 —— `set_anchors_and_offsets_preset(PRESET_FULL_RECT)` 得到的 size 是
+## **(0,0)**（实测）。后果：
+##   · `_draw()` 的底色 `draw_rect(0,0,size)` 是 0 面积 → 没有背景板；
+##   · 彩色方块按 `_origin=(20,60)` 悬在左上，盖住顶部面板文字；
+##   · 2.5D 模型没被盖住，和方块混在一起。
+## 现在由 `PostProcSpike.fit_to_viewport()`（`_ready` 里自动调）显式取视口尺寸，
+## 底色铺满全屏 → 正好把 2.5D 模型盖住（CanvasLayer 的 UI 仍在它之上）。
+## 第 1 轮的坑（`set_anchors_preset` 只改 anchors、不改 offsets → 点方块没反应）
+## 也一并被这一改法覆盖，不要改回 anchors。
 func _open_postproc_panel(difficulty: int) -> void:
 	_close_postproc_panel()
 	var panel := PostProcSpike.new()
 	panel.one_shot = true
-	# ⚠ `set_anchors_preset` 只改 anchors、不改 offsets → size 仍是 0
-	# → `_gui_input` 命中测试全落空（点方块没反应）。必须用
-	# `set_anchors_and_offsets_preset`，且**先入树再设**
-	# （灰盒 spike 第 1 轮踩过的坑，写在这里免得再踩一次）。
 	add_child(panel)
-	panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	panel.begin_one_shot(difficulty)
 	panel.item_finished.connect(_on_postproc_item_finished)
 	_postproc_panel = panel
@@ -946,6 +951,30 @@ func _save_game() -> void:
 	SaveGame.write_text(text)
 
 
+## 给 `_view.model_data` 缓存：`ModelDef.from_table()` 会 load() .tres，
+## 每帧（`_push_view_state` 是每帧调的）重复调用会白读资源。
+var _view_model_id: StringName = &""
+
+
+## 当前视口该画哪个模型。以前只在 `_start_job()` 里设一次——
+## **读档不走 `_start_job()`**（`_load_or_new_game()` 成功后 `if not loaded` 整段跳过），
+## 于是读档后 `_view.model_data == null`：
+##   · `_radius_at()` 没有 area_curve → 回退到兜底**锥形**（玩家看到形状变了）；
+##   · `_total_layers()` 回退到 180 → 缩放公式按 180 层算 → 915 层的单被放大顶穿；
+##   · 换台机器看时也还是上一台的模型（`--verify-select` 只查了进度/档位）。
+## 所以改成**跟着选中产线走**，在 `_push_view_state()` 里同步。
+func _sync_view_model(line: ProductionLine) -> void:
+	if _view == null or line == null:
+		return
+	if _view_model_id == line.model_id:
+		return
+	_view_model_id = line.model_id
+	_view.model_data = ModelDef.from_table(line.model_id)
+	# model_data 换了 → 总层数变了 → 缩放也得重算（`_region_scale` 读 `_total_layers()`）。
+	_view.set_region(Rect2())        # 先强制清一次缓存，下面 `_layout_render_slot` 会重新喂
+	_layout_render_slot()
+
+
 ## 把选中的那条产线的状态推给 2.5D 视图。
 ##
 ## 之前这里写死读 `_job`（= 主产线），等于"点第 3 台也还是显示第 1 台"。
@@ -957,13 +986,18 @@ func _push_view_state() -> void:
 	var line := _selected_line_obj()
 	if line == null:
 		return
+	_sync_view_model(line)
 	# 没开工时保持上一次的进度（不要清零，那会看着像"白打了"）
 	if line.job == null:
 		return
 	# 四选一待处置是**主产线专属**的状态；看别的机器时不该把它带过去，
 	# 否则第 3 台明明打得好好的，画面上却是一坨炒面。
+	#
+	# `_watching` 不只代表"四选一"：**拆支撑（后处理）也是它**（`_begin_postproc` 里置真）。
+	# 一律当 failed 的话，打完了进入拆支撑那一刻，模型顶上会冒出一坨炒面——
+	# 而玩家正在拆的就是这件的支撑。所以只在「真的在等四选一」时才盖 failed。
 	var failed := line.job.state == PrintJob.State.FAILED
-	if line == _state.lines[0] and _watching:
+	if line == _state.lines[0] and _watching and _action_visible():
 		failed = true
 	_view.set_print_state(line.job.progress_ratio(), line.tier, failed)
 
