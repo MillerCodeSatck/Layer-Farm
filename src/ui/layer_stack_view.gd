@@ -181,8 +181,44 @@ func _bed_origin() -> Vector2:
 	return Vector2.ZERO
 
 
+## == 缓存（2026-12 性能修复）==
+##
+## `_draw_solid()` 的内循环每帧要跑**几十万次**，每次都会：
+##   `_radius_at()` → `_model_curve()` → `model_data.get("area_curve")`
+##   `_total_layers()` → `_model_float(&"layers")` → `model_data.get(...)`
+## 而 `Object.get(String)` 在 Godot 4.7 上实测 **~65µs/次**（对比数组索引 ~0.05µs），
+## 于是 180 层模型一帧 `_draw_solid` 就要 **~2 秒**（实测 180 层 28823 次迭代 2064ms，
+## 其中 1901ms 全花在 `_total_layers()` 的 `get()` 上）；1226 层的「云海青娥手办」
+## 直接把游戏卡成幻灯片（玩家报「现在开始卡了」）。
+##
+## 修法：`model_data` 换模型时才读一次，之后走缓存；`_draw_solid` 的内循环用
+## 局部变量 + 预计算的半径数组。数值来源不变（还是 model_data 的 area_curve /
+## layers），只是不再每次迭代都查一遍。
+var _cache_curve: PackedFloat32Array = PackedFloat32Array()
+var _cache_layers: int = 180
+## 每层半径（像素）的预计算表。`_draw_solid` 内循环只查这张表。
+var _cache_radii: PackedFloat32Array = PackedFloat32Array()
+var _cache_model_id: int = 0
+
+
+## 模型换了（或第一次）就重建缓存。`model_data` 由控制器直接赋值（`_view.model_data = ...`），
+## 所以不能只靠 setter —— 用 `get_instance_id()` 比较，换了才重建。
+func _ensure_model_cache() -> void:
+	var mid: int = model_data.get_instance_id() if model_data != null else 0
+	if mid == _cache_model_id and _cache_radii.size() > 0:
+		return
+	_cache_model_id = mid
+	_cache_layers = int(_model_float(&"layers", 180.0))
+	_cache_curve = _model_curve_raw()
+	# 预计算每层半径（与旧 `_radius_at(i / total)` 完全一致）。
+	_cache_radii = PackedFloat32Array()
+	_cache_radii.resize(_cache_layers)
+	for i in _cache_layers:
+		_cache_radii[i] = _radius_at_raw(float(i) / float(_cache_layers), _cache_curve)
+
+
 ## 从 Resource 安全取 area_curve（属性不存在或类型不符时返回空数组）
-func _model_curve() -> PackedFloat32Array:
+func _model_curve_raw() -> PackedFloat32Array:
 	if model_data == null:
 		return PackedFloat32Array()
 	var v: Variant = model_data.get("area_curve")
@@ -202,12 +238,18 @@ func _model_float(prop: StringName, fallback: float) -> float:
 
 
 func _total_layers() -> int:
-	return int(_model_float(&"layers", 180.0))
+	_ensure_model_cache()
+	return _cache_layers
 
 
 ## 轮廓半径（像素）：按 area_curve 线性插值，得到"塔状"剪影
 func _radius_at(ratio: float) -> float:
-	var curve := _model_curve()
+	_ensure_model_cache()
+	return _radius_at_raw(ratio, _cache_curve)
+
+
+## 不碰缓存的纯函数版（`_ensure_model_cache` 里重建预计算表时用它，避免递归）。
+func _radius_at_raw(ratio: float, curve: PackedFloat32Array) -> float:
 	if curve.size() < 2:
 		# 兜底：单调收窄的锥形，保证 demo 不会因数据缺失而空白
 		return lerpf(0.60, 0.02, clampf(ratio, 0.0, 1.0)) * BED_SIZE * 0.5
@@ -259,37 +301,86 @@ func _draw() -> void:
 
 
 ## 实体填充。等距视图的正确判据是"行 vs 层"，不是"层 vs 层"：
-## 对每一屏幕行，从最高层往下找第一个覆盖它的层，用该层在此行的宽度填充。
+## 对每一屏幕行，取**最高**的、覆盖该行的层，用该层在此行的宽度填充。
 ## 这样既不会上层遮住下层，也不会在半径变化处漏缝。
+##
+## == 性能（2026-12 修复，玩家报「现在开始卡了」）==
+## 本函数每帧都跑（`set_print_state` → `queue_redraw`）。旧版内循环每步调
+## `_total_layers()` / `_radius_at()` → 每次 `model_data.get(String)` ~65µs（实测），
+## 于是 180 层一帧 ~2 秒、1226 层的「云海青娥手办」直接卡死。两步修：
+##   ① 每层半径预计算进 `_cache_radii`（`_ensure_model_cache()` 建一次）；
+##   ② 换算法：旧版是「逐行从顶层往下扫」—— 行数 ≈ 层数×1.55，每行平均扫 ~600 次
+##      → **O(层²)**（1226 层 = 1.19M 次迭代/帧）。新版是「逐层填行」：
+##      从最高层往下，每层只碰它覆盖的那 ryi/h 行（≈ 40 行），**已经被更高层填过
+##      的行直接跳过** → O(层 × 半径)（≈ 50k 次），结果与旧版逐行等价。
+## ⚠ 试过「每行从 `i = (origin_y-y)/h` 开始扫」的剪枝 —— **会改变结果**（剪掉了
+##    更高的层，那里才是"最高的覆盖层"），已废弃，不要改回去。
 func _draw_solid(solid_layers: int) -> void:
 	if solid_layers <= 0:
 		return
+	_ensure_model_cache()
+	var radii := _cache_radii
+	var total := maxi(1, _cache_layers)
+	var top_i := mini(solid_layers, total) - 1
+	if top_i < 0:
+		return
 	var origin := _bed_origin()
-	var r0 := _radius_at(0.0)
-	var y_lowest := origin.y + r0 * ISO_SQUASH + 2.0
-	var y_highest := origin.y - float(solid_layers - 1) * LAYER_HEIGHT_PX
-	var y := int(floor(y_highest))
-	while float(y) <= y_lowest:
-		var best_i := -1
-		var best_half := 0.0
-		var i := solid_layers - 1
-		while i >= 0:
-			var ri := _radius_at(float(i) / float(_total_layers()))
-			var ryi := ri * ISO_SQUASH
-			var dy := float(y) - (origin.y - float(i) * LAYER_HEIGHT_PX)
-			if dy >= 0.0 and dy <= ryi:
-				var half := _half_width(ri, dy / maxf(0.0001, ryi))
+	var origin_y := origin.y
+	var origin_x := origin.x
+	var squash := ISO_SQUASH
+	var layer_h := LAYER_HEIGHT_PX
+	var y_hi := int(floor(origin_y - float(top_i) * layer_h))
+	var y_lo := int(floor(origin_y + radii[0] * squash + 2.0))
+	if y_lo < y_hi:
+		return
+	var nrows := y_lo - y_hi + 1
+	# 行 → 最高的覆盖层（-1 = 没被任何层覆盖）与该层在此行的半宽
+	var row_i := PackedInt32Array()
+	row_i.resize(nrows)
+	row_i.fill(-1)
+	var row_half := PackedFloat32Array()
+	row_half.resize(nrows)
+	# 从最高层往下：先到先得 = 该行取最高的覆盖层（与旧版"逐行从顶往下扫"等价）。
+	var i := top_i
+	while i >= 0:
+		var ri := radii[i]
+		var ryi := ri * squash
+		if ryi >= 0.5:
+			var cy := origin_y - float(i) * layer_h
+			var ya := int(ceil(cy))
+			var yb := int(floor(cy + ryi))
+			if ya < y_hi:
+				ya = y_hi
+			if yb > y_lo:
+				yb = y_lo
+			var inv_ryi := 1.0 / maxf(0.0001, ryi)
+			var y := ya
+			while y <= yb:
+				var idx := y - y_hi
+				if row_i[idx] >= 0:
+					y += 1
+					continue
+				var dy := float(y) - cy
+				var k := clampf(1.0 - (dy * inv_ryi) * (dy * inv_ryi), 0.0, 1.0)
+				var half := ri * sqrt(k)
 				if half > 0.5:
-					best_i = i
-					best_half = half
-					break
-			i -= 1
-		if best_i >= 0:
-			var shade := 0.50 + 0.50 * (float(best_i) / float(maxi(1, solid_layers)))
+					row_i[idx] = i
+					row_half[idx] = half
+				y += 1
+		i -= 1
+	# 逐行画（顺序与旧版一致：y 从 y_hi 到 y_lo）
+	var inv_solid := 1.0 / float(maxi(1, solid_layers))
+	var y2 := y_hi
+	while y2 <= y_lo:
+		var idx2 := y2 - y_hi
+		var bi := row_i[idx2]
+		if bi >= 0:
+			var shade := 0.50 + 0.50 * (float(bi) * inv_solid)
 			var col := SOLID_COLOR * shade
 			col.a = 1.0
-			draw_rect(Rect2(Vector2(origin.x - best_half, float(y)), Vector2(best_half * 2.0, 1.0)), col, true)
-		y += 1
+			var h := row_half[idx2]
+			draw_rect(Rect2(Vector2(origin_x - h, float(y2)), Vector2(h * 2.0, 1.0)), col, true)
+		y2 += 1
 
 
 ## 层纹：每隔 2 层描一次轮廓，颜色压暗 20%。

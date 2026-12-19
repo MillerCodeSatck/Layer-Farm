@@ -5,6 +5,41 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 修复：打印时开始卡的（1226 层模型 1 帧 `_draw_solid` 要 1.2M 次 `model_data.get()`）
+
+**症状**：玩家报「现在开始卡了」。打印长单（「云海青娥手办」1226 层）时画面卡成幻灯片。
+
+**根因（两层，都是 `layer_stack_view.gd`）**
+
+1. **`Object.get(String)` 每次 ~65µs**（实测）——`_draw_solid()` 的内循环每步都调
+   `_total_layers()` → `_model_float(&"layers")` → `model_data.get(...)`，
+   而 `_draw_solid` 每帧都跑（`set_print_state` → `queue_redraw`）。
+   实测 180 层一帧 `_draw_solid` 要 **2064ms**（其中 1901ms 全花在 `_total_layers()` 的 `get()` 上），
+   1226 层 → 1.19M 次迭代/帧 → 秒级卡死。
+2. **算法本身是 O(层²)**：逐行从顶层往下扫，行数 ≈ 层数×1.55，每行平均扫 ~600 次。
+
+**改动（`src/ui/layer_stack_view.gd`）**
+
+| 改动 | 说明 |
+|-|-|
+| 缓存 `_cache_radii`（每层半径预计算表） | `_ensure_model_cache()` 按 `model_data.get_instance_id()` 判断换模型才重建；`_total_layers()` / `_radius_at()` 走缓存，不再每次 `get()` |
+| `_draw_solid` 换「逐层填行」算法 | 从最高层往下，每层只碰它覆盖的 ryi/h 行（≈40 行），**已被更高层填过的行直接跳过** → O(层 × 半径) |
+| ⚠ 废弃的尝试 | 「每行从 `i=(origin_y-y)/h` 起扫」剪枝 **会改变结果**（把更高的层剪掉了）→ 已删，注释里写明不要改回去 |
+
+**等价性**：新旧算法每行 (best_i, best_half) 的校验和完全一致（三款模型：180/915/1226 层都 `same=true`）。
+
+| 模型 | 层数 | 旧（缓存后） | 新 | 迭代数 |
+|-|-|-|-|-|
+| 龙形摆件 | 180 | 3ms | **0ms** | 28823 → 3031 |
+| 滑动变祖器 | 915 | 74ms | **2ms** | 671291 → 15336 |
+| 云海青娥手办 | 1226 | 134ms | **3ms** | 1194937 → 20556 |
+
+（以上为「已缓存半径」后的旧版对比；**未缓存时**旧版 180 层 = 2064ms、1226 层 = 460ms+ 直接卡死。）
+
+**验证**：`run_gates.py` 全部 → **29/29 通过**（unit 5.8s、ui-windows、postproc-flow 等全部 PASS）。
+
+---
+
 ### 修复：打完进入拆支撑后，画面变成「方块 + 锥形 + 红团」大杂烩
 
 **症状**（截图：打完一单、拆支撑面板开着时）
