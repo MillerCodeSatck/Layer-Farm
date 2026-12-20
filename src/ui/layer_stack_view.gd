@@ -44,6 +44,13 @@ const DESIGN_RESOLUTION := Vector2(1280.0, 720.0)
 ## 只为「不让描边/抗锯齿被槽边切掉」，不是设计余量——
 ## 「不溢出的最大」意味着模型就该顶到这个缝为止。
 const REGION_PAD := 4.0
+## 几何最大值只用到 75%（用户 2026-12-20：「最大降到现在的 75%」）。
+##
+## 别把它并进 REGION_PAD：那会让四边留白变成「槽边」的函数，
+## 槽越大留白越大（这里要的是**比例**——不管槽多大都只用 75%）。
+## 效果：各模型 scale 直接 ×0.75（如 22/180 层 → 1.7510，483 层 → 0.7974，
+## 1226 层 → 0.3277），仍保证不溢出（缩小不会新增溢出）。
+const SCALE_FILL := 0.75
 
 @export var model_data: Resource
 
@@ -120,7 +127,7 @@ func _model_height_px() -> float:
 	return LAYER_HEIGHT_PX * float(_total_layers())
 
 
-## 栏位能容纳模型时**尽量放大**（几何允许的最大值）；装不下时必须缩小。
+## 栏位能容纳模型时放大到几何允许的最大值 ×SCALE_FILL（75%）；装不下时必须缩小。
 ##
 ## == 为什么下限从 1.0 改成 0.2 ==
 ## 旧下限写死 1.0 的前提是「模型最多 180 层 → 279px 高」。S1 加入了 915 层的
@@ -182,9 +189,9 @@ func _region_scale() -> float:
 	var s_h := avail_y / maxf(1.0, span_y)
 	var s_w := avail_x / maxf(1.0, span_x)
 	# 下限 0.05：栏位几乎被压没时的兜底（1418px 长单还剩 71px 高，不至于消失）。
-	# **没有上限**：几何允许多大就多大 —— 这就是「在不溢出的情况下最大」。
-	# （旧的 1.6 上限是设计偏好，已去掉。）
-	return maxf(minf(s_h, s_w), 0.05)
+	# 几何最大值 ×SCALE_FILL（0.75）—— 用户要求「最大降到现在的 75%」。
+	# 缩小不会新增溢出：包围盒 × s ≤ 框 × 0.75 < 框。所以仍满足「不溢出」。
+	return maxf(minf(s_h, s_w) * SCALE_FILL, 0.05)
 
 
 func _on_viewport_resized() -> void:
