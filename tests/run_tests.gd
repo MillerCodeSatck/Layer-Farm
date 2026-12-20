@@ -359,9 +359,12 @@ func _test_balance_single_source() -> void:
 			float(p0["base_fail_rate"])),
 		"机型基础失效率应读自 printers.json")
 	_eq(Balance.model_layers(), int(m0["layers"]), "模型层数应读自 models.json")
-	_check(is_equal_approx(Balance.model_seconds_per_layer(),
-			float(m0["seconds_per_layer"])),
-		"每层游戏秒数应读自 models.json")
+	# 2026-12-20：每层秒数搬到机型表（它是机型的属性）。模型行不该再有它。
+	_check(not m0.has("seconds_per_layer"),
+		"models.json 的模型行不应再有 seconds_per_layer（已搬到 printers.json）")
+	_check(is_equal_approx(Balance.printer_seconds_per_layer(),
+			float(p0["seconds_per_layer"])),
+		"每层游戏秒数应读自 printers.json")
 
 
 ## 模拟器必须与游戏读同一份数值。
@@ -396,12 +399,15 @@ func _test_sim_reads_same_source() -> void:
 		"模拟器的 Model 不应把基础失败率写成默认字面量")
 
 
-## 钉住"单次成功率"的定义：标准档必须是 83.5%（GDD 采纳的均衡值）。
+## 钉住"单次成功率"的定义：**基线组合**（入门机 × 第一个模型）标准档 = 83.5%。
 ##
 ## 定义：逐层判定 -> 整单 P(成功) = e^(-基础失败率 × 失败倍率 × 整单小时)
 ## 这是实机 print_job.gd 与 Python 模拟器共用的唯一口径。
-## 若有人改了 .tres 的 base_fail_rate 或 model 的层数/每层秒数，
-## 这个断言会失败，强迫其重新确认 GDD §10.1 的基准。
+##
+## ⚠ 2026-12-20：每层秒数搬到机型表后，时长 = layers × 机型每层秒 / 机型速度。
+## 整单不再是恒 3.0h —— 基线组合（入门机 × 龙形摆件）= 180 层 × 40s / 1.0 = 2.0h，
+## 于是 base_fail_rate 重解为 -ln(0.835)/2.0 = 0.0902 才让它仍是 83.5%。
+## 其余 9 个模型 × 2 台机的完成率按层数自然浮动（见 p1_tier_sim 的 x 分级判据）。
 func _test_success_rate_definition() -> void:
 	var model: ModelDef = load("res://data/prototype/model_p1.tres")
 	var printer: PrinterDef = load("res://data/prototype/printer_p1.tres")
@@ -409,12 +415,14 @@ func _test_success_rate_definition() -> void:
 		_check(false, "吞吐/成功率校验需要 model_p1.tres 与 printer_p1.tres")
 		return
 
-	var hours := float(model.layers) * model.seconds_per_layer / 3600.0
-	_check(is_equal_approx(hours, 3.0), "整单应为 3.0 小时（实际 %.3f）" % hours)
+	# 基线组合：入门机（base_speed 1.0）× 模型第一行（180 层）× 每层 40s = 2.0h
+	var hours := (float(model.layers) * printer.seconds_per_layer
+			/ printer.base_speed / 3600.0)
+	_check(is_equal_approx(hours, 2.0), "基线整单应为 2.0 小时（实际 %.3f）" % hours)
 
 	var p_success := exp(-printer.base_fail_rate * hours)
 	_check(abs(p_success - 0.835) <= 0.005,
-			"标准档单次成功率应为 83.5%%（实际 %.1f%%）" % (p_success * 100.0))
+			"基线标准档单次成功率应为 83.5%%（实际 %.1f%%）" % (p_success * 100.0))
 
 
 ## 钉住"期望产出"的定义：必须按几何分布算重打耗时，
@@ -1659,9 +1667,9 @@ func _test_printer_speed_affects_job() -> void:
 		var line := ProductionLine.by_printer(1, StringName(String(row.get("id", ""))), tier)
 		var job := ProductionLine.for_line(line, Balance.default_model_id())
 		var speed := float(row.get("base_speed", 1.0))
-		# 每层秒数 = 基准每层秒数 / 机型速度
+		# 每层秒数 = 该机型的每层秒数 / 机型速度
 		_check(is_equal_approx(job.seconds_per_layer,
-			Balance.model_seconds_per_layer(Balance.default_model_id()) / speed),
+			Balance.printer_seconds_per_layer(line.printer_id) / speed),
 			"%s 的任务每层秒数应按机型速度折算" % line.printer_id)
 		# 失效率原样传入，不随机型速度变
 		_check(is_equal_approx(job.base_fail_rate_per_hour, line.effective_fail_rate()),

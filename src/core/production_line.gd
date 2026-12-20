@@ -110,6 +110,10 @@ func _init(p_index: int, p_base_fail: float, p_tier: PrintSpeedTier, p_printer_i
 ## 而 `base_fail_rate_per_hour` **原样传入**（每小时失败概率不随机型速度变）。
 ## 快机器的代价因此真实存在：同样的活，它在更少的钟表时间里积累失败。
 ##
+## == 2026-12-20 重构：每层秒数从模型表搬到机型表 ==
+## 时长现在是「层数（模型）× 每层秒数（机型）/ 机型速度」——快机器省时间这件事
+## 第一次真的落在数字上。原来每层秒数住在 models.json 并用 10800 约束把时长钉成 3.0h。
+##
 ## `model_id` 给的是**这条产线上的模型**——S5 起不同产线可能打不同模型。
 ##
 ## `skill_fail_mult`（S3）：已解锁技能里 `fail_mult` 的累计乘数
@@ -122,7 +126,7 @@ static func for_line(line: ProductionLine, model_id: StringName,
 	var speed := maxf(float(row.get("base_speed", 1.0)), 0.01)
 	var job := PrintJob.new(
 			Balance.model_layers(model_id),
-			Balance.model_seconds_per_layer(model_id) / speed,
+			Balance.printer_seconds_per_layer(line.printer_id) / speed,
 			maxf(0.0, line.effective_fail_rate() * skill_fail_mult))
 	return job
 
@@ -428,9 +432,11 @@ func from_dict(d: Dictionary, rng: RandomNumberGenerator) -> void:
 	# S0：层数/每层秒数的兜底按 `model_id` 取（上面已经解析好了）。
 	# 以前这里读 `Balance.model_layers()`（全局唯一值），模型一多，
 	# 老档缺字段时就会给这件活套上"第一号模型"的层数——而它可能不是第一号。
+	# 2026-12-20：每层秒数兜底改用**本档的机型**（printer_id 上面已解析），
+	# 而不再是模型表——每层秒数现在住 printers.json。存档里显式存着就优先用它。
 	var pj := PrintJob.new(
 			int(j.get("total_layers", Balance.model_layers(model_id))),
-			float(j.get("seconds_per_layer", Balance.model_seconds_per_layer(model_id))),
+			float(j.get("seconds_per_layer", Balance.printer_seconds_per_layer(printer_id))),
 			float(j.get("base_fail_rate_per_hour", base_fail_rate)))
 	pj.set_rng(rng)
 	pj.state = _state_from_str(str(j.get("state", "idle")))

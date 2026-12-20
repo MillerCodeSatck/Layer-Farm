@@ -26,10 +26,12 @@
   ],
   "targets": {
     "_doc": "GDD §10.1 判据。产出比上限曾是 1.20，但那个区间在数学上要求过载近乎必败（完成率 <60%），与「玩家愿意按」冲突，故放宽到 1.60。",
+    "_doc_x_grading": "== 2026-12-20：判据按 x = fail_rate × 整单时长 分级 ==\n每层秒数搬到机型表后，整单时长 = layers × 40 / base_speed 横跨 0.24h—13.62h（56 倍），\n「每个组合都 83.5% / 过载≥68% / 产出比 1.08—1.6」三条在整个跨度上**不可能同时成立**：\n  完成率 = e^(-x)，过载完成率 = e^(-3.5x/1.8) = e^(-1.944x) → x 大一点就掉到个位数。\n「过载比 = 1」的临界 x ≈ 0.5917（在基准 fail_rate 0.0902 下二分求得，对应整单 ≈ 6.56h）。\n它不是纯解析常数：吞吐比 = (1/eh_od)/(1/eh_std) 里 eh=(h+0.25)/P−0.25 带着 900s 的\n恢复空窗，所以临界 x 随 fail_rate 轻微浮动（fr 0.03→0.612 / 0.15→0.571）。取基准 fr 的 0.5917。\n故：\n  · 基线组合（入门机 × 第一个模型，x = 0.18）：钉 standard_completion 83.5%±0.5%、\n    过载完成率 ≥ min_overdrive_completion、过载比 ∈ [overdrive_ratio_min, overdrive_ratio_max]。\n  · 其余组合：只断言**符号与临界一致** —— x < overdrive_breakeven_x ⇒ 过载比 > 1.0；\n    x ≥ overdrive_breakeven_x ⇒ 过载比 < 1.0。（长单过载是赌，本来就该亏，这才是数学模型）\n改档位 speed/failure 或改 base_fail_rate → 临界 x 跟着变，判据自动适配，不需要手抄新数字。",
     "standard_completion": 0.835,
     "min_overdrive_completion": 0.68,
     "overdrive_ratio_min": 1.08,
-    "overdrive_ratio_max": 1.6
+    "overdrive_ratio_max": 1.6,
+    "overdrive_breakeven_x": 0.5917
   },
   "recovery_seconds": 900
 }

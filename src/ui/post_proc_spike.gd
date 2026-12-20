@@ -25,12 +25,19 @@
 class_name PostProcSpike
 extends Control
 
-## 面板尺寸（设计分辨率下的像素）
+## 面板尺寸（设计分辨率下的像素）—— 默认值。
+##
+## 现在面板**可能被放进任意矩形**（主流程把它摆进 RenderSlot，见 `fit_to_rect`），
+## 所以这两个常数只是「没指定尺寸时的兜底」；真正用到的是 `_panel_size`。
 const PANEL_W := 720.0
 const PANEL_H := 420.0
 ## 格子边长与间距
 const CELL := 46.0
 const GAP := 6.0
+## 格子区相对面板左上角的留白（左边、上边）——
+## 给「第 N 件 难度 …」那行状态文字和上方空隙留位置。
+const PAD_X := 20.0
+const PAD_Y := 44.0
 ## 颜色：模型 / 已拆 / 背景
 const COLOR_MODEL := Color(0.35, 0.38, 0.42)
 const COLOR_REMOVED := Color(0.16, 0.18, 0.20)
@@ -43,8 +50,14 @@ const GROUP_COLORS := [
 	Color(0.55, 0.90, 0.45),   # 绿
 	Color(0.80, 0.55, 0.95),   # 紫
 ]
-## 面板在窗口中的左上角（居中摆放，由 _ready 算）
-var _origin := Vector2(20.0, 60.0)
+## 格子区的左上角（**相对面板自身**，即 `_draw()` 的坐标系）。
+##
+## 改为 `fit_to_rect()` 铺进 RenderSlot 后，面板不再铺满视口：`position` 就是
+## RenderSlot 的左上角、`size` 就是 RenderSlot 的大小。所以格子不能再用
+## 「视口绝对坐标」摆——那会画到面板外面去。`_origin` 现在是面板内的相对坐标。
+var _origin := Vector2(PAD_X, PAD_Y)
+## 面板自身尺寸（`fit_to_rect` 会设；没设过时兜底用 PANEL_W/PANEL_H）。
+var _panel_size := Vector2(PANEL_W, PANEL_H)
 
 ## 每一格：它的组号（-1 = 模型块）
 var _cell_group: Array[int] = []
@@ -85,7 +98,7 @@ signal item_finished(clicks: int, misclicks: int, elapsed_ms: float)
 func _ready() -> void:
 	# ⚠ 不要在这里用 `set_anchors_preset(PRESET_FULL_RECT)`：它只改 anchors、
 	# 不改 offsets → size 仍是 0 → 鼠标命中测试全落空（点方块没反应）。
-	# 尺寸由挂载方用 `fit_to_viewport()` 显式设（见下）。
+	# 尺寸由挂载方用 `fit_to_rect()` / `fit_to_viewport()` 显式设（见下）。
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	# 父节点不是 Control 时（主流程挂在 Node2D 下）anchors 不生效、
 	# `set_anchors_and_offsets_preset(PRESET_FULL_RECT)` 得到的 size 是 (0,0)：
@@ -107,10 +120,37 @@ func _ready() -> void:
 ## Control 的 anchors 是相对父 **Control** 算的 —— 父不是 Control 时
 ## `PRESET_FULL_RECT` 给出 size=(0,0)（实测）。挂在 Control 下才得到 (1280,720)。
 func fit_to_viewport() -> void:
-	position = Vector2.ZERO
 	var vp := get_viewport()
 	if vp != null:
-		size = vp.get_visible_rect().size
+		fit_to_rect(Rect2(Vector2.ZERO, vp.get_visible_rect().size))
+
+
+## 把面板摆进**指定矩形**（主流程：RenderSlot —— 就是 2.5D 模型/打印机所在的位置）。
+##
+## == 为什么是 Rect2 而不是用 anchors ==
+## 面板挂在独立 CanvasLayer（见 p1_demo 的 `_open_postproc_panel`），
+## CanvasLayer 不是 Control，anchors 相对它算不出 RenderSlot 的几何。
+## RenderSlot 是 Control 布局算出来的 **global rect**（在 UI 的 CanvasLayer 坐标系里），
+## 而面板挂在 layer=100 的 CanvasLayer 下，两者坐标系不同，必须把 global rect
+## 换算成面板自己 CanvasLayer 的坐标后才能设 `position`。
+##
+## 换算公式（与 `p1_demo._layout_render_slot` 同款）：
+##     面板坐标 = 视口坐标 - canvas_transform.affine_inverse().origin
+## 因为 `canvas_transform` 是「画布→视口」的偏移，反过来减去它即可。
+##
+## `rect` 是**视口坐标**的矩形。`_panel_size` 跟着改，`_build_layout` 会按
+## 新尺寸重排格子（否则格子还按 720×420 摆，画到面板外面）。
+func fit_to_rect(rect: Rect2) -> void:
+	position = rect.position
+	var size_changed := not rect.size.is_equal_approx(_panel_size)
+	_panel_size = rect.size
+	size = rect.size
+	_origin = Vector2(PAD_X, PAD_Y)
+	# ⚠ 尺寸**真的变了**才重排格子。主流程每帧都会调 `fit_to_rect` 来跟随
+	# RenderSlot（窗口缩放）；无脑重排会把玩家拆到一半的进度（`_cell_removed`）
+	# 清掉。`_build_layout` 是随机打乱的，没法保住进度，所以只在尺寸变时重来。
+	if size_changed and not _cell_group.is_empty():
+		_build_layout(_difficulty)
 	queue_redraw()
 
 
@@ -166,8 +206,14 @@ func _build_layout(difficulty: int) -> void:
 	_blocks.clear()
 	var groups := PostProc.supports_groups(difficulty)
 	_groups_left = groups
-	var cols := int(minf(12.0, floor((PANEL_W - GAP) / (CELL + GAP))))
-	var rows := int(minf(6.0, floor((PANEL_H - GAP) / (CELL + GAP))))
+	# 用**当前面板尺寸**算列/行（铺进 RenderSlot 后比 720×420 小或大，都可能）：
+	# 减掉左右留白 PAD_X、上方留白 PAD_Y（状态文字那行）和底部留白 PAD_Y。
+	var area := Vector2(maxf(_panel_size.x - PAD_X * 2.0, CELL),
+		maxf(_panel_size.y - PAD_Y * 2.0, CELL))
+	var cols := int(minf(12.0, floor((area.x + GAP) / (CELL + GAP))))
+	var rows := int(minf(6.0, floor((area.y + GAP) / (CELL + GAP))))
+	cols = maxi(cols, 1)
+	rows = maxi(rows, 1)
 	var total := mini(cols * rows, PostProc.CELLS_PER_ITEM)
 	var cells: Array[Vector2i] = []
 	for r in rows:
@@ -216,7 +262,9 @@ func _draw() -> void:
 		if _item_scrapped:
 			msg = "误击率 %.0f%% > 30%% → 50%% 概率报废！点一下重来" % (ratio * 100.0)
 			col = Color(0.95, 0.45, 0.40)
-		draw_string(font, Vector2(_origin.x, _origin.y + PANEL_H + 28.0),
+		# 提示行贴在面板底部（用 `_panel_size` 而不是老的 PANEL_H 常数：
+		# 铺进 RenderSlot 后面板尺寸不再是 720×420）。
+		draw_string(font, Vector2(_origin.x, _panel_size.y - 16.0),
 				msg, HORIZONTAL_ALIGNMENT_LEFT, -1, 18, col)
 
 

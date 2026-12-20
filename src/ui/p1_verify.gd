@@ -1163,7 +1163,7 @@ func _save_fixture() -> FarmRunState:
 	l0.elapsed_h = 2.25
 	l0.recovery_left = 321.5
 	l0.fail_rate_multiplier = 0.7
-	var j0 := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	var j0 := PrintJob.new(Balance.model_layers(), Balance.printer_seconds_per_layer(), 0.06)
 	j0.set_rng(rng)
 	j0.start()
 	j0.layer_progress = 84.5
@@ -1172,7 +1172,7 @@ func _save_fixture() -> FarmRunState:
 
 	var l1 := st.lines[1]
 	l1.elapsed_h = 0.5
-	var j1 := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	var j1 := PrintJob.new(Balance.model_layers(), Balance.printer_seconds_per_layer(), 0.06)
 	j1.set_rng(rng)
 	j1.start()
 	j1.layer_progress = 12.0
@@ -1893,30 +1893,32 @@ func _verify_balance_parity() -> void:
 		var row := Balance.by_model(StringName(mid))
 		var got := String(row.get("id", ""))
 		var layers := int(row.get("layers", -1))
-		var spl := float(row.get("seconds_per_layer", -1.0))
 		# 同样断言"按 id 能取回自己"与"数值合法"，理由同 ②b。
 		if got != mid:
 			bad += 1
 			print("[parity] ✗ 模型 id=%s 按 id 取回变成了 %s" % [mid, got])
 			continue
-		if layers <= 0 or spl <= 0.0:
+		if layers <= 0:
 			bad += 1
-			print("[parity] ✗ 模型 id=%s 的层数/每层秒数非法（%d / %.1f）" % [mid, layers, spl])
+			print("[parity] ✗ 模型 id=%s 的层数非法（%d）" % [mid, layers])
 			continue
-		if Balance.model_layers(StringName(mid)) != layers \
-				or not is_equal_approx(Balance.model_seconds_per_layer(StringName(mid)), spl):
+		# 2026-12-20：每层秒数已搬到 printers.json（是机型属性）→ 模型行**不该再有**它。
+		if row.has("seconds_per_layer"):
+			bad += 1
+			print("[parity] ✗ 模型 %s 仍写着 seconds_per_layer——它属于机型表（printers.json）" % mid)
+			continue
+		if Balance.model_layers(StringName(mid)) != layers:
 			bad += 1
 			print("[parity] ✗ 模型 %s 的读取方与表内不一致" % mid)
 			continue
-		print("[parity] ✓ 模型 %-20s %d 层 × %.1f 秒 = 整单 %.2f 小时"
-				% [mid, layers, spl, Balance.standard_job_hours(StringName(mid))])
+		print("[parity] ✓ 模型 %-20s %d 层（每层秒数看机型表）" % [mid, layers])
 		# 属性投影也必须跟着 id 走
 		var md := ModelDef.new()
 		md.id = StringName(mid)
-		if md.layers != layers or not is_equal_approx(md.seconds_per_layer, spl):
+		if md.layers != layers:
 			bad += 1
-			print("[parity] ✗ ModelDef(id=%s) 投影为 %d×%.1f，与表内 %d×%.1f 不一致"
-					% [mid, md.layers, md.seconds_per_layer, layers, spl])
+			print("[parity] ✗ ModelDef(id=%s) 投影为 %d 层，与表内 %d 不一致"
+					% [mid, md.layers, layers])
 
 	# ④ .tres 只该有演出字段。S0 把 layers / seconds_per_layer / supports_removal
 	# 改成了只读投影——若 .tres 里还有这几行，说明有人以为能在那里改玩法。
@@ -2100,7 +2102,7 @@ func _verify_postproc_state() -> void:
 	var line := st.lines[0]
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 20261216
-	var job := PrintJob.new(Balance.model_layers(), Balance.model_seconds_per_layer(), 0.06)
+	var job := PrintJob.new(Balance.model_layers(), Balance.printer_seconds_per_layer(), 0.06)
 	job.set_rng(rng)
 	job.start()
 	# 直接把它推到 DONE：层数打满（等价于最后一层打完）。

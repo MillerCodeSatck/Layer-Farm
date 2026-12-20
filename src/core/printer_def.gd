@@ -38,6 +38,13 @@ var base_speed: float:
 var base_fail_rate: float:
 	get:
 		return Balance.printer_base_fail_rate(id)
+## 每层游戏秒（2026-12-20 从 models.json 搬到本表）。**按本机型的 id 读单一真源。**
+##
+## 整单时长 = 模型 layers × 本值 / base_speed —— 「每层打多久」是机型的属性，
+## 「要打多少层」才是模型的属性。模拟器同样读 printers.json。
+var seconds_per_layer: float:
+	get:
+		return Balance.printer_seconds_per_layer(id)
 @export var nozzle_cost: int = 40
 @export var nozzle_life_h: float = 320.0
 @export var slot_count: int = 2

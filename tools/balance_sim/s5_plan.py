@@ -1,5 +1,12 @@
 """S5 模型表的数值规划（研究用）。
 
+⚠ **已过时（2026-12-20）**：本脚本按「layers × seconds_per_layer 恒 = 10800」
+（3.0h 等价）规划 S5 的 10 行——那条约束已废弃：每层秒数搬到 printers.json
+（每台机 40 秒/层），整单时长 = layers × 40 / base_speed，横跨 0.24h—13.62h。
+保留它只是作为当初决策的记录（为什么旧表长那样）。**不要照它再写数据。**
+
+原文如下：
+
 约束（来自 p1_tier_sim.py，实测已确认）：
     每种机型的标准档完成率 = exp(-base_fail_rate * hours) 必须 ≈ 83.5%
     hours = layers * seconds_per_layer / base_speed / 3600

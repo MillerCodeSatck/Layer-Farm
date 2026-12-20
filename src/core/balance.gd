@@ -56,6 +56,7 @@ const _FALLBACK := {
 		"min_overdrive_completion": 0.68,
 		"overdrive_ratio_min": 1.08,
 		"overdrive_ratio_max": 1.60,
+		"overdrive_breakeven_x": 0.5917,
 	},
 	"recovery_seconds": 900.0,
 }
@@ -66,10 +67,13 @@ const _FALLBACK := {
 ## 不能因为一个数据文件缺失就起不来。代价是这份兜底**只覆盖第一行**；
 ## 若表里真有第二种机型，它读不到就是读不到（`by_printer` 会 push_warning），
 ## 这比"随便挑一行顶上"诚实。
-const _PRINTER_FALLBACK := { "id": "p1_benchtop", "display_name": "入门机 · 一号", "base_fail_rate": 0.06 }
+const _PRINTER_FALLBACK := {
+	"id": "p1_benchtop", "display_name": "入门机 · 一号",
+	"base_fail_rate": 0.0902, "seconds_per_layer": 40.0,
+}
 const _MODEL_FALLBACK := {
 	"id": "p1_dragon_figurine", "display_name": "龙形摆件",
-	"layers": 180, "seconds_per_layer": 60.0, "supports_removal": 3,
+	"layers": 180, "supports_removal": 3,
 }
 
 static var _cache: Dictionary = {}
@@ -187,22 +191,38 @@ static func printer_base_fail_rate(printer_id: StringName = &"") -> float:
 	return float(by_printer(printer_id).get("base_fail_rate", _PRINTER_FALLBACK["base_fail_rate"]))
 
 
-## 打印物层数 / 每层游戏秒 / 后处理难度（S0：都按 `model_id` 取）
+## 打印物层数 / 后处理难度（S0：都按 `model_id` 取）
+##
+## ⚠ 模型的时长属性只有 `layers`。「每层打多久」是机型属性（`printer_seconds_per_layer`）——
+## 时长 = 层数 × 机型每层秒 / 机型速度。这条分工是 2026-12-20 的重构，
+## 原来每层秒数住在模型表里，并靠 layers × seconds_per_layer == 10800 把时长钉成 3.0h。
 static func model_layers(model_id: StringName = &"") -> int:
 	return int(by_model(model_id).get("layers", _MODEL_FALLBACK["layers"]))
-
-
-static func model_seconds_per_layer(model_id: StringName = &"") -> float:
-	return float(by_model(model_id).get("seconds_per_layer", _MODEL_FALLBACK["seconds_per_layer"]))
 
 
 static func model_supports_removal(model_id: StringName = &"") -> int:
 	return int(by_model(model_id).get("supports_removal", _MODEL_FALLBACK["supports_removal"]))
 
 
-## 整单标准档时长（游戏小时）。判据 83.5% 就是按它算的。
-static func standard_job_hours(model_id: StringName = &"") -> float:
-	return float(model_layers(model_id)) * model_seconds_per_layer(model_id) / 3600.0
+## 机型每层游戏秒（S1 重构后住在 printers.json）。
+##
+## 这是「这台机打一层要多久」的唯一出处。它乘在层数上得到整单时长：
+## 快机器（base_speed 大）同一个模型的整单更短 → 「换台快机器真的能省时间」。
+static func printer_seconds_per_layer(printer_id: StringName = &"") -> float:
+	return float(by_printer(printer_id).get("seconds_per_layer", _PRINTER_FALLBACK["seconds_per_layer"]))
+
+
+## 整单标准档时长（游戏小时）：层数（模型）× 每层秒（机型）/ 机型速度。
+##
+## ⚠ 它随**两个**变量变：模型的 layers 和机型的 seconds_per_layer / base_speed。
+## 旧版（2026-12-20 之前）是 layers × model.seconds_per_layer / 3600，其中
+## 每层秒数被 constraints 钉成 10800/layers，于是时长恒为 3.0h、不看机型。
+## 现在不再有「标准档完成率恒 83.5%」的保证（见 models.json 的 _doc_cost_pricing）。
+##
+## printer_id 缺省 = 入门机（`printer_base_fail_rate` 的同一套口径）。
+static func standard_job_hours(model_id: StringName = &"", printer_id: StringName = &"") -> float:
+	var speed := float(by_printer(printer_id).get("base_speed", 1.0))
+	return float(model_layers(model_id)) * printer_seconds_per_layer(printer_id) / maxf(speed, 0.01) / 3600.0
 
 
 ## 强制重新读盘。只在测试与 `--verify-balance-parity` 里用。

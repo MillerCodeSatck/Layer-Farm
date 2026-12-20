@@ -13,7 +13,7 @@ S1 的教训：按 ROADMAP 表里的数值直接写代码，结果门禁必红�
 而不是把 10 行 JSON 写完再发现门禁报红。
 
 == 口径 ==
-    整单钟表时长  hours  = (layers * seconds_per_layer / 3600) / 机型速度 / 档位速度
+    整单钟表时长  hours  = (layers * 机型 seconds_per_layer / 3600) / 机型速度 / 档位速度
     完成率        p      = e^(-基础失效率 * 机型失效率倍率 * 档位失败倍率 * hours)
     期望耗时      eh     = (hours + 恢复空窗)/p - 恢复空窗
     按期收益      payoff = reward + reward*early*(deadline - eh)   [按期]
@@ -80,14 +80,20 @@ def load(path: pathlib.Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def model_hours(model: dict, printer_speed: float, tier_speed: float) -> float:
-    base_h = float(model["layers"]) * float(model["seconds_per_layer"]) / 3600.0
-    return base_h / printer_speed / tier_speed
+def model_hours(model: dict, printer: dict, tier_speed: float) -> float:
+    """整单时长：层数（模型）× 每层秒（机型）/ 机型速度 / 档位速度。
+
+    2026-12-20 重构：每层秒数从 models.json 搬到 printers.json（是机型属性）。
+    原来 `model["seconds_per_layer"]` 被 10800 约束钉成 3.0h 等价——
+    现在时长随层数和机型两个维度变。
+    """
+    spl = float(printer["seconds_per_layer"])
+    return float(model["layers"]) * spl / float(printer["base_speed"]) / tier_speed / 3600.0
 
 
 def expected_hours(model: dict, printer: dict, tier: dict) -> float:
     """期望耗时（h）：含重打与恢复空窗。"""
-    h = model_hours(model, float(printer["base_speed"]), float(tier["speed"]))
+    h = model_hours(model, printer, float(tier["speed"]))
     p = math.exp(-float(printer["base_fail_rate"]) * float(tier["failure"]) * h)
     if p <= 1e-9:
         return float("inf")

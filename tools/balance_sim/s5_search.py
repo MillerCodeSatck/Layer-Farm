@@ -1,5 +1,12 @@
 """S5 需求矩阵的数值搜索（研究用）。
 
+⚠ **已过时（2026-12-20）**：本脚本假定 `layers * seconds_per_layer = 10800`
+（= 3.0h，旧约束），现在每层秒数搬到 printers.json（每台机 40 秒/层），
+整单时长 = layers × 40 / base_speed（0.24h—13.62h），所以下面「值怎么算」
+那段「eh 与模型无关」的推导**已不成立**。保留作当初的决策记录，别再照它写数。
+
+原文如下：
+
 目标：找到 10 个模型的 reward / deadline / early / required_tags / demand_by_phase，
 使 `demand_matrix_sim.py` 两条判据都 PASS：
     ① ≥3 对互为非支配

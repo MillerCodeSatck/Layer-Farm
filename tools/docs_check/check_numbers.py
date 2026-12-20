@@ -84,8 +84,13 @@ check_tier("overdrive", 1.8, 3.5, "| 过载 | 1.8× | ×3.5", "过载 1.8x/3.5x"
 check_tier("silent", 0.8, 0.6, "| 静默 | 0.8×（但降低磨损） | ×0.6", "静默 0.8x/0.6x")
 
 # --- 基础失败率（读单一真源）---
-checks.append(("基础失败率 0.06",
-               abs(float(base_fail_rate) - 0.06) < 1e-9 and "0.06/h" in gdd,
+# 不再是硬编码 0.06：2026-12-20 每层秒数搬到机型表后，基线组合（入门机 × 龙形摆件）
+# 的整单时长 = 180 层 × 40s / 1.0 = 2.0h，于是 base_fail_rate 重解为 -ln(0.835)/2.0
+# = 0.0902 才让基线标准档仍是 83.5%。这里断言「真源的值与 GDD 里写的串一致」，
+# 数值本身改了就改 GDD 的那句，而不是改这里的魔数。
+_fr_str = f"{float(base_fail_rate):.4f}".rstrip("0")
+checks.append((f"基础失败率 {_fr_str}",
+               f"{base_fail_rate}/h" in gdd or f"{float(base_fail_rate):g}/h" in gdd,
                f"真源 {base_fail_rate}"))
 
 # --- 四选一参数 ---

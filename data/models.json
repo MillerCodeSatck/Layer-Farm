@@ -1,8 +1,9 @@
 {
   "_doc": "打印物（模型）表（S0 / G9；S5 扩到 10 行）。表内每一行是**某个模型数值的唯一出处**。原来 balance_p1.json 的 model 是单个对象，装不下 S5 的 10 个模型。",
-  "_doc_fields": "layers / seconds_per_layer 决定整单时长，是 83.5% 判据的输入，所以必须留在 JSON（模拟器读不到 .tres）。演出用的 area_curve / supports_from/to 仍住在 data/prototype/model_*.tres。",
+  "_doc_fields": "**layers 决定「要做多少层」**（是模型的属性），**每层秒数住在 data/printers.json 的 seconds_per_layer**（是机型的属性）。整单时长 = layers × 机型 seconds_per_layer / base_speed —— 时长随**层数**和**机型**两个维度变，所以换台快机器真的能省时间。这就是 models.json 里没有 seconds_per_layer 的原因。演出用的 area_curve / supports_from/to 仍住在 data/prototype/model_*.tres。",
   "_doc_supports_removal": "supports_removal 是后处理难度 1—5。它现在只在演出侧用到，但 S4 的后处理结算要按它折算合格率，而模拟器也要读它做「后处理台」估算，故一并放进表里当唯一出处。",
-  "_doc_s5_constraint": "S5 加 10 行，但 **layers × seconds_per_layer 必须恒为 10800**（= 3.0h × 3600）。原因是 base_fail_rate 是**机型级**的（只有 3 个数字），而 p1_tier_sim.py 对每个「机型 × 模型」组合都断言标准档完成率 ≈ 83.5%：exp(-base_fail_rate × hours)。hours 若随模型变，83.5% 就不成立。所以 layers 用 .3mf 真实层数（22—1226），seconds_per_layer = 10800 / layers。",
+  "_doc_s5_constraint": "== S5 的旧约束已废弃（2026-12-20）==\n旧写法是 layers × seconds_per_layer 恒为 10800（= 3.0h），代价是 seconds_per_layer 跨 55 倍（8.81—490.91），且它本来不是模型的属性。现在 seconds_per_layer 搬到 printers.json、每台机 40 秒/层，时长 = layers × 40 / base_speed。**每台机每个模型的「标准档完成率 ≈ 83.5%」这条现已不成立**（时长随层数变了：13.6h 的手办在入门机上是 44.2%）——那是旧约束的产物，见 _doc_cost_pricing。",
+  "_doc_cost_pricing": "== reward_base 是「成本导向定价」（2026-12-20）==\n**成本**（基准机 = 入门机 p1_benchtop，每层 40s，base_speed 1.0，fail_rate 0.0902）：\n    期望耗时 eh = (h + 0.25h) / P − 0.25h      （h = layers × 40 / 3600，P = e^(−0.0902 × h)）\n    成本 = (1/P − 1) × 120  +  eh × 60\n         = 失败料费（每次失败 1 卷，期望 1/P−1 次，项目既有 --loss filament 口径）\n         + 时间机会成本（60 元/h）\n**定价** = 成本 × (1 + m)，m 按订单类型（order_def.gd 的 tag → client_type 推断）：\n    散客 TRADE（无 tag）        m = 0%      （区间 −2% ~ +2%）\n    企业 ENTERPRISE（bulk）     m = +4.5%   （区间 +3% ~ +6%）\n    精细 CRAFTSMAN（fine/bronze）m = +11%    （区间 +7% ~ +15%）\n取区间中值作为 reward_base。所以「价格 = 成本 × (1 ± 波动)」——**价格随时长走**：\n徽章 0.24h → 18 元；手办 13.62h → 3462 元。改任何相关数字（layers / seconds_per_layer / base_fail_rate / 料价 / 时薪）都要重算这张表的 reward_base。",
   "_doc_demand": "demand_by_phase 是**模型自己**的 4 相位热度（淡季 / 平季 / 旺季 / 爆款季）。S5 判据「需求轮转后最优模型发生变化」只有在 demand 是模型级、且各模型峰相位不同时才可能成立——原来把它当全局标量乘在收益上，argmax 恒定不变（和 S1 的收益只有一个变量是同一类病）。",
   "_doc_order_fields": "reward_base / deadline_h / early_bonus_per_hour 是**订单口径**（GDD §6.1 的 orders 字段）。S5 把订单绑到模型上（订单选择 = 选哪个模型的单），所以这些字段跟着模型行一起住在表里，不走 order_def.gd 的 presets（那是 3 张原型单，仍保留作兜底）。",
   "_doc_tags": "required_tags 是工艺标签（S1 引入），只有机型 tags 全满足才接得下；不满足按 OrderDef.OFF_SPEC_PAY_RATIO = 0.25 压价，超时再乘 0.35。3 台机的标签见 data/printers.json。",
@@ -11,122 +12,180 @@
       "id": "p1_dragon_figurine",
       "display_name": "龙形摆件",
       "layers": 180,
-      "seconds_per_layer": 60.0,
       "supports_removal": 3,
       "required_tags": [],
-      "reward_base": 180,
+      "reward_base": 170,
       "deadline_h": 4.0,
-      "early_bonus_per_hour": 0.10,
-      "demand_by_phase": [2.032, 1.0, 1.0, 1.0]
+      "early_bonus_per_hour": 0.1,
+      "demand_by_phase": [
+        2.032,
+        1.0,
+        1.0,
+        1.0
+      ]
     },
     {
       "id": "p1_delta_badge",
       "display_name": "三角洲徽章",
       "layers": 22,
-      "seconds_per_layer": 490.9091,
       "supports_removal": 1,
       "required_tags": [],
-      "reward_base": 90,
+      "reward_base": 18,
       "deadline_h": 4.5,
       "early_bonus_per_hour": 0.05,
-      "demand_by_phase": [1.0, 3.888, 1.0, 1.0]
+      "demand_by_phase": [
+        1.0,
+        3.888,
+        1.0,
+        1.0
+      ]
     },
     {
       "id": "p1_star_fidget",
       "display_name": "星形解压玩具",
       "layers": 483,
-      "seconds_per_layer": 22.3602,
       "supports_removal": 2,
-      "required_tags": ["fdm"],
-      "reward_base": 260,
+      "required_tags": [
+        "fdm"
+      ],
+      "reward_base": 607,
       "deadline_h": 3.0,
       "early_bonus_per_hour": 0.12,
-      "demand_by_phase": [1.0, 1.0, 1.661, 1.0]
+      "demand_by_phase": [
+        1.0,
+        1.0,
+        1.661,
+        1.0
+      ]
     },
     {
       "id": "p1_nunchaku",
       "display_name": "双截棍",
       "layers": 727,
-      "seconds_per_layer": 14.8556,
       "supports_removal": 3,
-      "required_tags": ["fdm", "bulk"],
-      "reward_base": 340,
+      "required_tags": [
+        "fdm",
+        "bulk"
+      ],
+      "reward_base": 1201,
       "deadline_h": 3.2,
       "early_bonus_per_hour": 0.15,
-      "demand_by_phase": [1.0, 1.0, 1.0, 1.043]
+      "demand_by_phase": [
+        1.0,
+        1.0,
+        1.0,
+        1.043
+      ]
     },
     {
       "id": "p1_slider_gadget",
       "display_name": "滑动变祖器",
       "layers": 915,
-      "seconds_per_layer": 11.8033,
       "supports_removal": 4,
-      "required_tags": ["fdm"],
-      "reward_base": 300,
+      "required_tags": [
+        "fdm"
+      ],
+      "reward_base": 1729,
       "deadline_h": 2.6,
-      "early_bonus_per_hour": 0.10,
-      "demand_by_phase": [1.451, 1.0, 1.0, 1.0]
+      "early_bonus_per_hour": 0.1,
+      "demand_by_phase": [
+        1.451,
+        1.0,
+        1.0,
+        1.0
+      ]
     },
     {
       "id": "p2_whale_mascot",
       "display_name": "鲸鱼娘叠色",
       "layers": 329,
-      "seconds_per_layer": 32.8267,
       "supports_removal": 1,
-      "required_tags": ["resin", "fine"],
-      "reward_base": 420,
+      "required_tags": [
+        "resin",
+        "fine"
+      ],
+      "reward_base": 397,
       "deadline_h": 2.0,
-      "early_bonus_per_hour": 0.20,
-      "demand_by_phase": [1.0, 3.798, 1.0, 1.0]
+      "early_bonus_per_hour": 0.2,
+      "demand_by_phase": [
+        1.0,
+        3.798,
+        1.0,
+        1.0
+      ]
     },
     {
       "id": "p3_goddess_figure",
       "display_name": "云海青娥手办",
       "layers": 1226,
-      "seconds_per_layer": 8.8091,
       "supports_removal": 5,
-      "required_tags": ["resin", "fine"],
-      "reward_base": 620,
+      "required_tags": [
+        "resin",
+        "fine"
+      ],
+      "reward_base": 3462,
       "deadline_h": 1.8,
-      "early_bonus_per_hour": 0.20,
-      "demand_by_phase": [1.0, 1.0, 3.02, 1.0]
+      "early_bonus_per_hour": 0.2,
+      "demand_by_phase": [
+        1.0,
+        1.0,
+        3.02,
+        1.0
+      ]
     },
     {
       "id": "p2_bronze_medal",
       "display_name": "铜质奖章",
       "layers": 200,
-      "seconds_per_layer": 54.0,
       "supports_removal": 1,
-      "required_tags": ["bronze"],
-      "reward_base": 150,
+      "required_tags": [
+        "bronze"
+      ],
+      "reward_base": 214,
       "deadline_h": 4.0,
-      "early_bonus_per_hour": 0.10,
-      "demand_by_phase": [1.0, 1.0, 1.0, 2.940]
+      "early_bonus_per_hour": 0.1,
+      "demand_by_phase": [
+        1.0,
+        1.0,
+        1.0,
+        2.94
+      ]
     },
     {
       "id": "p2_gear_bracket",
       "display_name": "齿轮支架",
       "layers": 400,
-      "seconds_per_layer": 27.0,
       "supports_removal": 2,
-      "required_tags": ["bulk"],
-      "reward_base": 320,
+      "required_tags": [
+        "bulk"
+      ],
+      "reward_base": 486,
       "deadline_h": 3.0,
       "early_bonus_per_hour": 0.08,
-      "demand_by_phase": [1.295, 1.0, 1.0, 1.0]
+      "demand_by_phase": [
+        1.295,
+        1.0,
+        1.0,
+        1.0
+      ]
     },
     {
       "id": "p3_mini_portrait",
       "display_name": "迷你肖像",
       "layers": 600,
-      "seconds_per_layer": 18.0,
       "supports_removal": 2,
-      "required_tags": ["fine"],
-      "reward_base": 480,
+      "required_tags": [
+        "fine"
+      ],
+      "reward_base": 934,
       "deadline_h": 2.4,
       "early_bonus_per_hour": 0.18,
-      "demand_by_phase": [1.0, 3.828, 1.0, 1.0]
+      "demand_by_phase": [
+        1.0,
+        3.828,
+        1.0,
+        1.0
+      ]
     }
   ]
 }
-

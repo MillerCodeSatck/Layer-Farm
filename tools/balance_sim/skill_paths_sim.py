@@ -18,7 +18,7 @@ S5 的教训：`demand_by_phase` 原来写成全局标量，argmax 恒定 → �
 
 == 口径（与 demand_matrix_sim.py / printer_niche_sim.py 同一套）==
 
-    整单钟表时长  hours  = (layers * seconds_per_layer / 3600) / 机型速度 / 档位速度
+    整单钟表时长  hours  = (layers * 机型 seconds_per_layer / 3600) / 机型速度 / 档位速度
     完成率        p      = e^(-基础失效率 * 机型失效率倍率 * 档位失败倍率 * hours)
     期望耗时      eh     = (hours + 恢复空窗)/p - 恢复空窗
     按期收益      payoff = reward + reward*early*(deadline - eh)   [按期]
@@ -68,13 +68,14 @@ def fits(model: dict, printer: dict) -> bool:
     return all(t in have for t in need)
 
 
-def model_hours(model: dict, printer_speed: float, tier_speed: float) -> float:
-    base_h = float(model["layers"]) * float(model["seconds_per_layer"]) / 3600.0
-    return base_h / printer_speed / tier_speed
+def model_hours(model: dict, printer: dict, tier_speed: float) -> float:
+    """整单时长：层数（模型）× 每层秒（机型）/ 机型速度 / 档位速度。"""
+    return float(model["layers"]) * float(printer["seconds_per_layer"]) \
+        / float(printer["base_speed"]) / tier_speed / 3600.0
 
 
 def expected_hours(model: dict, printer: dict, tier: dict, fail_mult: float = 1.0) -> float:
-    h = model_hours(model, float(printer["base_speed"]), float(tier["speed"]))
+    h = model_hours(model, printer, float(tier["speed"]))
     p = math.exp(-float(printer["base_fail_rate"]) * fail_mult
                  * float(tier["failure"]) * h)
     if p <= 1e-9:

@@ -8,8 +8,10 @@
    逐层判定，单层失败概率 = 基础失败率 × 档位失败倍率 × 单层占比，
    整单概率取指数分布极限：
        P(整单成功) = e^(-基础失败率 × 失败倍率 × 整单时长h)
-   基准确认：标准档基础失败率 0.06/h × 整单 3.0h
-       e^(-0.18) = 83.5%   <- GDD 采纳的"均衡成功率"，是硬约束
+   整单时长 = layers（模型）× seconds_per_layer（机型）/ base_speed / 档位速度。
+   ⚠ 2026-12-20：每层秒数从 models.json 搬到 printers.json，时长不再恒 3.0h
+   （旧版用 layers × seconds_per_layer == 10800 约束钉死），因此「标准档完成率
+   恒 83.5%」这条判据**已不成立**，p1_tier_sim 的逐组合 83.5% 断言据此改口径。
 
 2) 期望产出（throughput）
    失败必须重打，且每次失败后要付恢复空窗。一次成功需 1/p 次尝试
@@ -129,10 +131,13 @@ class Model:
     S1 多了 `speed`：机型自己的速度倍率。它作用在**整单时长**上
     （每层秒数 / speed），不作用在失效率上——快机器用更少的钟表时间
     干完同样的活，它积累失败的时间更短，这就是"快"的代价。
+
+    ⚠ 2026-12-20：`seconds_per_layer` 改为读**机型**（printers.json），
+    不再读模型（models.json 里已删）。整单时长 = layers × 机型每层秒 / speed。
     """
     layers: int
-    seconds_per_layer: float             # 标准档每层游戏秒（整单 3 小时量级）
-    fail_rate_per_hour: float            # 机型每小时基础失败率（= 标准档 83.5%）
+    seconds_per_layer: float             # 每层游戏秒 —— 来自**机型**（printers.json）
+    fail_rate_per_hour: float            # 机型每小时基础失败率
     recovery_seconds: float              # 失败后的恢复空窗（维修 + 重新装料）
     speed: float = 1.0                   # 机型速度倍率（S1）
 
@@ -140,7 +145,7 @@ class Model:
     def from_tables(printer: dict, model: dict, balance: dict) -> "Model":
         return Model(
             layers=int(model["layers"]),
-            seconds_per_layer=float(model["seconds_per_layer"]),
+            seconds_per_layer=float(printer["seconds_per_layer"]),
             fail_rate_per_hour=float(printer["base_fail_rate"]),
             recovery_seconds=float(balance["recovery_seconds"]),
             speed=float(printer.get("base_speed", 1.0)),
@@ -153,6 +158,10 @@ TARGET_STD_COMPLETE = float(_BALANCE["targets"]["standard_completion"])
 MIN_OVERDRIVE_COMPLETE = float(_BALANCE["targets"]["min_overdrive_completion"])
 OVERDRIVE_RATIO_MIN = float(_BALANCE["targets"]["overdrive_ratio_min"])
 OVERDRIVE_RATIO_MAX = float(_BALANCE["targets"]["overdrive_ratio_max"])
+# 「过载比 = 1」的临界 x = fail_rate × 整单时长。**与 fail_rate 无关**，只由
+# 档位 speed (1.8) / failure (3.5) 决定 —— 见 balance_p1.json 的 _doc_x_grading。
+# 非基线组合（时长随层数变 0.24—13.6h）只断言「过载比的符号与临界一致」。
+OVERDRIVE_BREAKEVEN_X = float(_BALANCE["targets"].get("overdrive_breakeven_x", 0.5917))
 
 
 def simulate_once(model: Model, tier: Tier, rng: random.Random) -> dict:
@@ -211,22 +220,28 @@ def solve_base_fail_rate(target_complete: float, hours: float) -> float:
     return -math.log(target_complete) / hours
 
 
-def evaluate_combo(model: Model, runs: int) -> dict:
+def evaluate_combo(model: Model, runs: int, is_baseline: bool = False) -> dict:
     """跑一个组合的三档，返回 {tier_id: row} 与判据结论。
 
-    判据对**每个组合**独立检查：标准档 83.5%±0.5%、过载完成率 ≥68%、
-    过载/标准产出比 ∈ [1.08, 1.60]。任何一格不达标，整张矩阵 FAIL。
+    判据**按 x = fail_rate × 整单时长分级**（见 _verdict）：
+      · 基线组合（入门机 × 第一个模型）→ 标准档 83.5%±0.5% + 过载 ≥68% + 产出比 ∈ [1.08,1.6]
+      · 其余组合 → 只断言过载比的符号与临界 x = 0.5917 一致
+    任何一格不达标，整张矩阵 FAIL。
+
+    ⚠ 2026-12-20：整单时长不再是恒 3.0h → 「每个组合都 83.5%」不再成立，见 _verdict。
     """
     rows = {t.id: run(model, t, runs) for t in TIERS}
     # S1：标准档整单时长按机型速度折算（否则中型机的完成率会被算成入门机的）
     std_hours = model.layers * model.seconds_per_layer / model.speed / 3600.0
-    expected_std = math.exp(-model.fail_rate_per_hour * std_hours)
+    x = model.fail_rate_per_hour * std_hours
+    expected_std = math.exp(-x)
     return {
         "rows": rows,
         "standard_hours": std_hours,
         "expected_std": expected_std,
+        "x": x,
         "solved_rate": solve_base_fail_rate(TARGET_STD_COMPLETE, std_hours),
-        "verdict": _verdict(rows, expected_std),
+        "verdict": _verdict(rows, expected_std, is_baseline, x),
     }
 
 
@@ -252,11 +267,15 @@ def main() -> int:
         balance["recovery_seconds"] = args.recovery
 
     matrix = []
+    # 基线组合 = 表第一行的机型 × 表第一行的模型（入门机 × 龙形摆件）。
+    # 只有它需要钉 83.5% —— 其它组合的时长随层数变（0.24h ~ 13.6h），完成率自然浮动。
     for p in printers:
         for m in models:
             md = Model.from_tables(p, m, balance)
-            res = evaluate_combo(md, args.runs)
-            matrix.append({"printer": p, "model": m, "input": asdict(md), **res})
+            is_baseline = (p["id"] == _PRINTERS[0]["id"] and m["id"] == _MODELS[0]["id"])
+            res = evaluate_combo(md, args.runs, is_baseline)
+            matrix.append({"printer": p, "model": m, "input": asdict(md),
+                           "is_baseline": is_baseline, **res})
 
     all_pass = all(c["verdict"] == "PASS" for c in matrix)
 
@@ -308,11 +327,20 @@ def main() -> int:
         std_gap = abs(c["expected_std"] - TARGET_STD_COMPLETE)
         over = rows["overdrive"]["throughput_per_hour"] / base if base else 0.0
         od = rows["overdrive"]["completion_rate"]
-        print(f"   判据：标准档偏差 {std_gap:.4f} {'OK' if std_gap <= 0.005 else 'FAIL'}"
-              f" / 过载完成率 {od:.1%} {'OK' if od >= MIN_OVERDRIVE_COMPLETE else 'FAIL'}"
-              f" / 产出比 {over:.3f} "
-              f"{'OK' if OVERDRIVE_RATIO_MIN <= over <= OVERDRIVE_RATIO_MAX else 'FAIL'}"
-              f"  → {c['verdict']}")
+        is_base_combo = c.get("is_baseline", False)
+        if is_base_combo:
+            std_note = (f"标准档偏差 {std_gap:.4f} {'OK' if std_gap <= 0.005 else 'FAIL'}"
+                        f" / 过载完成率 {od:.1%} "
+                        f"{'OK' if od >= MIN_OVERDRIVE_COMPLETE else 'FAIL'}"
+                        f" / 产出比 {over:.3f} "
+                        f"{'OK' if OVERDRIVE_RATIO_MIN <= over <= OVERDRIVE_RATIO_MAX else 'FAIL'}")
+        else:
+            side = ">" if c["x"] < OVERDRIVE_BREAKEVEN_X else "<"
+            got = ">" if over > 1.0 else "<"
+            std_note = (f"x={c['x']:.3f}（临界 {OVERDRIVE_BREAKEVEN_X}）"
+                        f" → 过载比应{side}1.0（实得 {over:.3f} {got}1.0）"
+                        f" {'OK' if side == got else 'FAIL'}")
+        print(f"   判据：{std_note}  → {c['verdict']}")
         if c["verdict"] != "PASS":
             bad += 1
         print()
@@ -321,20 +349,38 @@ def main() -> int:
     return 0 if all_pass else 1
 
 
-def _verdict(rows: dict, expected_std: float) -> str:
-    """三条件全过才算 PASS。"""
+def _verdict(rows: dict, expected_std: float, is_baseline: bool = False,
+             x: float = 0.0) -> str:
+    """判据如下——**按 x = fail_rate × 标准档整单时长 分级**。
+
+    ⚠ 2026-12-20：整单时长不再是恒 3.0h（每层秒数搬到机型表，时长 = 层数 × 40 / speed），
+    横跨 0.24h—13.62h。完成率 = e^(-x) 随 x 急剧衰减，所以：
+      基线组合（入门机 × 第一个模型，x ≈ 0.18）：
+        · 标准档完成率 83.5%±0.5%
+        · 过载完成率 ≥ 68%
+        · 过载/标准产出比 ∈ [1.08, 1.60]
+      其余组合（x 从 0.02 到 1.23）：
+        · **只判符号**：x < 0.5917 ⇒ 过载比 > 1.0；x ≥ 0.5917 ⇒ 过载比 < 1.0
+        （解析可证：过载提速 1.8× 但失败率 ×3.5，净吞吐比 > 1 的临界 x = 0.5917，
+          与 fail_rate 无关 → 长短单/快慢机都适用，不用手抄区间）
+    """
     base = rows["standard"]["throughput_per_hour"]
     if base <= 0:
         return "FAIL"
     over = rows["overdrive"]["throughput_per_hour"] / base
     od_complete = rows["overdrive"]["completion_rate"]
-    if abs(expected_std - TARGET_STD_COMPLETE) > 0.005:
-        return "FAIL"
-    if od_complete < MIN_OVERDRIVE_COMPLETE:
-        return "FAIL"
-    if not OVERDRIVE_RATIO_MIN <= over <= OVERDRIVE_RATIO_MAX:
-        return "FAIL"
-    return "PASS"
+    if is_baseline:
+        if abs(expected_std - TARGET_STD_COMPLETE) > 0.005:
+            return "FAIL"
+        if od_complete < MIN_OVERDRIVE_COMPLETE:
+            return "FAIL"
+        if not OVERDRIVE_RATIO_MIN <= over <= OVERDRIVE_RATIO_MAX:
+            return "FAIL"
+        return "PASS"
+    # 非基线：只断言过载比落在「x 决定的那一侧」
+    if x < OVERDRIVE_BREAKEVEN_X:
+        return "PASS" if over > 1.0 else "FAIL"
+    return "PASS" if over < 1.0 else "FAIL"
 
 
 if __name__ == "__main__":

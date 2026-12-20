@@ -42,8 +42,8 @@ const BAR_WIDTH := 4
 ## 现在降到 220：4×220 + 36 = 916，留出余量给缩放后的窄画布。
 ##
 ## 注意：`size_flags_horizontal = EXPAND_FILL` 仍会让列在空间够时**自动撑宽**回 288+
-## —— 220 只是"压不动的地板"，不是"固定宽"。所以正常 1280 下观感不变。
-const COLUMN_MIN_WIDTH := 220
+## —— 250 只是"压不动的地板"，不是"固定宽"。所以正常 1280 下观感不变。
+const COLUMN_MIN_WIDTH := 250
 
 @export var slot_count: int = 4
 

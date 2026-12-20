@@ -2,8 +2,12 @@
 ## 打印物（模型）定义（GDD §6.1）。对应 data/models.json 的单条记录。
 ##
 ## == S0：数值字段改为属性投影（G9）==
-## `layers` / `seconds_per_layer` 决定整单时长，也就是 83.5% 判据的输入；
+## `layers` 决定「要做多少层」（模型属性）；每层秒数住在 `data/printers.json`
+## （机型属性）—— 时长 = layers × 机型 seconds_per_layer / base_speed。
 ## 模拟器读不到 .tres，所以真源是 `data/models.json` 里本模型那一行。
+##
+## ⚠ 2026-12-20：`seconds_per_layer` 已从本类**移除**（它从来不是模型属性）。
+## 要用它请 `Balance.printer_seconds_per_layer(printer_id)`。
 ##
 ## 原先这三个字段是 `@export` 的**独立存储**，值与 JSON 各存一份，靠
 ## `--verify-balance-parity` 比对"两边是否相等"。S0 把它们改成投影之后，
@@ -27,11 +31,6 @@ extends Resource
 var layers: int:
 	get:
 		return Balance.model_layers(id)
-
-## 每层游戏秒数（标准档 1.0×）。60 = 1 游戏秒代表 1 分钟农场时间。
-var seconds_per_layer: float:
-	get:
-		return Balance.model_seconds_per_layer(id)
 
 ## 后处理难度 1-5（S4 按它折算合格率）
 var supports_removal: int:

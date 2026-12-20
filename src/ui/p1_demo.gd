@@ -536,9 +536,12 @@ func _begin_postproc() -> void:
 ## 没解决 **UI 在它上面** 这一层；现在 put 到 layer=100，画和鼠标都在 UI 之上。
 ## （同 `--postproc-spike` 可玩入口的做法，见 `p1_verify._run_postproc_spike()`。）
 ##
-## 另外，面板仍用 `fit_to_viewport()` 显式设 size（不靠 anchors）：挂在 CanvasLayer
-## 下虽然可以 `set_anchors_and_offsets_preset(PRESET_FULL_RECT)`，但保持
-## `PostProcSpike` 自己的尺寸策略更稳（`_ready` 会调 `fit_to_viewport()`）。
+## == 现在面板摆进 RenderSlot（与模型同一个位置） ==
+## 原来是全屏覆盖层（`fit_to_viewport()`），整块底色盖住整个界面——
+## 玩家拆支撑时看不到打印机/订单/耗材。现在改成 `fit_to_rect(render_slot rect)`：
+## 面板只占右侧渲染区那一格，其余 UI 照常可见。
+## 尺寸/位置仍由 `PostProcSpike` 自己设（不靠 anchors：CanvasLayer 不是 Control，
+## anchors 算不出 RenderSlot 的几何——见 `fit_to_rect` 的说明）。
 func _open_postproc_panel(difficulty: int) -> void:
 	_close_postproc_panel()
 	# 置顶 canvas 层：layer 100 >> UI 的 layer 1（越大的层越靠上、越先收鼠标）。
@@ -550,7 +553,10 @@ func _open_postproc_panel(difficulty: int) -> void:
 	var panel := PostProcSpike.new()
 	panel.one_shot = true
 	layer.add_child(panel)
-	panel.fit_to_viewport()
+	# 面板摆进 **RenderSlot**（与 2.5D 模型 / 打印机同一个位置），不再铺满整个视口。
+	# 尺寸/位置要在 `begin_one_shot` 之前设好：`begin_one_shot` 会调 `_build_layout`，
+	# 而 `_build_layout` 按 `_panel_size` 排格子——顺序反了格子还按兜底 720×420 摆。
+	panel.fit_to_rect(_render_slot_rect_in_layer(layer))
 	panel.begin_one_shot(difficulty)
 	panel.item_finished.connect(_on_postproc_item_finished)
 	_postproc_panel = panel
@@ -558,6 +564,45 @@ func _open_postproc_panel(difficulty: int) -> void:
 	_last_settlement_text = ""
 	_last_outcome_text = "后处理：点掉全部支撑组（同色一组），误击率 > 30%% 会报废重来"
 	_refresh_status()
+
+
+## 把 RenderSlot 的矩形换算成**面板自己那个 CanvasLayer 的坐标**。
+##
+## == 为什么需要换算 ==
+## `_render_slot.get_global_rect()` 拿到的是 **UI CanvasLayer（layer 1）坐标系**下的
+## 矩形；而面板挂在 `PostProcLayer`（layer 100）下，两层的 canvas transform 不同
+## （layer 1 可能有自己的 offset/scale，尤其窗口缩放时）。
+## 直接把 UI 层的坐标塞给面板 → 面板错位（和 `_layout_render_slot` 当年踩的坑同款）。
+##
+## 换算方式：把矩形从「画布坐标」转成「视口坐标」再转成面板层的画布坐标——
+## 与 `_layout_render_slot` 里 `- canvas_transform.affine_inverse().origin` 同一个口径，
+## 只是方向反过来（那里是把视口坐标转成画布坐标）。
+##
+## 兜底：布局还没算完时 `_render_slot.size` 是 (0,0)（首帧 / headless 早期），
+## 此时退回整个视口——面板至少能被看见（不会 size=0 导致点不动，门禁 `--verify-postproc-flow`
+## 的 ②b 断言「size 非 0」也靠这条兜底）。
+func _render_slot_rect_in_layer(layer: CanvasLayer) -> Rect2:
+	if _render_slot != null:
+		var slot_rect := _render_slot.get_global_rect()
+		if slot_rect.size.x >= 1.0 and slot_rect.size.y >= 1.0:
+			# UI 层坐标 → 视口坐标：乘上 UI 层的 final transform。
+			# ⚠ CanvasLayer **没有** canvas_transform（那是 CanvasItem 的属性）——
+			# 用 get_final_transform() 才是 CanvasLayer 的正确 API。踩过一次：
+			# 「Invalid access to property or key 'canvas_transform' on a CanvasLayer」。
+			# 用完整的 2D 仿射变换（不是只取 .origin 加减），这样将来给 UI 层加
+			# offset / scale / rotation 也不会算错。
+			var ui_layer_node := get_node_or_null("UI")
+			var viewport_rect := slot_rect
+			if ui_layer_node is CanvasLayer:
+				viewport_rect = (ui_layer_node as CanvasLayer).get_final_transform() * slot_rect
+			# 视口坐标 → 目标层（面板层）画布坐标：乘目标层 final transform 的逆。
+			var target_inv: Transform2D = layer.get_final_transform().affine_inverse()
+			return target_inv * viewport_rect
+	# 兜底：视口整块（不让面板变成 0 尺寸）。
+	var vp := get_viewport()
+	if vp != null:
+		return Rect2(Vector2.ZERO, vp.get_visible_rect().size)
+	return Rect2(Vector2.ZERO, Vector2(PostProcSpike.PANEL_W, PostProcSpike.PANEL_H))
 
 
 ## S4：拆完一件 → 收面板 → `finish_postproc()` → **一步附加判定（质检）** → 才真正结算。
@@ -1877,6 +1922,14 @@ var _auto_action: String:
 
 
 func _process(delta: float) -> void:
+	# 拆支撑面板在 RenderSlot 里：窗口缩放 / 布局变化后 RenderSlot 的几何会变，
+	# 面板得跟着挪（否则它会停在旧位置 / 压到别的 UI 上）。每帧重算很便宜
+	# （只是一次 get_global_rect + 一次 fit_to_rect），且只在面板存在时做。
+	if _postproc_panel != null and is_instance_valid(_postproc_panel) \
+			and _postproc_layer != null and is_instance_valid(_postproc_layer):
+		var want := _render_slot_rect_in_layer(_postproc_layer)
+		if not _postproc_panel.get_rect().is_equal_approx(want):
+			_postproc_panel.fit_to_rect(want)
 	# 结算文字到点自动消失，否则它会一直挂着，看起来像"同时有两个订单"
 	if _settlement_ttl > 0.0:
 		_settlement_ttl = maxf(0.0, _settlement_ttl - delta)
