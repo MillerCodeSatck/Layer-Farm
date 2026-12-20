@@ -127,6 +127,23 @@ func _model_height_px() -> float:
 	return LAYER_HEIGHT_PX * float(_total_layers())
 
 
+## 当前**已打**层数：与 `_draw()` 里 `solid_layers = int(progress * total)` 同一口径。
+func _solid_layers() -> int:
+	return clampi(int(progress * float(_total_layers())), 0, _total_layers())
+
+
+## 当前**已打高度**（像素）——打印过程中实时变化，用来算「随时变化的缩放」。
+##
+## 用户 2026-12-20：「缩放是根据模型高度随时变化的」→ 按**当前已打出来的高度**
+## 求 scale（不按总层数），这样屏幕上「已经打出来的部分」始终占槽的 ~75%，
+## 模型往上长的时候 scale 慢慢变小、看上去像在打印机里真的长出来。
+##
+## 进度 0 时 solid_layers=0 → 用 1 层兜底（此时 `_draw_solid(0)` 画不出东西，
+## 但底板仍画 → 用 1 层算出来的 scale 是「底板刚好铺满槽」那个尺寸，合理）。
+func _printed_height_px() -> float:
+	return LAYER_HEIGHT_PX * float(maxi(1, _solid_layers()))
+
+
 ## 栏位能容纳模型时放大到几何允许的最大值 ×SCALE_FILL（75%）；装不下时必须缩小。
 ##
 ## == 为什么下限从 1.0 改成 0.2 ==
@@ -160,10 +177,17 @@ func _model_height_px() -> float:
 func _region_scale() -> float:
 	if region.size.y <= 1.0:
 		return 1.0
-	var need := _model_height_px()
+	# ⚠ 高度用**当前已打高度**（不是总高）——用户：「缩放是根据模型高度随时变化的」。
+	# 打印过程中每次 progress 变化都重算（见 `set_print_state`），已打部分始终占 75%。
+	# 进度 0 时用 1 层兜底（底板仍要画）。
+	var need := _printed_height_px()
 	if need <= 1.0:
 		return 1.0
 	_ensure_model_cache()
+	# 进度 0 兜底：1 层也算「顶面 cap」的位置。用 solid_layers 算 top_i ，
+	# 但 0 层时 top_i = -1 → 取 0（与 `_draw_top_cap` 的 `solid_layers <= 0` 提前
+	# return 一致，此时根本没有 top cap，取 0 不影响结果）。
+	var top_i := maxi(0, _solid_layers() - 1)
 	# 最宽层半径（未缩放，单位像素）。`_cache_radii` 是预计算表，直接扫一遍
 	# 比旧版 `_radius_at(k/total)` 的插值采样更准（旧版 k+=3 可能漏掉最宽处）。
 	var max_r := 0.0
@@ -173,14 +197,15 @@ func _region_scale() -> float:
 		max_r = _radius_at_raw(0.0, _cache_curve)
 	# —— 未缩放包围盒 ——
 	# 水平：底板矩形宽 BED_SIZE 是固定 260，模型最宽处是 2×max_r；取较大者。
+	# （宽度按全模型最宽算 —— 用户只要求「高度随时变」，宽度不变。）
 	var span_x := maxf(BED_SIZE, max_r * 2.0)
-	# 垂直：从底板矩形下沿（+BED_SIZE×ISO_SQUASH×0.5）到模型顶端。
-	# 顶端 = 最顶层（total-1）的椭圆中心 - 顶面 cap 的 y 半径（向上凸）。
-	var top_r := _radius_at_raw(float(maxi(0, _cache_layers - 1)) / float(maxi(1, _cache_layers)), _cache_curve)
-	# `_model_height_px()` 是 LAYER_HEIGHT_PX × total，比最顶层中心高一层 —
+	# 垂直：从底板矩形下沿（+BED_SIZE×ISO_SQUASH×0.5）到**已打部分**的顶端。
+	# 顶端 = 已打最高层（solid_layers-1）的椭圆中心 - 顶面 cap 的 y 半径（向上凸）。
+	var top_r := _radius_at_raw(float(mini(top_i, maxi(0, _cache_layers - 1))) / float(maxi(1, _cache_layers)), _cache_curve)
+	# `need` 是 LAYER_HEIGHT_PX × max(1, solid_layers)，比已打最高层中心高一层 —
 	# 已是保守的顶端（顶面 cap 的凸出不超过一层高度，除非模型顶端很粗：
 	# top_r×ISO_SQUASH 可能超过 1.55 → 用 max 取两者较大的那个）。
-	var span_y := maxf(need, float(maxi(0, _cache_layers - 1)) * LAYER_HEIGHT_PX + top_r * ISO_SQUASH)
+	var span_y := maxf(need, float(top_i) * LAYER_HEIGHT_PX + top_r * ISO_SQUASH)
 	span_y += BED_SIZE * ISO_SQUASH * 0.5   # 底板矩形下沿
 	# 极小的防描边留白（不再承担「给模型留生长余量」的职责——那是几何本身）。
 	# 4px：底板描边 2px + 抗锯齿边缘，够；再多就不是「最大」了。
@@ -209,9 +234,16 @@ func _debug_dump_layout() -> void:
 
 ## 供控制器在每帧调用
 func set_print_state(p_progress: float, p_tier: PrintSpeedTier, p_failed: bool) -> void:
+	var prev_solid := _solid_layers()
 	progress = clampf(p_progress, 0.0, 1.0)
 	tier = p_tier
 	failed = p_failed
+	# 用户 2026-12-20：「缩放是根据模型高度随时变化的」——已打高度变了就要重算
+	# scale 和 anchor（anchor 依赖 scale）。只在「已打层数」真的变了时才重算，
+	# 避免每帧无谓的几何计算（`_push_view_state` 每帧都调本函数）。
+	if _solid_layers() != prev_solid:
+		scale = Vector2.ONE * _region_scale()
+		position = _default_anchor()
 	queue_redraw()
 
 
