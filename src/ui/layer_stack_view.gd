@@ -40,6 +40,10 @@ const CAP_HALF_HEIGHT := 2.0
 ## 设计分辨率：headless / 最小窗口下 get_visible_rect() 可能极小（实测 64×64），
 ## 布局时取"实际视口"与"设计分辨率"的较大者，保证 anchor 始终落在合法区域。
 const DESIGN_RESOLUTION := Vector2(1280.0, 720.0)
+## 缩放时在 RenderSlot 四周留出的小缝（像素）。
+## 只为「不让描边/抗锯齿被槽边切掉」，不是设计余量——
+## 「不溢出的最大」意味着模型就该顶到这个缝为止。
+const REGION_PAD := 4.0
 
 @export var model_data: Resource
 
@@ -85,13 +89,16 @@ func _viewport_size() -> Vector2:
 
 ## 底板中心：由外部给的矩形决定；没给就退回旧的按比例猜。
 ##
-## 有矩形时：水平居中于矩形，垂直放在距底边 40px 处——
-## 给模型向上生长的空间，同时保证底板完全在栏内（不会掉出可视区）。
+## 有矩形时：水平居中于矩形，垂直放在「底板矩形下沿距槽底 = REGION_PAD」处。
+## **必须和 `_region_scale()` 用同一个 REGION_PAD** —— 否则「按几何求最大」的
+## 高度约束和实际摆放对不上：旧版这里硬编码 24，而 `_region_scale` 留的是
+## 40+40，实际顶/底间隙是「顶部 = 槽高-24-包围盒高」，两侧不对称，且如果
+## `_region_scale` 改成「恰好贴边(4px)」，底部的 24 就会让**顶端溢出 16px**。
 func _default_anchor() -> Vector2:
 	if region.size.x > 1.0 and region.size.y > 1.0:
 		# 底板半高也要跟着 scale 放大，否则放大后底板会压到栏位下沿之外
 		var s := _region_scale()
-		var bottom_margin := BED_SIZE * ISO_SQUASH * 0.5 * s + 24.0
+		var bottom_margin := BED_SIZE * ISO_SQUASH * 0.5 * s + REGION_PAD
 		return Vector2(region.get_center().x, region.end.y - bottom_margin)
 	var s2 := _viewport_size()
 	return Vector2(s2.x * 0.62, s2.y * 0.72)
@@ -113,7 +120,7 @@ func _model_height_px() -> float:
 	return LAYER_HEIGHT_PX * float(_total_layers())
 
 
-## 栏位能容纳模型时放大填满；**装不下时必须缩小**（S7 修）。
+## 栏位能容纳模型时**尽量放大**（几何允许的最大值）；装不下时必须缩小。
 ##
 ## == 为什么下限从 1.0 改成 0.2 ==
 ## 旧下限写死 1.0 的前提是「模型最多 180 层 → 279px 高」。S1 加入了 915 层的
@@ -123,10 +130,24 @@ func _model_height_px() -> float:
 ## （玩家看到的"打印出来一个大柱子"）。
 ## 缩小是把整个 Node2D 用 scale 等比缩（填充/层纹/走线一起缩），细节不丢。
 ##
-## 留白必须按缩放后的实际高度算："模型总高 × scale + 上下边距 <= 栏位高"。
-## 只减一个固定 padding 的话，90% 进度时模型顶端会顶穿栏位上沿、压到面板文字上。
+## == 2026-12：改成「按真实包围盒求几何上限」（用户要求：可变缩放，不溢出时最大）==
+## 旧版是：上限写死 1.6 + 用粗略的 `model_h` 当高度、采样半径当宽度、留白 80/40。
+## 这有两个毛病：
+##   ① **1.6 的人为上限**把小模型（180 层）卡在 1.6×，栏位明明还有大把空间
+##      （实测 RenderSlot 615×862、483 层的单 → 几何允许 ~1.0，但 180 层的单
+##      只用了槽的一半高度）。
+##   ② 高度只算 `model_h`，**没把底板（260×109 的矩形）和顶面 cap 算进去**——
+##      模型顶算「满」的时候，底板下沿已经压到下面去了；反过来，底板的 260 宽
+##      也没参与宽度约束（模型最宽处通常只有 ~156），窄栏位时左右会溢出。
 ##
-## 宽度也要限：模型的底宽 = curve[0] × BED_SIZE（缩放前 0.6 × 260 = 156px），
+## 现在：直接求「未缩放的绘制包围盒」，再让 scale × 包围盒 恰好塞进 region。
+## 包围盒口径（与 `_draw()` 的绘制一致）：
+##   · 水平：max(底板宽, 2×最宽层半径)
+##   · 垂直：底板矩形下沿 → 最顶层顶面 cap 上沿
+## 上限不再是常数 —— 上限 = 几何；下限 0.05 保留（栏位几乎被压没时的兜底）。
+## 留白常量 REGION_PAD（4px）只留一点防描边被切，不再拿它当「设计上限」。
+##
+## 宽度也要限：模型底宽 = curve[0] × BED_SIZE（未缩放 0.6 × 260 = 156px），
 ## 已经比"宽度够"的栏位小得多，所以通常不会触发；但栏位极窄（比如 400px 的
 ## RenderSlot 被其他列压到 150px）时它会成为主导约束，缺这一项会左右溢出。
 func _region_scale() -> float:
@@ -135,22 +156,35 @@ func _region_scale() -> float:
 	var need := _model_height_px()
 	if need <= 1.0:
 		return 1.0
-	# 上下各留 40px：顶部给自己留"还没打满"的余量，底部给底板留位置
-	var room := region.size.y - 80.0
-	var s_h := room / need
-	# 宽度约束：底宽（未缩放）+ 左右各 20px 边距要能放进栏位
-	var widest_r := 0.0
-	var k := 0
-	while k < maxi(1, _total_layers()):
-		widest_r = maxf(widest_r, _radius_at(float(k) / float(maxi(1, _total_layers()))))
-		k += 3
-	var w_need := widest_r * 2.0
-	var s_w := (region.size.x - 40.0) / maxf(1.0, w_need) if w_need > 1.0 else 1.6
-	# 下限 0.05：先给足空间——真正的约束是 s_h/s_w 自己（room/need），
-	# 只有当栏位几乎被压没时才会落到下限，此时 0.05 也能保证 1418px 的
-	# 长单还有 71px 高、不至于整块消失。
-	# 上限 1.6：小模型（279px）再放大就不像"在打印机里"了。
-	return clampf(minf(s_h, s_w), 0.05, 1.6)
+	_ensure_model_cache()
+	# 最宽层半径（未缩放，单位像素）。`_cache_radii` 是预计算表，直接扫一遍
+	# 比旧版 `_radius_at(k/total)` 的插值采样更准（旧版 k+=3 可能漏掉最宽处）。
+	var max_r := 0.0
+	for r in _cache_radii:
+		max_r = maxf(max_r, r)
+	if max_r <= 0.0:
+		max_r = _radius_at_raw(0.0, _cache_curve)
+	# —— 未缩放包围盒 ——
+	# 水平：底板矩形宽 BED_SIZE 是固定 260，模型最宽处是 2×max_r；取较大者。
+	var span_x := maxf(BED_SIZE, max_r * 2.0)
+	# 垂直：从底板矩形下沿（+BED_SIZE×ISO_SQUASH×0.5）到模型顶端。
+	# 顶端 = 最顶层（total-1）的椭圆中心 - 顶面 cap 的 y 半径（向上凸）。
+	var top_r := _radius_at_raw(float(maxi(0, _cache_layers - 1)) / float(maxi(1, _cache_layers)), _cache_curve)
+	# `_model_height_px()` 是 LAYER_HEIGHT_PX × total，比最顶层中心高一层 —
+	# 已是保守的顶端（顶面 cap 的凸出不超过一层高度，除非模型顶端很粗：
+	# top_r×ISO_SQUASH 可能超过 1.55 → 用 max 取两者较大的那个）。
+	var span_y := maxf(need, float(maxi(0, _cache_layers - 1)) * LAYER_HEIGHT_PX + top_r * ISO_SQUASH)
+	span_y += BED_SIZE * ISO_SQUASH * 0.5   # 底板矩形下沿
+	# 极小的防描边留白（不再承担「给模型留生长余量」的职责——那是几何本身）。
+	# 4px：底板描边 2px + 抗锯齿边缘，够；再多就不是「最大」了。
+	var avail_x := maxf(1.0, region.size.x - REGION_PAD * 2.0)
+	var avail_y := maxf(1.0, region.size.y - REGION_PAD * 2.0)
+	var s_h := avail_y / maxf(1.0, span_y)
+	var s_w := avail_x / maxf(1.0, span_x)
+	# 下限 0.05：栏位几乎被压没时的兜底（1418px 长单还剩 71px 高，不至于消失）。
+	# **没有上限**：几何允许多大就多大 —— 这就是「在不溢出的情况下最大」。
+	# （旧的 1.6 上限是设计偏好，已去掉。）
+	return maxf(minf(s_h, s_w), 0.05)
 
 
 func _on_viewport_resized() -> void:
