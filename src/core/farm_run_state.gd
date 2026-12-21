@@ -345,6 +345,24 @@ func accept_candidate(line: ProductionLine, model_id: StringName) -> bool:
 	return true
 
 
+## S8：从候选池里**取走**一张卡（不接到任何产线上）。
+##
+## == 为什么要把「取卡」与「接单」拆开 ==
+## 拖拽式接单的语义是：**候选池是牌堆，拖到机器 = 把这张牌放到那台机的
+## 订单列表**。牌堆里被拖走的那一张必须从池里消失（否则一张牌能被拖
+## 给三台机）。而 `accept_candidate` 的语义是「直接变成这台机正在打的单」
+## ——它同时设 `model_id` / `order` / `elapsed_h`，那是「接手开打」，
+## 不是「入队」。
+##
+## 两个语义现在都是合法路径：`accept_candidate` 留给「立即开打」的
+## 直接调用（Q/W/E 快捷键 / 门禁），`take_candidate` 给拖拽入队用。
+func take_candidate(model_id: StringName) -> bool:
+	if not candidates.has(model_id):
+		return false
+	candidates.erase(model_id)
+	return true
+
+
 ## 首次生成候选（开局/读档缺候选时）。
 func ensure_candidates(rng: RandomNumberGenerator) -> void:
 	if candidates.is_empty():

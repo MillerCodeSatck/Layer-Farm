@@ -473,14 +473,38 @@ func _verify_shop_runtime() -> void:
 		return
 
 	var line: ProductionLine = extras[0]
+	# == S8：新买的机器是**空的**（等玩家拖单进来）==
+	# 旧版 `_try_buy(BUY_PRINTER)` 自动开工，所以这里一上来 `line.order` 就有了。
+	# S8 起新机器停在「空闲中」——门禁若不给它拖一张单，`line.order` 是 null，
+	# 下面 `line.order.display_name` 会炸（实测：Nil object 报错）。
+	# 这里用和玩家同一个入口 `_state_give_one_candidate`（内部走
+	# `_drag_order_to_line`）把一张候选单拖到 2 号机。
+	# `prefer_fastest = true`：挑候选池里最省时的那张——候选按需求相位
+	# 加权抽样，层数从 22 到 960+ 不等，抽到慢单会在下面的推进窗口内打不完
+	# （实测：抽到「双截棍」时 6h 窗口内交付 0 单）。
+	if line.order == null or line.job == null:
+		_state_give_one_candidate(d, 1, true)
+	if line.order == null:
+		print("[runtime] 结论=FAIL 2 号线拿不到单（拖拽入口坏了）")
+		get_tree().quit(1)
+		return
 	print("[runtime] 第 2 条产线：订单=%s，进度 %.0f%%"
 		% [line.order.display_name, line.job.progress_ratio() * 100.0 if line.job else 0.0])
 
 	var before_money: int = d._state.money
 	var before_delivered: int = d._state.orders_delivered
 	# 模拟游戏时间：每步 0.1 游戏小时
+	#
+	# == S8：上限从 60 步（6.0h）放宽到 400 步（40.0h）==
+	# S8 起 2 号机的单来自**候选池**（按需求相位加权抽样，模型层数跨度极大：
+	# 最小 22 层 / 最大 960+ 层 → 标准档整单耗时从几分钟到十几小时不等）。
+	# 旧版 60 步的窗口是照 `p1_dragon_figurine`（180 层 ≈ 3.0h 标准档）定的；
+	# 抽到 900 层那一档时 6 小时打不完 → 门禁假红（实测：抽到「双截棍」时
+	# `推进 6.0 游戏小时后：交付 0 -> 0 单，结论=FAIL 产线没产出`）。
+	# 这是**门禁的窗口假设**过时，不是玩法坏了——所以放宽上限，
+	# 不把「抽到慢单」判成功能失败。
 	var step := 0
-	while step < 60 and d._state.orders_delivered == before_delivered:
+	while step < 400 and d._state.orders_delivered == before_delivered:
 		d._advance_extra_lines(0.1 * 3600.0 / d.REAL_SECONDS_TO_GAME_SECONDS)
 		step += 1
 
@@ -556,6 +580,16 @@ func _verify_lines_run() -> void:
 
 
 ## 解析并执行 --demo-buy=N（供验收函数直接调用，不走命令行扫描）。
+##
+## == S8：买完还要「给新机器拖一张单」==
+## 旧版 `_try_buy(BUY_PRINTER)` 会**自动开工**（`_start_job_on(line, 0.0)`），
+## 所以验收函数只要买完机器就能假设「每台机都在打」。S8 起新机器是空机
+## （渲染「空闲中」，等玩家拖单）—— 门禁若不补这一步，`--verify-tier`
+## / `--verify-select` 会报「目标产线没有任务」（实测过）。
+##
+## 这里用**和玩家同一个入口** `_drag_order_to_line`（不是直造 job）：
+## 它同时验证「拖拽入队」这条路在门禁里是活的。
+## 候选池只有 3 张，买 3 台机 = 拖 3 张 = 正好用完。
 func _apply_demo_buy_arg(n: int) -> void:
 	var d: Node2D = _demo
 	var printer := ShopItem.by_id(&"printer_second")
@@ -566,7 +600,44 @@ func _apply_demo_buy_arg(n: int) -> void:
 	for i in n:
 		if not d._try_buy(printer):
 			break
+	# S8：给新买的机器各拖一张候选单（按列顺序）。
+	# `_state.lines.size() - 1` 是新机器数；从下标 1 开始（0 号是主产线）。
+	# ⚠ 必须显式标 int：`d._state` 是 Variant → `d._state.lines.size()` 的
+	# 类型推断会失败（GDScript 报「Cannot infer the type of first_new」，
+	# 整个 p1_verify.gd 加载失败 → 所有门禁全红）。踩过一次。
+	var line_total: int = d._state.lines.size()
+	var first_new: int = line_total - n
+	for li in range(first_new, line_total):
+		_state_give_one_candidate(d, li)
 	d._refresh_status()
+
+
+## S8：给第 `line_index` 台机拖一张候选单（验收专用便利函数）。
+##
+## 候选池空的话先洗一轮（`ensure_candidates`）——`--verify-shop-runtime`
+## 这种「买完机器马上推进」的门禁靠它。
+##
+## `prefer_fastest` = true 时**挑候选池里最省时的那张**（按模型层数 × 机型速度）。
+## `--verify-shop-runtime` 用它会稳定得多：候选是按需求相位加权抽的，
+## 抽到 900 层那一档时 6 小时打不完 → 门禁会假红（实测过）。
+## 这是**门禁**的便利选项（玩家用的是拖拽），不影响玩法路径。
+func _state_give_one_candidate(d: Node2D, line_index: int, prefer_fastest: bool = false) -> bool:
+	d._state.ensure_candidates(d._rng)
+	if d._state.candidates.is_empty():
+		return false
+	if line_index < 0 or line_index >= d._state.lines.size():
+		return false
+	var pick: StringName = d._state.candidates[0]
+	if prefer_fastest:
+		var best_sec := INF
+		for mid in d._state.candidates:
+			var layers := float(Balance.model_layers(mid))
+			var sec := layers * float(Balance.printer_seconds_per_layer(d._state.lines[line_index].printer_id))
+			if sec < best_sec:
+				best_sec = sec
+				pick = mid
+	return bool(d._drag_order_to_line(pick, line_index))
+
 
 
 ## --verify-clock：确认"打印流速"和"订单计时流速"是同一个流速。
@@ -2715,7 +2786,119 @@ func _verify_ui_windows() -> void:
 				print("[uiwin] ✗ 有活时 view.idle == %s（应 false）" % str(view.idle))
 				ok = false
 
+	# == S8：订单拖拽式 → 入「该机订单列表」按顺序打印（2026-12-20 用户：
+	#    「订单做成拖拽式，可以放到一台机子上面，加入该机订单列表，按顺序打印」
+	#    「候选池，3张」「停在空闲中」）==
+	#
+	# 断四件事：
+	#   ① 拖一张候选到 1 号机 → 这张卡从候选池消失（`candidates.size()` -1）
+	#   ② 1 号机马上开始打它（`line0.order` == 那张，`job != null`）
+	#   ③ 再拖一张到同一台机 → 进**队列**（`queue_size() == 1`），不出队（不打断在打）
+	#   ④ 队列空 + 机器空闲 → `view.idle == true`（停在「空闲中」）
+	#
+	# 用 `_drag_order_to_line()`（拖拽的落点函数）而不是模拟鼠标：门禁
+	# 跑 headless，鼠标坐标恒 (0,0)（见 `OrderDragger` 文件头的说明）。
+	var dragger: Node = d.get_node_or_null("UI/Root/OrderDragger")
+	if dragger == null:
+		print("[uiwin] ✗ 找不到拖拽条节点 UI/Root/OrderDragger")
+		ok = false
+	else:
+		var cards: Array = dragger.get("_cards") if dragger.get("_cards") != null else []
+		var card_count: int = cards.size() if cards is Array else 0
+		if card_count == FarmRunState.CANDIDATE_COUNT:
+			print("[uiwin] ✓ 拖拽条有 %d 张候选卡" % card_count)
+		else:
+			print("[uiwin] ✗ 拖拽条卡数 %d != 候选池大小 %d"
+				% [card_count, FarmRunState.CANDIDATE_COUNT])
+			ok = false
+		# 用一台**新的空机器**做拖拽测试（1 号机此刻在打，别打断它）。
+		# 直接造线（不花钱），把候选池补满到 3 张后开始。
+		d._state.filament_rolls = 20
+		d._state.candidates = d._state.candidates.duplicate()
+		d._fill_candidates()
+		d._state.candidates = _fresh_candidates_3(d)
+		if d._state.candidates.size() < 2:
+			print("[uiwin] ✗ 候选池不足 2 张，无法测拖拽入队")
+			ok = false
+		else:
+			var new_line: ProductionLine = d._state.add_line(PrintSpeedTier.by_id(&"standard"))
+			var new_index: int = d._state.lines.size() - 1
+			var pool_before: int = d._state.candidates.size()
+			var first_id: StringName = d._state.candidates[0]
+			var dragged_ok: bool = d._drag_order_to_line(first_id, new_index)
+			# ① 卡从候选池消失
+			if dragged_ok and d._state.candidates.size() == pool_before - 1:
+				print("[uiwin] ✓ 拖一张候选 → 候选池 %d → %d 张（卡被取走）"
+					% [pool_before, d._state.candidates.size()])
+			else:
+				print("[uiwin] ✗ 拖拽后候选池没减（%d → %d，dragged=%s）"
+					% [pool_before, d._state.candidates.size(), str(dragged_ok)])
+				ok = false
+			# ② 机器马上开打这张
+			if new_line.order != null and new_line.job != null \
+					and StringName(new_line.order.id) == first_id:
+				print("[uiwin] ✓ 新机器立刻开打拖来的单（%s）" % new_line.order.display_name)
+			else:
+				print("[uiwin] ✗ 拖到空闲机后没立刻开工（order=%s job=%s）"
+					% [str(new_line.order != null), str(new_line.job != null)])
+				ok = false
+			# ③ 再拖一张 → 进队列（不打断在打的那张）
+			var second_id: StringName = d._state.candidates[0] if not d._state.candidates.is_empty() else &""
+			if not second_id.is_empty():
+				d._drag_order_to_line(second_id, new_index)
+				if new_line.queue_size() == 1:
+					print("[uiwin] ✓ 第二张进该机订单列表（队列 1 张，按顺序打）")
+				else:
+					print("[uiwin] ✗ 第二张没进队列（queue_size=%d）" % new_line.queue_size())
+					ok = false
+				# 队头就是第二张（先进先出）
+				# ⚠ 先判非空再取 [0]：上一行若已判红（queue_size != 1），
+				#   队列可能是空的 → `queued_models[0]` 直接 Out of bounds
+				#   （变异验证里实测过：删掉 `enqueue_model` 后这里炸）。
+				if not new_line.queued_models.is_empty() \
+						and new_line.queued_models[0] == second_id:
+					print("[uiwin] ✓ 队列按顺序（队头 = 第二张拖来的单）")
+				else:
+					print("[uiwin] ✗ 队列顺序不对（队头 %s != %s）"
+						% [str(new_line.queued_models[0]) if not new_line.queued_models.is_empty() else "（空）",
+						   str(second_id)])
+					ok = false
+			# ④ 队列清空 + 机器空闲 → 停在「空闲中」
+			# ⚠ `_push_view_state()` 画的是**当前选中**的那台（`_selected_line`），
+			#   不是刚造的 `new_line`。不选中它的话，这个断言测的是 1 号机
+			#   （它在打，`idle == false`）→ 必然假失败（实测过）。
+			#   所以先 `_on_line_selected(new_index)` 把渲染源切过去。
+			new_line.clear_queue()
+			new_line.job = null
+			new_line.order = null
+			d._on_line_selected(new_index)
+			d._push_view_state()
+			if view != null and view.idle:
+				print("[uiwin] ✓ 该机队列空 + 空闲 → view.idle == true（停在「空闲中」）")
+			else:
+				print("[uiwin] ✗ 队列空且空闲时 view.idle 不是 true")
+				ok = false
+			# 视图模型也跟着那台机变过 → 切回 0 号（后面的收尾/其他断言都按 1 号）
+			d._on_line_selected(0)
+			# 收尾：把这条临时产线摘掉（后面的门禁不该看到它）
+			d._state.lines.remove_at(new_index)
+			d._refresh_status()
+
 	print("[uiwin] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
+
+
+## S8：造一份「候选池满 3 张」的候选列表（直接读模型表前 3 个）。
+## 只是给门禁造现场用的便利函数——游戏路径里候选是 `roll_candidates()` 抽的。
+func _fresh_candidates_3(d: Node2D) -> Array[StringName]:
+	var out: Array[StringName] = []
+	for row in Balance.models():
+		if row is Dictionary:
+			var mid := String((row as Dictionary).get("id", ""))
+			if not mid.is_empty():
+				out.append(StringName(mid))
+		if out.size() >= FarmRunState.CANDIDATE_COUNT:
+			break
+	return out
 
 

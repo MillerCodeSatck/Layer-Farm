@@ -191,10 +191,59 @@ func _apply_selection_style() -> void:
 		if i == _selected:
 			box.border_width_left = BAR_WIDTH
 			box.border_color = Color(0.36, 0.72, 0.98, 1.0)
+		# S8：拖拽订单时的「落点高亮」——金色描边（比选中框更亮，一眼能看出
+		# 「现在松手会落在这台机上」）。只在拖动期间出现（`_drag_target`）。
+		if i == _drag_target:
+			box.border_width_top = 2
+			box.border_width_right = 2
+			box.border_width_bottom = 2
+			box.border_width_left = maxi(box.border_width_left, 2)
+			box.border_color = Color(1.0, 0.78, 0.28, 1.0)
 		col.add_theme_stylebox_override("panel", box)
 		# 选中列高 5%~10%，其余列保持基准高度
 		col.custom_minimum_size = Vector2(COLUMN_MIN_WIDTH,
 			COLUMN_HEIGHT + (SELECTED_HEIGHT_BONUS if i == _selected else 0))
+
+
+## S8：拖拽高亮的目标列下标（-1 = 没有）。由 `OrderDragger` 的
+## highlight provider 每帧设置（见 `p1_demo._on_drag_highlight`）。
+var _drag_target: int = -1
+
+
+## S8：设置「拖拽落点高亮」的列。传 -1 = 清除。
+##
+## 只在**值变了**的时候才重刷样式——拖动中每帧都会调它，
+## 每帧重建 4 个 StyleBoxFlat 是没必要的开销。
+func set_drag_target(index: int) -> void:
+	var want := index if index >= 0 and index < _columns.size() else -1
+	if want == _drag_target:
+		return
+	_drag_target = want
+	_apply_selection_style()
+
+
+## 当前拖拽高亮的列（-1 = 没有）。给门禁断言用。
+func drag_target() -> int:
+	return _drag_target
+
+
+## S8：第 `index` 列在**视口坐标**里的矩形（拖拽落点判断用）。
+##
+## 用 `get_global_rect()` 而不是 `position/size`：`UI/Root` 在 CanvasLayer 下，
+## 百分比锚点算出来的 `position` 是相对父容器的，加 `get_global_rect()`
+## 拿到的才是「画在屏幕哪」。`OrderDragger` 的宿主是同一个 CanvasLayer，
+## 所以比对的口径一致。
+##
+## 未购买的列（`mouse_filter == IGNORE`）返回空 Rect2 → 拖上去不算落点。
+func column_rect(index: int) -> Rect2:
+	if index < 0 or index >= _columns.size():
+		return Rect2()
+	var col := _columns[index]
+	if col == null:
+		return Rect2()
+	if col.mouse_filter == Control.MOUSE_FILTER_IGNORE:
+		return Rect2()
+	return col.get_global_rect()
 
 
 ## 当前选中列（供控制器读取，免得两边各存一份）

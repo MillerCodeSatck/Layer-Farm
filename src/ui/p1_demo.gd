@@ -45,6 +45,8 @@ const POSTPROC_FAIL_PAY_RATIO := 0.5
 @onready var _hint: Label = $UI/Root/Hint
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
 @onready var _action_box: HBoxContainer = $UI/Root/ActionBox
+## S8：候选订单拖拽条（3 张可拖拽的卡，落到 `LinePanel` 的某列上）。
+@onready var _dragger: VBoxContainer = $UI/Root/OrderDragger
 ## S6：商店浮窗（独立浮窗，非模态）。`B` 键开/关。
 @onready var _shop_window: PanelContainer = $UI/Root/ShopWindow
 ## S6：技能树浮窗（独立浮窗，非模态）。`K` 键开/关。
@@ -288,6 +290,17 @@ func _ready() -> void:
 	# 点某一列 → 右侧渲染区换成那台机
 	if _panel != null:
 		_panel.line_selected.connect(_on_line_selected)
+	# S8：候选订单拖拽条接线。
+	#   · 落点矩形 ← LinePanel（`column_rect(i)`）
+	#   · 拖动高亮 → LinePanel（`set_drag_target(i)`）
+	#   · 松手 → `_drag_order_to_line(model_id, col)`
+	if _dragger != null:
+		if _dragger.has_method("set_column_rect_provider") and _panel != null:
+			_dragger.set_column_rect_provider(Callable(_panel, "column_rect"))
+		if _dragger.has_method("set_drop_highlight_provider") and _panel != null:
+			_dragger.set_drop_highlight_provider(Callable(_panel, "set_drag_target"))
+		if _dragger.has_signal("dropped"):
+			_dragger.connect("dropped", _on_order_dropped)
 	# 容器排版时序在 headless / 首帧下不可靠（实测 Body 拿不到剩余高度），
 	# 显式声明一次垂直伸缩，避免依赖 .tscn 里那行 size_flags 是否被解析。
 	var body := _render_slot.get_parent() as Control
@@ -311,20 +324,19 @@ func _ready() -> void:
 	# 读档成功就不开工：那件活还在，`_push_view_state` 会把进度画出来。
 	# 这里开工会让读档后的第一帧闪一下"第 0 层"，并且多扣一卷料。
 	if not loaded:
-		# == S5（G4）：新开局不再自动开工 ==
+		# == S5（G4）/ S8：新开局不再自动开工 ==
 		#
-		# 正常玩法下开局是"候选待选"（`_order == null`），玩家按 Q/W/E 接单。
+		# 正常玩法下开局是"候选待选"（`_order == null`），玩家**把候选单拖到
+		# 某台机上**（或按 Q/W/E 快捷方式）才开工。
 		# 但**所有验收门禁都假设开局就在打**（它们验的是"选中的档位/进度/结算"），
-		# 让它们每次先按一次 Q 是没必要耦合的——所以：
-		# 带任何 `--` 参数的运行（验收/截图模式）自动接第一张候选，
-		# 与 G4 之前的行为逐位一致，门禁一行都不用改。
+		# 让它们每次先拖一次单是没必要耦合的——所以：
+		# 带任何 `--` 参数的运行（验收/截图模式）自动把第一张候选拖到 1 号机，
+		# 与 S8 之前的行为逐位一致，既有门禁一行都不用改。
 		#
 		# 判据与 `_is_clean_start()` 同一口径（`OS.get_cmdline_user_args()` 非空）。
+		_start_job()          # 只洗候选（普通玩法：等玩家拖/按 QWE）
 		if _is_clean_start():
-			_start_job()          # 洗候选
-			_pick_candidate(0)    # 验收模式自动接第一张 → 与 G4 之前行为一致
-		else:
-			_start_job()          # 普通玩法：只洗候选，等玩家按 Q/W/E
+			_pick_candidate(0)    # 验收模式：自动「把第 1 张拖到当前选中的机」
 	# 一次性打印布局信息，便于排查"模型跑到右下角/过小"的问题
 	if _view != null:
 		_view._debug_dump_layout()
@@ -377,11 +389,21 @@ func _start_job(keep_ratio: float = 0.0, new_order: bool = false) -> void:
 	# 注意 `_advance_order` 在这里**不再重复调**——它已经在交单/弃单时调过，
 	# 再调一次会把相位多推一格（交 4 单就转了两圈，玩家算不明白）。
 	if _order == null:
-		_advance_order()
-		_order_elapsed_h = 0.0
-		_refresh_candidates_hint()
-		_refresh_status()
-		return
+		# S8：主产线没有在打的单 → **看它的订单列表**。
+		#   · 列表有单 → 取一张开打（`_pump_line_queue`）；
+		#   · 列表空 → 什么都不开，只把候选洗出来（玩家要拖才能开工）。
+		# ⚠ 这里**不再调 `_advance_order()`**：它已经会在交付/补牌时调，
+		# 每帧都调会把候选池刷得根本看不清（同一帧 3 张全换了）。
+		_pump_line_queue(_state.lines[0])
+		if _order == null:
+			_state.ensure_candidates(_rng)
+			_order_elapsed_h = 0.0
+			_refresh_candidates_hint()
+			_refresh_status()
+			return
+		# 列表里取到单了 → 走下面正常开工路径（_order 已被 `_pump_line_queue` 设好）
+
+	# P6：没耗材就开不了工。主产线同样受约束，
 
 	# P6：没耗材就开不了工。主产线同样受约束，
 	# 否则"耗材"只卡后台产线、不卡玩家亲手操作的那台，逻辑就自相矛盾了。
@@ -453,6 +475,59 @@ func _advance_order() -> void:
 	_last_settlement_text = ""
 	_settlement_ttl = 0.0
 	_last_outcome_text = ""
+
+
+## S8：把候选池补满 3 张。
+##
+## 拖拽式接单之后，候选池是**牌堆**：玩家每拖走一张，池里就少一张。
+## 所以「补牌」必须发生在一个固定的时机——这里选**交付一单之后**
+## （以及开局时一次）。
+##
+## == 为什么不是「一拖走就补」==
+## 那样玩家把一张单拖走后牌堆立刻换一张新牌，可以无限拖——候选池
+## 就退化成 "随便挑模型" 的菜单了，S5 的「需求相位加权抽样」失去意义
+## （相位只影响你看到什么，但你永远能拖到想要的）。
+##
+## 补满的调法是 `roll_candidates()`：它本来就按需求相位加权无放回抽 3 个，
+## 再抽一次就是一轮新的选择。旧的候选如果还剩（玩家没拖完）——
+## 也一起换掉：**交付这件事就该刷新市场**，否则那几张旧牌会挂很久。
+func _fill_candidates() -> void:
+	_state.roll_candidates(_rng)
+
+
+## S8：玩家把候选池里的一张单**拖到了某台机**上。
+##
+## == 这是订单列表的唯一入口 ==
+## 拖拽 = 「从候选池取走这张卡」+「放进这台机的订单列表末尾」，两步原子完成：
+##   · 卡不在池里 → 拒绝（可能是拖拽的两个事件重复触发 / 被别的流程消耗了）
+##   · 这台机没买（index 越界）→ 拒绝
+##   · 台机正在维修 / 待后处理 → **照入队**（排产计划不该被临时状态挡住），
+##     只是不会立刻开打（`_pump_line_queue` 会等它空了再取）
+##   · 台机现在空闲 → 立刻 `_pump_line_queue`，玩家会看到它马上开打
+##
+## 返回值：这张单有没有被收下（给门禁与调用方判断用）。
+## S8：拖拽条把一张候选单拖到了第 `col` 列上（信号回调）。
+## 只做转接 —— 真正的逻辑在 `_drag_order_to_line`（门禁也直接调那个）。
+func _on_order_dropped(model_id: StringName, col: int) -> void:
+	_drag_order_to_line(model_id, col)
+
+
+func _drag_order_to_line(model_id: StringName, line_index: int) -> bool:
+	if _state.lines.is_empty():
+		return false
+	if line_index < 0 or line_index >= _state.lines.size():
+		return false
+	if not _state.take_candidate(model_id):
+		return false
+	var line: ProductionLine = _state.lines[line_index]
+	line.enqueue_model(model_id)
+	# 这台机现在能开工就立刻开工（队列里还有别的单也不管——
+	# `_pump_line_queue` 只取队头一张，剩下的打完再取）。
+	_pump_line_queue(line)
+	# 玩家的拖拽立刻落盘：拖完两张、关掉游戏，回来得是同样两张排产计划。
+	_save_game()
+	_refresh_status()
+	return true
 
 
 ## 本单已耗游戏小时。炒面、恢复空窗、重打全算——这正是"失败会花钱"的路径。
@@ -692,7 +767,15 @@ func _settle_order() -> void:
 	# S5（G4）：交付一单 = 需求相位前进一格。这是相位**唯一**的推进点，
 	# 写在 `_advance_order` 里会被"没有在打的单"分支重复调用（见那里的说明）。
 	_state.advance_demand_phase()
-	_start_job(0.0, true)
+	# S8（订单拖拽）：交付后**不再自动接单**。
+	# 旧代码 `_start_job(0.0, true)` 会从候选池里"轮转下一张"——玩家没有
+	# 决定过打什么；而拖拽式订单列表的规则是「这台机的列表里有什么就打什么」。
+	# 现在：
+	#   · 列表还有单 → `_pump_line_queue` 取下一张接着打；
+	#   · 列表空 → 什么都不开，`_push_view_state` 会画「空闲中」，等玩家拖单。
+	# 候选池补牌也挪到这里：一张牌被用掉之后马上洗一轮新的（池子始终满 3 张）。
+	_pump_line_queue(line)
+	_fill_candidates()
 	_last_settlement_text = text
 	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 	_save_game()
@@ -723,12 +806,63 @@ func _advance_extra_lines(delta: float) -> void:
 			_start_job_on(line, line.job.progress_ratio() * outcome.keep_progress, true)
 			continue
 
+		# S8：空闲 → 从这台机的**订单列表**取下一张。
+		#
+		# == 为什么不再「有空就自动开工」（用户 2026-12-20：「订单做成拖拽式，
+		# 可以放到一台机子上面，加入该机订单列表，按顺序打印」「停在空闲中」）==
+		# 旧的 `_start_job_on(line, 0.0)` 会凭空造一张单——玩家完全不知道它在打
+		# 什么（`_start_job_on` 兜底 `OrderDef.from_model(line.model_id)`），
+		# 而且拖拽这件事就失去意义了：机器自己会抢单。
+		# 现在列表空 → 什么都不做 → 面板/渲染区停在「空闲中」，等玩家拖单进来。
 		if line.job == null or not line.job.is_active():
-			_start_job_on(line, 0.0)
+			_pump_line_queue(line)
 			continue
 
 		if line.tick(game_sec):
 			_settle_line(line)
+
+
+## S8：这台机的订单列表里有单、而且它现在能开打 → 取一张开打。
+##
+## == 为什么单独一个函数（主/副产线共用）==
+## 「空闲 → 从队列取单」这件事必须**只有一份实现**：1 号机在 `_process` 里、
+## 2/3/4 号机在 `_advance_extra_lines` 里，两处各写一遍迟早会分叉
+## （这个仓库已经吃过\"两条推进路径不一致\"的亏：`_advance_extra_lines_by`）。
+##
+## 只在「能开打」时取单：
+##   · `recovery_left > 0`（维修空窗）→ 不取（那段时间机器停着）
+##   · `postproc_pending`（打完待拆支撑）→ 不取（否则待处理那件被顶掉）
+##   · `job` 还活着 → 不取（不打断正在打的那件）
+## 没料（`filament_rolls <= 0`）时**照取**：`_start_job_on` 会把它变成
+## `job = null` + 面板显示「等料」，而单子已经从队列里出队了——
+## 这正是「这单已开不了工」该在的状态（玩家补料后它会从原本要打的那张开始）。
+func _pump_line_queue(line: ProductionLine) -> void:
+	if line == null:
+		return
+	if line.recovery_left > 0.0 or line.postproc_pending:
+		return
+	if line.job != null and line.job.is_active():
+		return
+	var mid := line.dequeue_model()
+	if mid.is_empty():
+		return
+	line.model_id = mid
+	line.order = OrderDef.from_model(mid)
+	line.elapsed_h = 0.0
+	_start_job_on(line, 0.0)
+
+
+## 主产线的 `job` 换了（列表取单 / 维修复工）→ 把失败信号重新接上。
+##
+## 这个连接原先只在 `_start_job` 里做。S8 之后主产线的 job 可能由
+## `_pump_line_queue` 造出来（不经过 `_start_job`），漏接的话
+## **下一次炒面不会弹四选一**——玩家只能看着一坨面停在那里。
+## 后台产线靠轮询状态，不需要这个信号。
+func _sync_primary_failed_signal() -> void:
+	if _job == null:
+		return
+	if not _job.failed_at_layer.is_connected(_on_failed):
+		_job.failed_at_layer.connect(_on_failed)
 
 
 ## 在指定产线上开一个新任务（不切换玩家焦点）。
@@ -848,7 +982,9 @@ func _settle_line(line: ProductionLine) -> void:
 		% [line.index, r.order.display_name, r.delivered_h, r.order.deadline_h,
 		   paid, _state.money, _state.filament_rolls])
 	line.order = null
-	_start_job_on(line, 0.0)
+	# S8：交付后从这台机的**订单列表**取下一张（不是凭空造一张）。
+	# 队列空 → 保持空闲（渲染「空闲中」），等玩家把候选单拖过来。
+	_pump_line_queue(line)
 	# 后台产线交付也要存：否则玩家打完一单、关掉游戏，
 	# 回来发现后台那单的钱没进账（内存里进了，档案里没写）。
 	_save_game()
@@ -892,18 +1028,21 @@ func _try_buy(item: ShopItem) -> bool:
 
 	match item.kind:
 		ShopItem.Kind.BUY_PRINTER:
-			# 新机器按标准档自动开工，立刻产生产能。
-			# 它已经在 _state.lines 里了（_extra_lines 是派生视图）。
+			# S8：新机器**不再自动开工**（旧行为是 `_start_job_on(line, 0.0)`
+			# 凭空造一张单）。现在它是一台空机：渲染区画「空闲中」，
+			# 等玩家把候选单拖过去。这正是「订单列表 + 拖拽」的语义。
 			if _state.line_count() > before_lines:
-				_start_job_on(_state.lines[_state.line_count() - 1], 0.0)
+				_pump_line_queue(_state.lines[_state.line_count() - 1])
 		ShopItem.Kind.BUY_FILAMENT:
 			# 买料后主产线若在停摆，立刻复工——玩家买料就是为了继续干活，
 			# 不该再要求他多做一步。
+			# S8：但现在「复工」的含义变成了「从订单列表取一张」：
+			# 列表有单才开工；列表空 → 仍停在「空闲中」，等玩家拖单。
 			if _job == null:
 				_start_job()
 			for line in _extra_lines:
 				if line.job == null:
-					_start_job_on(line, 0.0)
+					_pump_line_queue(line)
 		_:
 			pass
 	_refresh_status()
@@ -1121,6 +1260,11 @@ func _on_line_selected(index: int) -> void:
 func _refresh_panel() -> void:
 	if _panel != null:
 		_panel.refresh(_state.line_snapshots(), _selected_line)
+	# S8：候选订单拖拽条跟着候选池刷新（幂等，无变化就跳过）。
+	# 放在这里而不是某处专属调用点：候选池一变（拖走 / 交付补牌 / 弃单）
+	# 下一个 `_refresh_status` 就会把它画对。
+	if _dragger != null and _dragger.has_method("refresh"):
+		_dragger.refresh(_state.candidates)
 	# 耗材与余额是全局的，不属于任何一台机器，所以放在面板**下面**、
 	# 紧跟着、靠左——而不是某一行里。放在面板底部跨满一行时，
 	# 玩家会读成"最后那台机的耗材"。
@@ -1251,34 +1395,37 @@ func _debug_restart() -> void:
 	_start_job()
 
 
-## == S5（G4）：候选接单 ==
+## == S8：候选接单（拖拽时代的 Q/W/E 快捷方式）==
 ##
-## 开局 / 每交一单后，`_state.candidates` 里有一批可接的模型（= 候选单）。
-## 玩家按 Q / W / E（`p1_pick_1..3`）选一张，主产线才开工。
+## 用户 2026-12-20：「订单做成拖拽式，可以放到一台机子上面，加入该机订单列表，
+## 按顺序打印」。
 ##
-## == 为什么 `_order != null` 时直接 return ==
-## 选单只在「等开工」时出现。已经有在打的活时按 Q/W/E 不该偷偷换单——
-## 那会让玩家以为自己只是"看了一下"，实际上把在打的活丢了（那单已经领料）。
-## 要换单只有两条路：打完自动进下一张候选，或四选一里「弃单」。
+## 主力操作是鼠标拖拽（`OrderDragger` → `_drag_order_to_line`）；
+## Q / W / E 保留为**键盘快捷方式**：等于「把候选池第 1/2/3 张拖到当前选中的那台机」。
+## 保留它是因为：① 键盘操作比拖拽快；② 门禁 `--verify-postproc-flow` 等
+## 在验收模式下靠它自动接单（`_pick_candidate(0)`）。
+##
+## ⚠ 语义与旧版不同：
+##   · 旧版永远作用在 `lines[0]`（主产线）；
+##   · 现在作用在**当前选中的那台**（与「点哪台就改哪台」的档位/喷嘴同一条规则）。
+##   旧版对 `_order != null` 直接 return（"有单在打就别换"）。现在这条门禁
+##   挪进了 `_pump_line_queue`：有活时**照单入队**（进列表排队），而不是丢弃。
 func _pick_candidate(idx: int) -> void:
 	if _state.lines.is_empty():
 		return
-	if _order != null:
-		return
-	var line := _state.lines[0]
-	# 候选为空时先洗一轮（首次启动 / 读档后 / 上一张接完后）
+	# 候选为空时先洗一轮（首次启动 / 读档后 / 补牌前）
 	_state.ensure_candidates(_rng)
 	if idx < 0 or idx >= _state.candidates.size():
 		return
 	var mid := _state.candidates[idx]
-	if not _state.accept_candidate(line, mid):
-		return
-	var picked := OrderDef.from_model(mid)
-	_last_settlement_text = "接了：%s（限 %.1fh，%d 元）" % [
-		picked.display_name, picked.deadline_h, picked.reward_base]
-	_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
-	_start_job(0.0, false)
-	_save_game()
+	# 拖到「当前选中」的那台机 —— 与拖拽同一条路径（同一个函数），
+	# 免得键盘和鼠标走两套逻辑。
+	if _drag_order_to_line(mid, _selected_line):
+		var picked := OrderDef.from_model(mid)
+		_last_settlement_text = "接了：%s（限 %.1fh，%d 元）" % [
+			picked.display_name, picked.deadline_h, picked.reward_base]
+		_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
+		_refresh_status()
 
 
 ## 候选单的一行描述（给 hint 用）。
@@ -1879,12 +2026,19 @@ func _choose_action(action: String) -> void:
 			_settlement_ttl = SETTLEMENT_TEXT_LIFETIME
 			print("[order] %s -> %+d 元（违约金），余额 %d" % [
 				r.order.display_name, paid, _state.money])
-		# S5（G4）：弃单 = 回候选池。必须先把 `_order` 清掉，
-		# 否则 `_start_job` 看到 `_order != null` 会当"继续打同一单"，
-		# 玩家就再也看不到候选了（被弃的单还在打）。
+		# S5（G4）/ S8：弃单 = 这套活作废。
+		# 必须先把 `_order` 清掉，否则 `_start_job` 看到 `_order != null`
+		# 会当"继续打同一单"，玩家就再也看不到候选了（被弃的单还在打）。
+		# S8 起：清掉之后**不自动开新单**——看订单列表有没有单要接着打；
+		# 列表空 → 停在「空闲中」，等玩家重新把候选拖过来。
 		if not _state.lines.is_empty():
 			_state.lines[0].order = null
-		_start_job(0.0, true)
+		# 被弃的那张单也回到候选池（`_fill_candidates` 洗一轮新的）：
+		# 「弃单」是止损，不是「这张牌消失了」——否则玩家会心疼：明明能反悔的单
+		# 弃了就没了。候选池固定 3 张，所以洗一轮就够。
+		_fill_candidates()
+		_pump_line_queue(_state.lines[0])
+		_refresh_status()
 	# 四选一做完立刻存：这是最容易"刚花完钱就关游戏"的时刻。
 	_save_game()
 
@@ -1973,10 +2127,18 @@ func _process(delta: float) -> void:
 					   _job.current_layer() if _job != null else -1])
 			_auto_action = ""
 	if _job == null:
+		# S8：主产线手上没活 → 先看它的**订单列表**里有没有单。
+		# 有单就立刻开打（和 2/3/4 号机同一个 `_pump_line_queue`）；
+		# 列表空 → 保持空闲，渲染区画「空闲中」，等玩家把候选单拖过来。
+		# ⚠ 必须在「等料」提示之前：列表里有单、但没料 → `_pump_line_queue`
+		# 会调 `_start_job_on`（它自己会判没料并留 `job = null`），
+		# 然后我们照常显示「等料」——两条路径不冲突。
+		_pump_line_queue(_state.lines[0])
 		# 等料：没耗材时主产线停摆。显示原因，别让玩家以为是卡住了。
-		if not Shop.can_start_job(_state):
+		if _job == null and not Shop.can_start_job(_state) and not _state.lines[0].queued_models.is_empty():
 			_last_outcome_text = "耗材用完——按 3 补料才能开工"
 		_advance_extra_lines(delta)
+		_sync_primary_failed_signal()
 		_refresh_status()
 		_push_view_state()
 		return

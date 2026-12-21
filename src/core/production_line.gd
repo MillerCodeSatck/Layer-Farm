@@ -41,6 +41,17 @@ var base_fail_rate: float:
 var fail_rate_multiplier: float = 1.0
 ## 当前正在打的订单；null 表示空闲
 var order: OrderDef = null
+## 订单列表（S8 订单拖拽）：**等着的**单，不含正在打的这一件。
+##
+## == 为什么是产线字段 ==
+## 玩家把候选单拖到某台机上 = 「这台机按顺序打这几张」。顺序属于这台机自己的
+## 排产计划（1 号打完自己的再打 2 号，或者 1 号连打三张）——它是局内事实，
+## 就跟 `tier` / `mods` 一样，必须存进档。
+##
+## 元素是**模型 id**（不是 OrderDef）：与 `candidates` 同一条纪律——
+## 数值真源永远是表，存 id 才能在 phase 变了之后立刻生效。
+## 按顺序打印 = 队列头先出（`dequeue_model()`）。
+var queued_models: Array[StringName] = []
 ## 当前订单已耗游戏小时（含维修等待）
 var elapsed_h: float = 0.0
 ## 当前打印任务
@@ -208,6 +219,34 @@ func add_mod(mod_id: StringName) -> bool:
 	return true
 
 
+## S8：把一张单放进这台机的订单列表末尾（按顺序打印）。
+##
+## 允许同一模型重复入队：候选池是**发牌**（同一张卡只能用一次），
+## 但两个不同时间抽到的同一模型是两张独立的活。
+func enqueue_model(model_id: StringName) -> void:
+	if model_id.is_empty():
+		return
+	queued_models.append(model_id)
+
+
+## S8：从订单列表头取下一张（`pop_front` 语义）。空队列返回 `&""`。
+## 调用方拿它去 `_start_job_on`；返回空串 = 「这台机列表空了 → 停在空闲」。
+func dequeue_model() -> StringName:
+	if queued_models.is_empty():
+		return &""
+	return queued_models.pop_front()
+
+
+## S8：订单列表长度（不包含正在打的这一件）。
+func queue_size() -> int:
+	return queued_models.size()
+
+
+## S8：清空订单列表（弃单 / 重开一局 / 读档兜底）。
+func clear_queue() -> void:
+	queued_models.clear()
+
+
 func is_idle() -> bool:
 	# S4：「打完待后处理」**不是**空闲。只看 job.state==DONE 的话，
 	# `_advance_extra_lines` 会认为这台机没事干，立刻开下一单——
@@ -346,6 +385,9 @@ func to_dict() -> Dictionary:
 		# S2：模组 id 数组。**存 id 不存乘数**（数值真源在 data/mods.json）。
 		# 这是「加字段 + 给默认值（空数组）」的兼容改动 → SAVE_VERSION 不升。
 		"mods": mods.map(func(x): return str(x)),
+		# S8：订单列表（等着的单，按顺序）。**必须存**：不存的话玩家拖完的
+		# 排产计划关掉游戏就没了，回来发现队列空了。同「加字段 + 给默认值」→ 不升版本。
+		"queued_models": queued_models.map(func(x): return str(x)),
 		"job": _job_to_dict(),
 	}
 
@@ -423,6 +465,14 @@ func from_dict(d: Dictionary, rng: RandomNumberGenerator) -> void:
 		for raw in (raw_mods as Array):
 			if raw is String and not (raw as String).is_empty():
 				mods.append(StringName(raw as String))
+	# S8：订单列表。老档没有这个字段 → 空列表 = 没有排产计划 = 停在空闲
+	#（"缺字段用默认值，不整体失败"，与 mods / postproc_pending 同一条判据）。
+	queued_models.clear()
+	var raw_q: Variant = d.get("queued_models", [])
+	if raw_q is Array:
+		for raw in (raw_q as Array):
+			if raw is String and not (raw as String).is_empty():
+				queued_models.append(StringName(raw as String))
 
 	var jd: Variant = d.get("job", {})
 	if not (jd is Dictionary) or (jd as Dictionary).is_empty():

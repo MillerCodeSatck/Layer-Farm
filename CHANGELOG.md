@@ -5,6 +5,35 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，细则见 [docs/GDD.md](docs/GDD.md) 附录 D。
 
 ## [Unreleased]
+### 新增：订单拖拽式 → 每台机的「订单列表」（按顺序打印，候选池 3 张）
+
+**需求（用户 2026-12-20）**
+
+- 「给每一台机做『订单列表』：订单做成拖拽式，可以放到一台机子上面，加入该机『订单列表』，按顺序打印。」
+- 三个确认点：① 所有机器统一改；② 候选池 3 张；③ 列表空了停在「空闲中」。
+
+**改动**
+
+| 文件 | 改动 |
+|-|-|
+| `src/core/production_line.gd` | 新增 `queued_models: Array[StringName]`（**等着的**单，不含正在打的）+ `enqueue_model()` / `dequeue_model()` / `queue_size()` / `clear_queue()`；存档 `to_dict` 写 `"queued_models"`，`from_dict` 读回（**老档缺字段 → 空列表**，兼容改动，SAVE_VERSION 不升） |
+| `src/core/farm_run_state.gd` | 新增 `take_candidate(model_id)`：从候选池**取走**一张卡（不接到任何产线上）。与 `accept_candidate`（接手开打）分成两条语义 |
+| `src/ui/order_dragger.gd` | **新文件**：候选订单拖拽条（`VBoxContainer`），横排 3 张卡（`FarmRunState.CANDIDATE_COUNT` 张），按住拖、松手落在 `LinePanel` 的某一列 → `signal dropped(model_id, col)`。不用 Godot 内建 `_get_drag_data`（headless 下无法验收） |
+| `src/ui/line_panel.gd` | 新增 `column_rect(index)`（该列在视口坐标里的矩形，未购买列返回空 → 无效落点）、`set_drag_target(index)`/`drag_target()`（拖动中目标列金色描边高亮） |
+| `src/ui/p1_demo.gd` | 新增 `_drag_order_to_line(model_id, line_index)`（**订单列表的唯一入口**）：从候选池取卡 → `line.enqueue_model()` → 立刻 `_pump_line_queue()` → 存盘；新增 `_pump_line_queue(line)`（**主/副产线共用**的「空闲 → 从队列取单」，列表空 → 停在空闲）；`_advance_extra_lines()` 的「空闲自动开工」改为 `_pump_line_queue`（**不再凭空造单**）；`_settle_order` / `_settle_line` 交付后从队列取单 + `_fill_candidates()` 补牌；`_pick_candidate()` 改为「拖到**当前选中的那台机**」（键盘快捷方式）；`_try_buy(BUY_PRINTER)` 新机器**不再自动开工**；`_process` 的「主产线没活」分支先 `_pump_line_queue`；弃单不再自动开新单（队列空 → 停在空闲） |
+| `scenes/prototype/p1_print_demo.tscn` | 新增 `OrderDragger` 节点（`UI/Root` 下，脚本挂在节点上） |
+| `src/ui/p1_verify.gd` | `--verify-ui-windows` 新增 7 条断言（拖拽条 3 张卡 / 拖一张候选池 3→2 / 新机器立刻开打 / 第二张进队列 / 队列顺序 FIFO / 队列空+空闲→`view.idle`）；`_apply_demo_buy_arg` 买完机器后**自动给新机拖一张候选**；`--verify-shop-runtime` 用 `_state_give_one_candidate(..., prefer_fastest=true)` 挑最省时的候选 + 推进上限 60→400 步（候选层数从 22 到 960+ 不等，旧 6h 窗口抽到慢单会假红）；修 `p1_verify.gd` 里 `var first_new := d._state.lines.size() - n` 的类型推断失败（`d._state` 是 Variant → 整个 verify 脚本加载失败 → 所有门禁全红） |
+
+**验证**
+
+- `--check-only`：`p1_demo.gd` / `order_dragger.gd` / `production_line.gd` / `p1_verify.gd` 全过。
+- 全量门禁：**29/29 通过，84.7s**。
+- **变异验证**：删掉 `_drag_order_to_line` 里的 `line.enqueue_model(model_id)` → `--verify-ui-windows` 报
+  `✗ 拖到空闲机后没立刻开工（order=false job=false）` / `✗ 第二张没进队列（queue_size=0）`
+  （并在「队列顺序」那条上暴露了 Out of bounds —— 顺手修成先判空再取 `[0]`）；还原后恢复通过。
+
+---
+
 ### 修复：拆支撑拆不动（方块点上去没反应 —— 被 UI 控件的点击吃掉了）
 
 **症状**：玩家报「拆支撑拆不动」。打完一单弹出拆支撑面板，彩色方块画出来了，

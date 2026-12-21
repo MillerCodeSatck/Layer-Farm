@@ -4,6 +4,7 @@
 [ext_resource type="Script" path="res://src/ui/layer_stack_view.gd" id="2_view"]
 [ext_resource type="Script" path="res://src/ui/line_panel.gd" id="3_panel"]
 [ext_resource type="Script" path="res://src/ui/p1_verify.gd" id="4_verify"]
+[ext_resource type="Script" path="res://src/ui/order_dragger.gd" id="5_dragger"]
 
 [node name="P1PrintDemo" type="Node2D"]
 script = ExtResource("1_demo")
@@ -83,6 +84,11 @@ theme_override_constants/separation = 8
 visible = false
 layout_mode = 2
 theme_override_constants/separation = 8
+
+[node name="OrderDragger" type="VBoxContainer" parent="UI/Root"]
+layout_mode = 2
+size_flags_horizontal = 3
+script = ExtResource("5_dragger")
 
 [node name="ShopWindow" type="PanelContainer" parent="UI/Root"]
 visible = false
