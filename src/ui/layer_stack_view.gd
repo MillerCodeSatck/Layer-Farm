@@ -60,6 +60,12 @@ var progress: float = 0.0
 var tier: PrintSpeedTier
 ## 是否处于失败状态（炒面）
 var failed: bool = false
+## 是否**空闲**（没有在打的活）。为 true 时渲染区画「空闲中」而不是底板+模型。
+##
+## 为什么是独立字段、而不是从 `progress == 0` 推：
+##   进度 0 也是「刚开工、一层还没打出来」的正常状态，那时该画底板 + 待长出的模型。
+##   空闲则是「这台机手上没有活」——两者语义不同，画面也不同。
+var idle: bool = false
 
 ## 右侧渲染栏的矩形（屏幕坐标）。由控制器每帧喂进来。
 ##
@@ -346,6 +352,12 @@ func _half_width(r: float, dy_norm: float) -> float:
 
 
 func _draw() -> void:
+	# 0. 空闲：这台机手上没有活 → 只画「空闲中」，不画底板和模型。
+	#    放在最前面直接返回：底板/模型画出来会让人以为「它在打一件空活」。
+	if idle:
+		_draw_idle_label()
+		return
+
 	# 1. 底板
 	var bed := Rect2(_bed_origin() - Vector2(BED_SIZE, BED_SIZE * ISO_SQUASH) * 0.5,
 			Vector2(BED_SIZE, BED_SIZE * ISO_SQUASH))
@@ -571,3 +583,28 @@ func _draw_spaghetti(solid_layers: int) -> void:
 			Vector2(sx + rng.randf_range(-8.0, 8.0), center.y + rng.randf_range(14.0, 30.0)),
 			blob.darkened(0.22), 1.2
 		)
+
+
+## 空闲画面：在渲染槽正中画一行「空闲中」。
+##
+## 用 `draw_string` 而不是 Label 节点：视图是 Node2D（整棵 LayerStackView
+## 靠 `scale` 缩放），Label 要放进 Control 层级并再同步一次尺寸/缩放，
+## 而这里只有一行字——直接画在当前坐标系里最省事，也和其余 `draw_*` 一致。
+##
+## 位置：`region` 给定就用槽中心；没给定就退回设计分辨率中心（避免落到 (0,0)
+## 这行字跑到画面左上角）。
+func _draw_idle_label() -> void:
+	var center := region.get_center() if region.size.x > 1.0 else DESIGN_RESOLUTION * 0.5
+	var font := ThemeDB.fallback_font
+	if font == null:
+		return
+	var text := "空闲中"
+	var font_size := 36
+	# 用 `get_string_size` 而不是 `get_rect().size`：中文没有大小写/升降部，
+	# get_string_size 给的宽度更准，居中不会偏。
+	var sz := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size)
+	var pos := Vector2(center.x - sz.x * 0.5, center.y + sz.y * 0.25)
+	# 描一层暗色底影：底板颜色是深灰，避免文字与背景几乎同色看不清。
+	draw_string(font, pos + Vector2(2.0, 2.0), text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size,
+		Color(0.0, 0.0, 0.0, 0.45))
+	draw_string(font, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Color(0.55, 0.58, 0.62, 0.85))

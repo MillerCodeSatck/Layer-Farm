@@ -2675,6 +2675,46 @@ func _verify_ui_windows() -> void:
 		d._watching = false
 		d._fail_layer = -1
 
+	# == 空闲时渲染「空闲中」（2026-12-20 用户：「在打印机空闲时渲染空闲中」）==
+	#
+	# 断言两件事：
+	#   ① 机器手上没有活（`job == null`）时 `_view.idle == true` —— 渲染区画「空闲中」；
+	#   ② 有活时 `_view.idle == false` —— 不能因为「进度还是 0」被误判成空闲。
+	#      （`idle` 是独立字段，不看 progress，就是为区分「刚开工一层没打」与「完全没活」。）
+	#
+	# 只改字段、调 `_push_view_state()`（每帧都跑的那个）来驱动，不依赖帧循环——
+	# 之前经验：按 `await process_frame` 等帧在慢机上会超时。
+	var view: LayerStackView = d.get_node_or_null("LayerStackView")
+	if view == null:
+		print("[uiwin] ✗ 找不到渲染视图节点 LayerStackView")
+		ok = false
+	else:
+		var line0: ProductionLine = d._state.lines[0] if not d._state.lines.is_empty() else null
+		if line0 == null:
+			print("[uiwin] ✗ 没有产线，无法测空闲渲染")
+			ok = false
+		else:
+			var saved_job: PrintJob = line0.job
+			# ① 没活 → idle
+			line0.job = null
+			d._push_view_state()
+			if view.idle:
+				print("[uiwin] ✓ 空闲机 → view.idle == true（渲染「空闲中」）")
+			else:
+				print("[uiwin] ✗ 机器没活但 view.idle == false —— 渲染区不会显示「空闲中」")
+				ok = false
+			# ② 有活（进度 0）→ 不是空闲
+			if saved_job != null:
+				line0.job = saved_job
+			else:
+				d._start_job_on(line0, 0.0, true)
+			d._push_view_state()
+			if not view.idle and line0.job != null:
+				print("[uiwin] ✓ 有活（进度 0）→ view.idle == false（不会误画「空闲中」）")
+			else:
+				print("[uiwin] ✗ 有活时 view.idle == %s（应 false）" % str(view.idle))
+				ok = false
+
 	print("[uiwin] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)
 
