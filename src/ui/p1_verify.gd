@@ -2609,8 +2609,8 @@ func _verify_ui_windows() -> void:
 		else:
 			print("[uiwin] ✓ 旧节点 %s 已删除" % old_name)
 
-	var shop: PanelContainer = d.get_node_or_null("UI/Root/ShopWindow")
-	var skills: PanelContainer = d.get_node_or_null("UI/Root/SkillWindow")
+	var shop: PanelContainer = d.get_node_or_null("UI/ShopWindow")
+	var skills: PanelContainer = d.get_node_or_null("UI/SkillWindow")
 	if shop == null or skills == null:
 		print("[uiwin] ✗ 缺少浮窗节点 ShopWindow / SkillWindow")
 		ok = false
@@ -2633,6 +2633,31 @@ func _verify_ui_windows() -> void:
 			ok = false
 		else:
 			print("[uiwin] ✓ 技能浮窗可开")
+
+		# S8.2（用户 2026-12-22）：「不对，还是放在底部，不放中央。」
+		# 两个浮窗都得**贴着视口底部**（底边 = 视口高 - 20），而不是垂直居中。
+		# 布局在 `process_frame` 后才算完 → 等 2 帧再量。
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var vp := d.get_viewport()
+		var vp_h: float = vp.get_visible_rect().size.y
+		var vp_w: float = vp.get_visible_rect().size.x
+		for win_pair in [[shop, "商店"], [skills, "技能"]]:
+			var w: PanelContainer = win_pair[0]
+			var wname: String = win_pair[1]
+			var r: Rect2 = w.get_global_rect()
+			var bottom_gap: float = vp_h - r.end.y
+			var centered_gap: float = (vp_h - r.size.y) * 0.5 - r.position.y
+			if absf(bottom_gap - 20.0) <= 2.0 and r.size.x >= vp_w - 64.0 - 2.0:
+				print("[uiwin] ✓ %s浮窗贴底部（底边离视口 %.0fpx，宽 %.0f）"
+					% [wname, bottom_gap, r.size.x])
+			else:
+				print("[uiwin] ✗ %s浮窗没贴底部（rect=%s，视口 %s，底边离视口 %.0fpx）"
+					% [wname, str(r), str(vp.get_visible_rect().size), bottom_gap])
+				ok = false
+			if absf(centered_gap) <= 2.0:
+				print("[uiwin] ✗ %s浮窗仍是垂直居中（centered_gap=%.1f）" % [wname, centered_gap])
+				ok = false
 
 		# 非模态：浮窗开着时，时钟照常走
 		var before: float = d._order_elapsed_h
@@ -2700,7 +2725,7 @@ func _verify_ui_windows() -> void:
 	# 提前 `_refresh_hint()` → 把 `_hint` 覆盖成"按键说明"。同时读档恢复的
 	# `_watching` 路径（`_ready`）从来没调过 `_show_actions()`，按钮根本不存在。
 	# 断言：调 `_on_failed` 后 `ActionBox` 可见且按钮数 == 4。
-	var action_box: HBoxContainer = d.get_node_or_null("UI/Root/ActionBox")
+	var action_box: HBoxContainer = d.get_node_or_null("UI/ActionBox")
 	if action_box == null:
 		print("[uiwin] ✗ 找不到 ActionBox")
 		ok = false
@@ -2798,9 +2823,9 @@ func _verify_ui_windows() -> void:
 	#
 	# 用 `_drag_order_to_line()`（拖拽的落点函数）而不是模拟鼠标：门禁
 	# 跑 headless，鼠标坐标恒 (0,0)（见 `OrderDragger` 文件头的说明）。
-	var dragger: Node = d.get_node_or_null("UI/Root/OrderDragger")
+	var dragger: Node = d.get_node_or_null("UI/OrderDragger")
 	if dragger == null:
-		print("[uiwin] ✗ 找不到拖拽条节点 UI/Root/OrderDragger")
+		print("[uiwin] ✗ 找不到拖拽条节点 UI/OrderDragger")
 		ok = false
 	else:
 		var cards: Array = dragger.get("_cards") if dragger.get("_cards") != null else []
@@ -2883,6 +2908,71 @@ func _verify_ui_windows() -> void:
 			# 收尾：把这条临时产线摘掉（后面的门禁不该看到它）
 			d._state.lines.remove_at(new_index)
 			d._refresh_status()
+
+	# == S8.1：**打开商店 / 四选一（修理）时「订单列表」拖拽条不显示** ==
+	# 用户 2026-12-22：「打开shop时、修理时不显示订单列表。」
+	#
+	# 这是**要的效果**：底部那条可拖的候选订单拖拽条（`OrderDragger`），
+	# 在按下 B 打开商店浮窗、或打印机炒面弹出四选一（修理）按钮条时
+	# **不显示**；关掉浮窗 / 选完处置后恢复显示。
+	#
+	# `p1_demo._refresh_panel()` 里按 `_any_window_open() or _action_visible()`
+	# 控制 `_dragger.visible`（每帧 `_refresh_status()` 都会走到）。
+	#
+	# 断言：① 基线可见 → ② 打开商店不可见（回退后可见）→ ③ 四选一不可见 → ④ 收尾可见
+	var dr2: Control = d.get_node_or_null("UI/OrderDragger")
+	if dr2 == null:
+		print("[uiwin] ✗ 找不到 UI/OrderDragger")
+		ok = false
+	else:
+		# `_refresh_panel` 每帧都在 `_refresh_status` 里走到 → 等 2 帧让它落定
+		await get_tree().process_frame
+		await get_tree().process_frame
+		# ① 基线：拖拽条可见
+		if dr2.visible:
+			print("[uiwin] ✓ 基线：订单拖拽条显示")
+		else:
+			print("[uiwin] ✗ 基线：订单拖拽条应显示，却不可见")
+			ok = false
+		# ② 打开商店 → 不可见
+		d._toggle_shop_window()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if not dr2.visible:
+			print("[uiwin] ✓ 打开商店时：订单拖拽条不显示")
+		else:
+			print("[uiwin] ✗ 打开商店时：订单拖拽条应隐藏，却仍可见")
+			ok = false
+		# ②b 关掉商店 → 恢复可见
+		d._toggle_shop_window()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if dr2.visible:
+			print("[uiwin] ✓ 关掉商店后：订单拖拽条恢复显示")
+		else:
+			print("[uiwin] ✗ 关掉商店后：订单拖拽条应恢复显示，却不可见")
+			ok = false
+		# ③ 四选一（修理）→ 不可见
+		d._on_failed(0)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if not dr2.visible:
+			print("[uiwin] ✓ 四选一（修理）时：订单拖拽条不显示")
+		else:
+			print("[uiwin] ✗ 四选一（修理）时：订单拖拽条应隐藏，却仍可见")
+			ok = false
+		# ③b 收掉四选一 → 恢复可见
+		d._hide_actions()
+		d._watching = false
+		d._fail_layer = -1
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if dr2.visible:
+			print("[uiwin] ✓ 收掉四选一后：订单拖拽条恢复显示")
+		else:
+			print("[uiwin] ✗ 收掉四选一后：订单拖拽条应恢复显示，却不可见")
+			ok = false
 
 	print("[uiwin] 结论：%s" % ("通过" if ok else "失败"))
 	get_tree().quit(0 if ok else 1)

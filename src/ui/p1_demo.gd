@@ -44,13 +44,13 @@ const POSTPROC_FAIL_PAY_RATIO := 0.5
 @onready var _status: Label = $UI/Root/Status
 @onready var _hint: Label = $UI/Root/Hint
 @onready var _tier_box: HBoxContainer = $UI/Root/TierBox
-@onready var _action_box: HBoxContainer = $UI/Root/ActionBox
+@onready var _action_box: HBoxContainer = $UI/ActionBox
 ## S8：候选订单拖拽条（3 张可拖拽的卡，落到 `LinePanel` 的某列上）。
-@onready var _dragger: VBoxContainer = $UI/Root/OrderDragger
+@onready var _dragger: VBoxContainer = $UI/OrderDragger
 ## S6：商店浮窗（独立浮窗，非模态）。`B` 键开/关。
-@onready var _shop_window: PanelContainer = $UI/Root/ShopWindow
+@onready var _shop_window: PanelContainer = $UI/ShopWindow
 ## S6：技能树浮窗（独立浮窗，非模态）。`K` 键开/关。
-@onready var _skill_window: PanelContainer = $UI/Root/SkillWindow
+@onready var _skill_window: PanelContainer = $UI/SkillWindow
 
 var _rng: RandomNumberGenerator
 var _tiers: Array[PrintSpeedTier] = []
@@ -1263,8 +1263,14 @@ func _refresh_panel() -> void:
 	# S8：候选订单拖拽条跟着候选池刷新（幂等，无变化就跳过）。
 	# 放在这里而不是某处专属调用点：候选池一变（拖走 / 交付补牌 / 弃单）
 	# 下一个 `_refresh_status` 就会把它画对。
-	if _dragger != null and _dragger.has_method("refresh"):
-		_dragger.refresh(_state.candidates)
+	# S8.1：**打开商店 / 四选一（修理）时把拖拽条收起来**。
+	# 用户 2026-12-22：「打开 shop 时、修理时不显示订单列表。」
+	# 这两个时候底部分别被商店面板 / 四选一按钮条占住，拖拽条留着只会挤在一起
+	# → 不显示更干净。关掉商店 / 选完处置后 `_refresh_status()` 下一帧就放回来。
+	if _dragger != null:
+		_dragger.visible = not (_any_window_open() or _action_visible())
+		if _dragger.has_method("refresh"):
+			_dragger.refresh(_state.candidates)
 	# 耗材与余额是全局的，不属于任何一台机器，所以放在面板**下面**、
 	# 紧跟着、靠左——而不是某一行里。放在面板底部跨满一行时，
 	# 玩家会读成"最后那台机的耗材"。
